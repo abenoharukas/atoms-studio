@@ -7,9 +7,9 @@
 
 ## 演示视频与界面截图
 
-https://github.com/user-attachments/assets/03e252a1-ae4b-44e6-bfbe-5e44d7fc489b
+https://github.com/user-attachments/assets/72fb8696-3ea9-45f8-baa8-253476d7f0d4
 
-90 秒全流程实测录屏：[视频播放页 Issue #1](https://github.com/abenoharukas/atoms-studio/issues/1)
+从零现场生成「VALEN STUDIO 海外跨境服装独立站」全流程实测录屏（含尺码加购、Stripe 支付、Google Ads 转化、飞书订单通知卡片与 D1 落盘）：[视频播放页 Issue #1](https://github.com/abenoharukas/atoms-studio/issues/1)
 
 | 工作台首页 | 边编码边渐进渲染 + 实时代码流 | 双模型盲测竞赛与采纳 |
 | --- | --- | --- |

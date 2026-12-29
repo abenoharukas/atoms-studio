@@ -265,10 +265,10 @@ const QUICK_SHORTCUTS = [
       '做一个支持优先级筛选与状态流转的「产品研发需求看板（待办 / 进行中 / 已上线）」，所有卡片新增、状态推进与删除均通过 AtomsCloud 实时持久化。',
   },
   {
-    label: '预约点单',
+    label: '跨境独立站',
     icon: Sparkles,
     prompt:
-      '做一个「暖色精品手冲咖啡馆在线点单与留言墙」：支持冷热甜度定制、购物车实时算价、提交订单与吧台今日订单列表，所有数据通过 AtomsCloud 云端持久化。',
+      '做一个海外跨境极简服装定制独立站（VALEN STUDIO）：展示设计师亚麻衬衫、重磅廓形卫衣与羊毛风衣（支持 S/M/L 尺码选择、内联 SVG 版型图与购物袋实时算价）；点击结账调用 Stripe 收银台支付、回传 Google Ads 购买转化并推送飞书跨境订单卡片，所有直邮订单持久化到 AtomsCloud。',
   },
 ];
 
@@ -355,6 +355,11 @@ export function App() {
     queuedPromptsRef.current = queuedPrompts;
   }, [queuedPrompts]);
 
+  const userProjects = useMemo(
+    () => projects.filter((p) => !p.isFeatured),
+    [projects]
+  );
+
   const activeRaceMessage = useMemo(() => {
     if (!detail) return null;
     for (let i = detail.messages.length - 1; i >= 0; i--) {
@@ -423,15 +428,18 @@ export function App() {
         setConnectorLogs(initialLogs);
 
         const urlProjectId = parseProjectIdFromPath(window.location.pathname);
+        const ownList = list.filter((p) => !p.isFeatured);
         if (urlProjectId && list.some((p) => p.id === urlProjectId)) {
           await loadProject(urlProjectId, true, false);
-        } else if (list.length > 0) {
+        } else {
           if (urlProjectId) {
             window.history.replaceState({ view: 'dashboard' }, '', '/zh/dashboard');
             setShowLaunchpad(true);
             setSidebarCollapsed(false);
           }
-          await loadProject(list[0].id, false, false);
+          if (ownList.length > 0) {
+            await loadProject(ownList[0].id, false, false);
+          }
         }
       } catch (err) {
         setToastError(err instanceof Error ? err.message : '初始化工作台失败');
@@ -873,10 +881,11 @@ export function App() {
     try {
       await deleteProject(id);
       const remaining = projects.filter((p) => p.id !== id);
+      const remainingOwn = remaining.filter((p) => !p.isFeatured);
       setProjects(remaining);
       if (activeProjectId === id) {
-        if (remaining.length > 0) {
-          await loadProject(remaining[0].id, !showLaunchpad, !showLaunchpad);
+        if (remainingOwn.length > 0) {
+          await loadProject(remainingOwn[0].id, !showLaunchpad, !showLaunchpad);
         } else {
           setDetail(null);
           setActiveProjectId(null);
@@ -1009,8 +1018,8 @@ export function App() {
               <FolderKanban size={18} />
             </span>
             <span className="atoms-hide-collapsed">项目</span>
-            {projects.length > 0 && (
-              <span className="atoms-nav-badge atoms-hide-collapsed">{projects.length}</span>
+            {userProjects.length > 0 && (
+              <span className="atoms-nav-badge atoms-hide-collapsed">{userProjects.length}</span>
             )}
           </button>
 
@@ -1096,12 +1105,12 @@ export function App() {
 
             {recentExpanded && (
               <div className="atoms-recent-list">
-                {projects.length === 0 ? (
+                {userProjects.length === 0 ? (
                   <div style={{ padding: '8px 10px', fontSize: 12.5, color: 'var(--ink-55)' }}>
                     还没有项目，在右侧输入框开始构建。
                   </div>
                 ) : (
-                  projects.map((p) => (
+                  userProjects.map((p) => (
                     <div
                       key={p.id}
                       className={`atoms-recent-item ${!showLaunchpad && p.id === activeProjectId ? 'selected' : ''}`}
@@ -1117,16 +1126,14 @@ export function App() {
                         }}
                       />
                       <span className="atoms-recent-title">{p.title}</span>
-                      {!p.isFeatured && (
-                        <button
-                          type="button"
-                          className="del-proj-btn"
-                          title="删除该项目"
-                          onClick={(e) => handleDeleteProject(e, p.id)}
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        className="del-proj-btn"
+                        title="删除该项目"
+                        onClick={(e) => handleDeleteProject(e, p.id)}
+                      >
+                        <Trash2 size={13} />
+                      </button>
                     </div>
                   ))
                 )}
@@ -1263,7 +1270,7 @@ export function App() {
                   ref={homeInputRef}
                   value={launchpadInput}
                   onChange={(e) => setLaunchpadInput(e.target.value)}
-                  placeholder="请 Alex 制作一个带云端数据库的网站或应用，例如：暖色精品咖啡馆在线点单系统..."
+                  placeholder="请智能体团队构建一个带云端数据库的网站或应用，例如：海外跨境极简服装定制独立站..."
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
@@ -1426,7 +1433,7 @@ export function App() {
                   className={`atoms-workspace-tab ${homeTab === 'projects' ? 'active' : ''}`}
                   onClick={() => setHomeTab('projects')}
                 >
-                  项目 ({projects.length})
+                  项目 ({userProjects.length})
                 </button>
                 <button
                   type="button"
@@ -1448,17 +1455,15 @@ export function App() {
             </div>
 
             <div className="atoms-card-grid">
-              {/* Live D1 Projects shown in Discover & Projects tabs */}
+              {/* User's own generated D1 Projects shown in Discover & Projects tabs */}
               {(homeTab === 'discover' || homeTab === 'projects') &&
-                projects.map((p, idx) => {
+                userProjects.map((p, idx) => {
                   const coverTheme: CoverTheme =
-                    p.publishedSlug === 'amber-roastery' || p.title.includes('咖啡')
-                      ? 'roastery'
-                      : p.publishedSlug === 'sprint-pulse' || p.title.includes('看板')
-                        ? 'kanban'
-                        : idx % 2 === 0
-                          ? 'pomodoro'
-                          : 'sub';
+                    p.title.includes('看板')
+                      ? 'kanban'
+                      : idx % 2 === 0
+                        ? 'mirabelle'
+                        : 'sub';
                   return (
                     <div
                       key={p.id}
@@ -1474,14 +1479,14 @@ export function App() {
                         <div className="atoms-card-info-left">
                           <span
                             className="atoms-card-avatar"
-                            style={{ background: p.isFeatured ? '#0C0C0C' : '#4267FF' }}
+                            style={{ background: '#4267FF' }}
                           >
-                            {p.isFeatured ? 'A' : 'R'}
+                            R
                           </span>
                           <div style={{ minWidth: 0 }}>
                             <div className="atoms-card-title">{p.title}</div>
                             <div className="atoms-card-sub">
-                              <span>{p.isFeatured ? 'Atoms Showcase' : '我的项目'}</span>
+                              <span>我的项目</span>
                               <span>·</span>
                               <span style={{ color: p.publishedSlug ? 'var(--emerald)' : 'var(--ink-55)' }}>
                                 {p.publishedSlug ? '已发布在线' : '可交互草稿'}
@@ -1494,9 +1499,26 @@ export function App() {
                   );
                 })}
 
-              {/* Curated Templates shown in Discover & Templates tabs */}
+              {homeTab === 'projects' && userProjects.length === 0 && (
+                <div
+                  style={{
+                    gridColumn: '1 / -1',
+                    padding: '36px 20px',
+                    textAlign: 'center',
+                    color: 'var(--ink-55)',
+                    fontSize: 13.5,
+                    background: 'var(--beige-100)',
+                    borderRadius: 16,
+                    border: '1px dashed var(--line-subtle)',
+                  }}
+                >
+                  当前工作区还没有创建过项目，在上方输入框描述想法或点击快捷模板即可从零生成。
+                </div>
+              )}
+
+              {/* Curated Prompt Templates shown in Discover & Templates tabs */}
               {(homeTab === 'discover' || homeTab === 'templates') &&
-                CURATED_TEMPLATES.slice(0, homeTab === 'templates' ? 6 : 4).map((tpl) => (
+                CURATED_TEMPLATES.slice(0, 6).map((tpl) => (
                   <button
                     key={tpl.id}
                     type="button"

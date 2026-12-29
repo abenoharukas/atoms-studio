@@ -681,9 +681,10 @@ export async function runAlexEngineer(opts: {
 - \`await window.AtomsCloud.remove('collectionName', keyString)\` -> 删除一条记录
 **重要体验准则**：页面初始化加载 \`AtomsCloud.list(...)\` 时，如果返回为空数组（首次打开），请自动写入 3~4 条高质量的真实感初始示例数据到 \`AtomsCloud\` 并立即渲染，确保用户第一眼打开就饱满可用、无需注册即可直接增删改查！
 
-3. **稳定性与零报错要求**：
-- 所有 DOM 查询与事件绑定必须使用可选链（例如 \`document.getElementById('btn')?.addEventListener('click', ...)\`），严禁对可能为 null 的节点直接调用 \`.addEventListener\` 或读写 \`.textContent\`；仔细检查 HTML 属性双引号闭合，确保 HTML 中的 \`id\` 与 JS 选择器 100% 匹配；不要依赖需要 API Key 的外部第三方接口。
-- 中文文案自然地道，按钮点击、表单提交、状态筛选、删除/编辑都必须真实生效。`;
+3. **稳定性、视觉质感与零裂图要求**：
+- 所有商品图、封面图或装饰图形必须使用精致的内联 \`<svg>\` 矢量图形（如服装版型廓形画、徽章、几何插画）或高级 CSS 色块，**严禁使用任何外部图片链接（如 unsplash.com / picsum.photos / via.placeholder.com，会导致裂图）**！
+- 所有 DOM 查询与事件绑定必须使用可选链（例如 \`document.getElementById('btn')?.addEventListener('click', ...)\`），严禁对可能为 null 的节点直接调用 \`.addEventListener\` 或读写 \`.style\` / \`.textContent\`；确保 HTML 中的 \`id\` 与 JS 选择器 100% 匹配；不要依赖需要 API Key 的外部第三方接口。
+- 中文（或跨境双语）文案自然地道，按钮点击、尺码/规格选择、购物车/表单提交、状态筛选、删除都必须真实生效。`;
 
   let existingContext = '';
   if (opts.isIteration && opts.existingFiles && Object.keys(opts.existingFiles).length > 0) {
@@ -713,13 +714,13 @@ ${(opts.existingFiles['app.js'] || '').slice(0, 12000)}
     const sdkHints: string[] = [];
     for (const c of activeConns) {
       if (c.providerId === 'stripe') {
-        sdkHints.push('- 已连接 Stripe：遇到购买/预约/付费按钮时，可调用 `const res = await window.AtomsStripe.checkout({ name: "商品名", amount: 58 })` 唤起结账收银台。');
+        sdkHints.push('- 已连接 Stripe：点击结账/购买/下单按钮时，必须调用 `const pay = await window.AtomsStripe.checkout({ name: orderTitle, amount: totalAmount }); if (!pay || !pay.paid) return;` 唤起收银台，在 `pay.paid === true` 后再写入 `window.AtomsCloud.set(...)`！');
       } else if (c.providerId === 'google_ads') {
-        sdkHints.push('- 已连接 Google Ads：在用户完成核心转化（下单/提交表单）后，调用 `window.AtomsAds.trackConversion("lead_or_purchase", 1)` 触发转化回传。');
+        sdkHints.push('- 已连接 Google Ads：在结账支付或核心转化成功后，调用 `window.AtomsAds?.trackConversion?.("purchase", totalAmount)` 触发广告转化回传。');
       } else if (c.providerId === 'ga4') {
-        sdkHints.push('- 已连接 GA4：关键交互处可调用 `window.AtomsAnalytics.track("event_name", { label: "..." })`。');
+        sdkHints.push('- 已连接 GA4：关键交互处可调用 `window.AtomsAnalytics?.track?.("event_name", { label: "..." })`。');
       } else if (c.providerId === 'webhook') {
-        sdkHints.push('- 已连接飞书/Webhook：关键事件发生时可调用 `window.AtomsWebhook.notify("新事件通知", dataObj)`。');
+        sdkHints.push('- 已连接飞书/Webhook：在订单或核心记录创建成功后，必须调用 `await window.AtomsWebhook?.notify?.("🛍️ 新订单：" + orderTitle, orderObj)` 推送飞书群通知卡片。');
       }
     }
     if (sdkHints.length > 0) {

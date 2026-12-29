@@ -34,9 +34,18 @@ const TRUNCATION_PATTERNS: RegExp[] = [
 ];
 
 export function sanitizeHtmlAttributes(html: string): string {
-  return html
+  let out = html
     .replace(/\bclass="([^"]*?)\s+id=([a-zA-Z0-9_-]+)"/gi, 'class="$1" id="$2"')
     .replace(/\bid="([^"]*?)\s+class=([a-zA-Z0-9_-\s]+)"/gi, 'id="$1" class="$2"');
+  for (let i = 0; i < 3; i++) {
+    const next = out.replace(
+      /\b(width|height|x|y|rx|ry|cx|cy|r|stroke-width)="([0-9.%]+)\s+(width|height|x|y|rx|ry|viewBox|fill|stroke)=([^"]+)"/gi,
+      '$1="$2" $3="$4"'
+    );
+    if (next === out) break;
+    out = next;
+  }
+  return out;
 }
 
 function checkJsSyntax(js: string): { ok: boolean; error?: string } {

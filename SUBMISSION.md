@@ -3,14 +3,13 @@
 ## 4. 笔试结果回收通道
 
 - **（必含）已部署的可测试在线链接**：
-  - 工作台主页（免注册即用）：https://atoms-studio.lumixraku.workers.dev/zh/dashboard
-  - 已发布独立子应用示例 1（琥珀手冲咖啡馆 · 含点单云存储与飞书卡片联动）：https://atoms-studio.lumixraku.workers.dev/app/amber-roastery
-  - 已发布独立子应用示例 2（敏捷冲刺看板）：https://atoms-studio.lumixraku.workers.dev/app/sprint-pulse
+  - 工作台主页（免注册即用，初始 0 预置项目）：https://atoms-studio.lumixraku.workers.dev/zh/dashboard
+  - 现场从零生成并发布的独立子应用示例（VALEN STUDIO 海外跨境服装独立站 · 含尺码加购、Stripe 支付、飞书订单卡片与 D1 云存储）：https://atoms-studio.lumixraku.workers.dev/app/valen-studio
 - **（必含）GitHub 代码链接**：
   - https://github.com/abenoharukas/atoms-studio
-- **全流程实测演示视频（90 秒高清录屏）**：
+- **全流程实测演示视频（从零生成跨境服装独立站并跑通下单支付与飞书卡片）**：
   - 在线播放页：https://github.com/abenoharukas/atoms-studio/issues/1
-  - 视频直链：https://github.com/user-attachments/assets/03e252a1-ae4b-44e6-bfbe-5e44d7fc489b
+  - 视频直链：https://github.com/user-attachments/assets/72fb8696-3ea9-45f8-baa8-253476d7f0d4
 
 ---
 
