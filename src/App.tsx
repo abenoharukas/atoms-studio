@@ -708,7 +708,11 @@ export function App() {
     if (!trimmed) return;
     try {
       setShowTemplateModal(false);
-      const shortTitle = trimmed.replace(/^做一个|^请帮我做一个|^帮我做一个/, '').slice(0, 18) || trimmed.slice(0, 18);
+      const firstClause = trimmed
+        .split(/[，,。；;：:\n]/)[0]
+        .replace(/^(请帮我做一个|帮我做一个|请制作一个|制作一个|请做一个|做一个|创建一个|开发一个|生成)/, '')
+        .trim();
+      const shortTitle = (firstClause || trimmed).slice(0, 16);
       const created = await createProject(shortTitle, selectedModel);
       setProjects((prev) => [created, ...prev]);
       setDetail({

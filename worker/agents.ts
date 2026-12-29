@@ -387,6 +387,15 @@ export async function runPlanningAgents(opts: {
   };
 }
 
+export function deriveCleanTitle(prompt: string): string {
+  const firstClause = prompt
+    .split(/[，,。；;：:\n]/)[0]
+    .replace(/^(请帮我做一个|帮我做一个|请制作一个|制作一个|请做一个|做一个|创建一个|开发一个|生成)/, '')
+    .trim();
+  const base = firstClause || prompt.trim();
+  return base.length > 16 ? base.slice(0, 16) : base || 'Atoms Web App';
+}
+
 export function buildDirectPlan(opts: {
   prompt: string;
   isIteration: boolean;
@@ -395,9 +404,8 @@ export function buildDirectPlan(opts: {
   preferredModel: string;
 }): PlanOutput {
   const shortTitle =
-    opts.currentTitle ||
-    opts.prompt.replace(/^做一个|^请帮我做一个|^帮我做一个|^请/, '').trim().slice(0, 14) ||
-    'Atoms Web App';
+    (opts.isIteration && opts.currentTitle ? opts.currentTitle : '') ||
+    deriveCleanTitle(opts.prompt);
 
   return {
     projectTitle: shortTitle,
@@ -477,7 +485,7 @@ export async function runAlexEngineer(opts: {
 **重要体验准则**：页面初始化加载 \`AtomsCloud.list(...)\` 时，如果返回为空数组（首次打开），请自动写入 3~4 条高质量的真实感初始示例数据到 \`AtomsCloud\` 并立即渲染，确保用户第一眼打开就饱满可用、无需注册即可直接增删改查！
 
 3. **稳定性与零报错要求**：
-- 所有 DOM 查询先做非空判断；事件绑定清晰可靠；不要依赖需要 API Key 的外部第三方接口。
+- 所有 DOM 查询与事件绑定必须使用可选链（例如 \`document.getElementById('btn')?.addEventListener('click', ...)\`），严禁对可能为 null 的节点直接调用 \`.addEventListener\` 或读写 \`.textContent\`；仔细检查 HTML 属性双引号闭合，确保 HTML 中的 \`id\` 与 JS 选择器 100% 匹配；不要依赖需要 API Key 的外部第三方接口。
 - 中文文案自然地道，按钮点击、表单提交、状态筛选、删除/编辑都必须真实生效。`;
 
   let existingContext = '';

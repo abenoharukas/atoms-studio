@@ -403,10 +403,11 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
   <button onclick="this.parentElement.remove()" aria-label="Close badge" style="background:none;border:0;color:#9CA3AF;cursor:pointer;padding:0 2px;font-size:13px;">×</button>
 </div>`;
 
-  // Strip external ./styles.css and ./app.js references so inline bundle never 404s
+  // Strip external ./styles.css and ./app.js references & heal common LLM quote-drop typo (class="foo id=bar")
   let cleanedHtml = rawHtml
     .replace(/<link[^>]+href=["']\.?\/?styles\.css["'][^>]*>/gi, '')
-    .replace(/<script[^>]+src=["']\.?\/?app\.js["'][^>]*><\/script>/gi, '');
+    .replace(/<script[^>]+src=["']\.?\/?app\.js["'][^>]*><\/script>/gi, '')
+    .replace(/\bclass="([^"]*?)\s+id=([a-zA-Z0-9_-]+)"/gi, 'class="$1" id="$2"');
 
   const styleBlock = `<style id="__atoms_styles__">\n${rawCss}\n</style>`;
   const appScriptBlock = `<script id="__atoms_app_js__">\n${rawJs}\n</script>`;
