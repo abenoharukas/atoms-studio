@@ -164,6 +164,87 @@ async function listWorkspaceConnectors(db: D1Database, workspaceId: string): Pro
   }
 }
 
+async function computeFeishuSign(timestampSec: string, secret: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const stringToSign = `${timestampSec}\n${secret}`;
+  const cryptoKey = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(stringToSign),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sigBuf = await crypto.subtle.sign('HMAC', cryptoKey, new Uint8Array(0));
+  const bytes = new Uint8Array(sigBuf);
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary);
+}
+
+async function sendFeishuOrGenericWebhook(
+  url: string,
+  secret: string | undefined,
+  title: string,
+  markdownText: string,
+  payload?: unknown
+): Promise<{ ok: boolean; detail: string }> {
+  const cleanUrl = url.trim();
+  const isFeishu = /feishu\.cn|larksuite\.com|\/api\/webhook-sink\//i.test(cleanUrl);
+
+  const bodyObj: Record<string, unknown> = isFeishu
+    ? {
+        msg_type: 'interactive',
+        card: {
+          header: {
+            template: 'orange',
+            title: { tag: 'plain_text', content: title },
+          },
+          elements: [
+            {
+              tag: 'div',
+              text: {
+                tag: 'lark_md',
+                content: `${markdownText}\n**时间**：${new Date().toISOString()}`,
+              },
+            },
+          ],
+        },
+      }
+    : {
+        event: 'atoms.notification',
+        title,
+        text: markdownText,
+        payload,
+        timestamp: new Date().toISOString(),
+      };
+
+  if (isFeishu && secret && secret.trim()) {
+    const ts = String(Math.floor(Date.now() / 1000));
+    bodyObj.timestamp = ts;
+    bodyObj.sign = await computeFeishuSign(ts, secret.trim());
+  }
+
+  const resp = await fetch(cleanUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(bodyObj),
+  });
+
+  const respText = await resp.text();
+  if (!resp.ok) {
+    return { ok: false, detail: `HTTP ${resp.status}: ${respText.slice(0, 120)}` };
+  }
+
+  try {
+    const parsed = JSON.parse(respText) as { code?: number; StatusCode?: number; msg?: string };
+    if (typeof parsed.code === 'number' && parsed.code !== 0) {
+      return { ok: false, detail: `飞书返回错误码 ${parsed.code}: ${parsed.msg || '校验未通过'}` };
+    }
+  } catch {}
+
+  return { ok: true, detail: '✓ 飞书交互卡片已成功送达 (code: 0)' };
+}
+
 async function fireWebhookIfConnected(
   db: D1Database,
   workspaceId: string,
@@ -173,18 +254,15 @@ async function fireWebhookIfConnected(
   const conns = await listWorkspaceConnectors(db, workspaceId);
   const wh = conns.find((c) => c.providerId === 'webhook' && c.enabled && c.config.webhookUrl);
   if (!wh) return false;
-  const url = wh.config.webhookUrl.trim();
-  const isFeishu = /feishu\.cn|larksuite\.com/i.test(url);
-  const body = isFeishu
-    ? { msg_type: 'text', content: { text } }
-    : { event: 'atoms.notification', text, payload, timestamp: new Date().toISOString() };
   try {
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    return resp.ok;
+    const res = await sendFeishuOrGenericWebhook(
+      wh.config.webhookUrl,
+      wh.config.secret,
+      '🔔 Atoms Studio 实时自动化通知',
+      text,
+      payload
+    );
+    return res.ok;
   } catch {
     return false;
   }
@@ -835,22 +913,37 @@ app.post('/api/connectors/:providerId/test', async (c) => {
   if (providerId === 'webhook') {
     const url = (config.webhookUrl || '').trim();
     if (!/^https?:\/\//i.test(url)) {
-      return c.json({ ok: false, message: '请填写有效的 https:// Webhook 地址' }, 400);
+      return c.json({ ok: false, message: '请填写有效的 https:// 飞书机器人或 Webhook 地址' }, 400);
     }
-    const isFeishu = /feishu\.cn|larksuite\.com/i.test(url);
-    const payload = isFeishu
-      ? { msg_type: 'text', content: { text: '🔔 Atoms Studio 连接器连通性测试成功！' } }
-      : { event: 'atoms.connector.test', message: 'Atoms Studio Webhook connected!' };
     try {
-      const r = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      return c.json({
-        ok: r.ok,
-        message: r.ok ? '✓ 测试消息已成功送达目标 Webhook' : `Webhook 返回 HTTP ${r.status}`,
-      });
+      // If testing built-in loopback sink on same Worker, write directly so local workerd single-thread doesn't self-deadlock
+      const parsedUrl = new URL(url);
+      const sinkMatch = parsedUrl.pathname.match(/^\/api\/webhook-sink\/([^/]+)$/);
+      if (sinkMatch) {
+        const wsId = decodeURIComponent(sinkMatch[1]);
+        const key = `wh_${Date.now()}`;
+        const cardSample = {
+          title: '🔔 Atoms Studio 飞书机器人连通性测试',
+          markdown: '**状态**：连接器握手成功\n**来源**：Atoms Studio 本地/线上工作台',
+          signed: Boolean(config.secret?.trim()),
+          receivedAt: new Date().toISOString(),
+        };
+        await c.env.DB.prepare(
+          `INSERT INTO app_kv_store (project_id, collection, item_key, value_json, updated_at)
+           VALUES ('__webhook_sink__', ?, ?, ?, ?)`
+        )
+          .bind(wsId, key, JSON.stringify(cardSample), cardSample.receivedAt)
+          .run();
+        return c.json({ ok: true, message: '✓ 已成功投递飞书卡片至内置联调接收器（见下方实时回调日志）' });
+      }
+
+      const res = await sendFeishuOrGenericWebhook(
+        url,
+        config.secret,
+        '🔔 Atoms Studio 飞书连接器测试成功',
+        '**工作区状态**：飞书群机器人 Webhook 握手正常\n**触发能力**：应用发布上线与子应用新订单将自动推送到此群。'
+      );
+      return c.json({ ok: res.ok, message: res.detail }, res.ok ? 200 : 400);
     } catch (e) {
       return c.json({ ok: false, message: `Webhook 发送失败: ${e instanceof Error ? e.message : String(e)}` }, 400);
     }
@@ -970,13 +1063,78 @@ app.post('/api/projects/:id/webhook-relay', async (c) => {
   if (!projectRow) return c.json({ ok: false }, 404);
   const body = await c.req.json<{ message?: string; payload?: unknown }>();
   const targetWs = workspaceId || projectRow.workspace_id;
+
+  const conns = await listWorkspaceConnectors(c.env.DB, targetWs);
+  const wh = conns.find((x) => x.providerId === 'webhook' && x.enabled && x.config.webhookUrl);
+  if (!wh) return c.json({ ok: false });
+
+  try {
+    const parsedUrl = new URL(wh.config.webhookUrl.trim());
+    const sinkMatch = parsedUrl.pathname.match(/^\/api\/webhook-sink\/([^/]+)$/);
+    if (sinkMatch) {
+      const sinkWs = decodeURIComponent(sinkMatch[1]);
+      const now = new Date().toISOString();
+      await c.env.DB.prepare(
+        `INSERT INTO app_kv_store (project_id, collection, item_key, value_json, updated_at)
+         VALUES ('__webhook_sink__', ?, ?, ?, ?)`
+      )
+        .bind(
+          sinkWs,
+          `wh_${Date.now()}`,
+          JSON.stringify({
+            title: `🔔 [${projectRow.title}] 业务事件推送`,
+            markdown: body.message || '收到新业务事件',
+            payload: body.payload,
+            receivedAt: now,
+          }),
+          now
+        )
+        .run();
+      return c.json({ ok: true });
+    }
+  } catch {}
+
   const sent = await fireWebhookIfConnected(
     c.env.DB,
     targetWs,
-    `[${projectRow.title}] ${body.message || '收到新业务事件'}`,
+    `**应用**：${projectRow.title}\n**事件**：${body.message || '收到新业务事件'}`,
     body.payload
   );
   return c.json({ ok: sent });
+});
+
+// Built-in Loopback Feishu/Webhook Sink & Log Inspector for zero-setup verification
+app.post('/api/webhook-sink/:workspaceId', async (c) => {
+  const wsId = c.req.param('workspaceId');
+  const rawBody = await c.req.json<Record<string, unknown>>().catch(() => ({}));
+  const now = new Date().toISOString();
+  await c.env.DB.prepare(
+    `INSERT INTO app_kv_store (project_id, collection, item_key, value_json, updated_at)
+     VALUES ('__webhook_sink__', ?, ?, ?, ?)`
+  )
+    .bind(wsId, `wh_${Date.now()}`, JSON.stringify({ ...rawBody, receivedAt: now }), now)
+    .run();
+  return c.json({ code: 0, msg: 'success' });
+});
+
+app.get('/api/webhook-sink/:workspaceId', async (c) => {
+  const wsId = c.req.param('workspaceId');
+  const { results } = await c.env.DB.prepare(
+    `SELECT item_key, value_json, updated_at FROM app_kv_store
+     WHERE project_id = '__webhook_sink__' AND collection = ?
+     ORDER BY updated_at DESC LIMIT 15`
+  )
+    .bind(wsId)
+    .all<{ item_key: string; value_json: string; updated_at: string }>();
+
+  const logs = (results || []).map((r) => {
+    let data: unknown = r.value_json;
+    try {
+      data = JSON.parse(r.value_json);
+    } catch {}
+    return { id: r.item_key, data, receivedAt: r.updated_at };
+  });
+  return c.json({ logs });
 });
 
 // In-Studio Preview Iframe HTML Renderer
@@ -1007,6 +1165,7 @@ app.get('/api/projects/:id/preview', async (c) => {
     projectTitle: projectRow.title,
     versionNum: version.versionNum,
     mode: 'studio',
+    workspaceId,
     connectors,
   });
 
@@ -1134,6 +1293,7 @@ app.get('/app/:slug', async (c) => {
     projectTitle: projectRow.title,
     versionNum: version.versionNum,
     mode: 'published',
+    workspaceId: projectRow.workspace_id,
     connectors,
   });
 

@@ -312,6 +312,13 @@ formEl.addEventListener('submit', async (e) => {
   const temp = document.getElementById('brew-temp').value;
   const note = document.getElementById('brew-note').value;
   if (!guest) return;
+
+  const activeConns = (window.AtomsConnectors && window.AtomsConnectors.active) || [];
+  if (activeConns.includes('stripe') && window.AtomsStripe) {
+    const payRes = await window.AtomsStripe.checkout({ name: bean.name + ' (' + temp + ')', amount: bean.price });
+    if (!payRes || !payRes.paid) return;
+  }
+
   const newOrder = {
     id: 'ord_' + Date.now(),
     guest,
@@ -327,6 +334,16 @@ formEl.addEventListener('submit', async (e) => {
   formEl.reset();
   selectEl.value = bean.id;
   await window.AtomsCloud.set('orders', newOrder.id, newOrder);
+
+  if (activeConns.includes('google_ads') && window.AtomsAds) {
+    window.AtomsAds.trackConversion('coffee_order_paid', bean.price);
+  }
+  if (activeConns.includes('ga4') && window.AtomsAnalytics) {
+    window.AtomsAnalytics.track('purchase', { item: bean.name, value: bean.price });
+  }
+  if (activeConns.includes('webhook') && window.AtomsWebhook) {
+    window.AtomsWebhook.notify('☕ 新手冲订单：' + guest + ' 下单了「' + bean.name + '」(' + temp + ') ¥' + bean.price, newOrder);
+  }
 });
 
 queueEl.addEventListener('click', async (e) => {
@@ -583,7 +600,13 @@ export async function ensureSeeded(db: D1Database): Promise<void> {
     .bind(SEED_PROJECT_1_ID)
     .first<{ id: string }>();
 
-  if (existing) return;
+  if (existing) {
+    await db
+      .prepare('UPDATE versions SET files_json = ? WHERE id = ?')
+      .bind(JSON.stringify(cafeV2Files), 'ver_amber_v2')
+      .run();
+    return;
+  }
 
   const now = new Date().toISOString();
   const earlier = new Date(Date.now() - 600_000).toISOString();

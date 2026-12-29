@@ -335,16 +335,23 @@ export const CONNECTOR_SPECS: ConnectorSpec[] = [
   },
   {
     id: 'webhook',
-    name: '飞书 / Asana / Webhook 自动化',
+    name: '飞书群机器人 / Webhook 自动化',
     category: 'workflow',
-    description: '连接飞书群机器人、Asana 或自定义 Webhook，在应用发布上线或触发关键业务动作时自动推送通知。',
-    runtimeEffect: '项目发布时自动推送实时消息卡片，并向子应用注入 window.AtomsWebhook.notify()',
-    accent: '#F06A6A',
+    description: '连接飞书自定义群机器人或任意 Webhook，在应用发布上线、顾客下单或表单提交时自动推送飞书交互卡片。',
+    runtimeEffect: '项目发布与子应用关键事件自动推送飞书卡片 (window.AtomsWebhook.notify)',
+    accent: '#00D6B9',
     fields: [
       {
         key: 'webhookUrl',
-        label: 'Webhook 地址（支持飞书机器人 open.feishu.cn 或任意 JSON Webhook）',
+        label: '飞书机器人或自定义 Webhook 地址',
         placeholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...',
+        helper: '飞书群右上角「设置 → 群机器人 → 添加自定义机器人」即可复制该地址；也可点击下方「一键使用内置联调接收器」直接测试。',
+      },
+      {
+        key: 'secret',
+        label: '飞书签名校验密钥 Secret（如机器人开启了签名校验请填写，未开启留空）',
+        placeholder: '例如：SECxxxxxxxxxxxxxxxx',
+        secret: true,
       },
     ],
   },

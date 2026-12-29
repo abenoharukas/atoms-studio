@@ -211,6 +211,20 @@ export async function fetchSupabaseMigrationSql(projectId: string): Promise<stri
   return data.sql;
 }
 
+export interface WebhookLogItem {
+  id: string;
+  data: Record<string, unknown>;
+  receivedAt: string;
+}
+
+export async function fetchWebhookLogs(): Promise<WebhookLogItem[]> {
+  const ws = getWorkspaceId();
+  const res = await fetch(`/api/webhook-sink/${encodeURIComponent(ws)}`);
+  if (!res.ok) return [];
+  const data = (await res.json()) as { logs: WebhookLogItem[] };
+  return data.logs || [];
+}
+
 export async function streamAgentRun(params: {
   projectId: string;
   prompt: string;

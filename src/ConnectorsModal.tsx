@@ -19,10 +19,13 @@ import { useMemo, useState } from 'react';
 import {
   disconnectConnector,
   fetchSupabaseMigrationSql,
+  fetchWebhookLogs,
+  getWorkspaceId,
   pushProjectToGithub,
   saveConnector,
   testConnector,
 } from './api.ts';
+import type { WebhookLogItem } from './api.ts';
 import type { ConnectorId, WorkspaceConnector } from './types.ts';
 import { CONNECTOR_SPECS } from './types.ts';
 
@@ -49,6 +52,7 @@ export function ConnectorsModal({
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string; url?: string } | null>(null);
   const [sqlPreview, setSqlPreview] = useState<string | null>(null);
   const [copiedSql, setCopiedSql] = useState<boolean>(false);
+  const [webhookLogs, setWebhookLogs] = useState<WebhookLogItem[]>([]);
 
   const connMap = useMemo(() => {
     const m = new Map<ConnectorId, WorkspaceConnector>();
@@ -82,6 +86,9 @@ export function ConnectorsModal({
     setExpandedId(id);
     setFeedback(null);
     setSqlPreview(null);
+    if (id === 'webhook') {
+      void fetchWebhookLogs().then(setWebhookLogs);
+    }
   };
 
   const handleTest = async (id: ConnectorId) => {
@@ -90,6 +97,9 @@ export function ConnectorsModal({
     try {
       const res = await testConnector(id, draftConfig);
       setFeedback({ ok: res.ok, text: res.message });
+      if (id === 'webhook') {
+        setWebhookLogs(await fetchWebhookLogs());
+      }
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : '测试失败' });
     } finally {
@@ -492,6 +502,31 @@ export function ConnectorsModal({
                             <span>生成当前项目 Postgres 建表 SQL</span>
                           </button>
                         )}
+
+                        {spec.id === 'webhook' && (
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            onClick={async () => {
+                              const loopbackUrl = `${window.location.origin}/api/webhook-sink/${encodeURIComponent(getWorkspaceId())}`;
+                              const cfg = { ...draftConfig, webhookUrl: loopbackUrl };
+                              setDraftConfig(cfg);
+                              setTesting(true);
+                              try {
+                                const next = await saveConnector('webhook', cfg, true);
+                                onConnectorsChange(next);
+                                const res = await testConnector('webhook', cfg);
+                                setFeedback({ ok: res.ok, text: res.message });
+                                setWebhookLogs(await fetchWebhookLogs());
+                              } finally {
+                                setTesting(false);
+                              }
+                            }}
+                          >
+                            <Webhook size={13} />
+                            <span>一键启用内置联调接收器并实测</span>
+                          </button>
+                        )}
                       </div>
 
                       <div style={{ display: 'flex', gap: 8 }}>
@@ -516,6 +551,37 @@ export function ConnectorsModal({
                         </button>
                       </div>
                     </div>
+                    {spec.id === 'webhook' && webhookLogs.length > 0 && (
+                      <div style={{ marginTop: 14 }}>
+                        <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--emerald)', marginBottom: 6 }}>
+                          ✓ 实时收到的飞书 / Webhook 回调卡片记录（最近 {webhookLogs.length} 条）：
+                        </div>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 160, overflowY: 'auto' }}>
+                          {webhookLogs.map((item) => (
+                            <div
+                              key={item.id}
+                              style={{
+                                padding: '8px 10px',
+                                borderRadius: 8,
+                                background: 'var(--bg-obsidian)',
+                                border: '1px solid rgba(16, 185, 129, 0.28)',
+                                fontSize: 11.5,
+                              }}
+                            >
+                              <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--amber-bright)', fontWeight: 700 }}>
+                                <span>{String(item.data.title || '🔔 飞书交互卡片')}</span>
+                                <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: 'var(--text-muted)' }}>
+                                  {new Date(item.receivedAt).toLocaleTimeString()}
+                                </span>
+                              </div>
+                              <div style={{ color: 'var(--text-secondary)', marginTop: 3, whiteSpace: 'pre-wrap' }}>
+                                {String(item.data.markdown || JSON.stringify(item.data))}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

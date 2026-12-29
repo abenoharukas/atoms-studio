@@ -6,6 +6,7 @@ export interface AssembleOptions {
   versionNum: number;
   mode: 'studio' | 'published';
   apiOrigin?: string;
+  workspaceId?: string;
   connectors?: WorkspaceConnector[];
 }
 
@@ -151,13 +152,20 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
     async notify(message, payload) {
       if (!HAS_WEBHOOK) return false;
       try {
-        await fetch(API_ORIGIN + '/api/projects/' + encodeURIComponent(PROJECT_ID) + '/webhook-relay', {
+        const res = await fetch(API_ORIGIN + '/api/projects/' + encodeURIComponent(PROJECT_ID) + '/webhook-relay?workspaceId=' + encodeURIComponent(${JSON.stringify(opts.workspaceId || '')}), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ message, payload })
         });
-        showConnectorToast('✓ 已触发 Webhook 自动化通知', '#F06A6A');
-        return true;
+        const data = await res.json().catch(() => ({ ok: res.ok }));
+        if (data && data.ok) {
+          showConnectorToast('✓ 已推送飞书 / Webhook 通知卡片', '#00D6B9');
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage({ type: 'ATOMS_CONNECTOR_EVENT', provider: 'webhook', message }, '*');
+          }
+          return true;
+        }
+        return false;
       } catch (_) {
         return false;
       }
