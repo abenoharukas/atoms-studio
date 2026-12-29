@@ -476,6 +476,12 @@ export function App() {
   }, [workbenchTab, activeProjectId, refreshConnectorLogs]);
 
   useEffect(() => {
+    if (!feishuCardPreview) return;
+    const timer = window.setTimeout(() => setFeishuCardPreview(null), 6500);
+    return () => window.clearTimeout(timer);
+  }, [feishuCardPreview]);
+
+  useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [detail?.messages.length, liveStage]);
 
@@ -563,6 +569,7 @@ export function App() {
 
       setIsBuilding(true);
       setRuntimeError(null);
+      setFeishuCardPreview(null);
       setHudCollapsed(false);
       setPeekRaceModels(false);
       setLiveStream(null);
