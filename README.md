@@ -7,9 +7,9 @@
 
 ## 演示视频与界面截图
 
-<video src="https://github.com/user-attachments/assets/03e252a1-ae4b-44e6-bfbe-5e44d7fc489b" controls width="100%"></video>
+https://github.com/user-attachments/assets/03e252a1-ae4b-44e6-bfbe-5e44d7fc489b
 
-90 秒全流程实测录屏：[直接打开视频](https://github.com/user-attachments/assets/03e252a1-ae4b-44e6-bfbe-5e44d7fc489b) · [视频播放页 Issue #1](https://github.com/abenoharukas/atoms-studio/issues/1)
+90 秒全流程实测录屏：[视频播放页 Issue #1](https://github.com/abenoharukas/atoms-studio/issues/1)
 
 | 工作台首页 | 边编码边渐进渲染 + 实时代码流 | 双模型盲测竞赛与采纳 |
 | --- | --- | --- |
