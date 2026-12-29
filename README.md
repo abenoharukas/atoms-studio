@@ -5,6 +5,18 @@
 
 ---
 
+## 演示视频与界面截图
+
+<video src="https://github.com/user-attachments/assets/8086cb46-f9e1-42d3-81a9-4a89762c7403" controls width="100%"></video>
+
+75 秒完整演示：[直接打开视频](https://github.com/user-attachments/assets/8086cb46-f9e1-42d3-81a9-4a89762c7403) · [视频附件所在 Issue #1](https://github.com/abenoharukas/atoms-studio/issues/1)
+
+| 工作台首页 | 边编码边渐进渲染 + 实时代码流 | 双模型盲测竞赛与采纳 |
+| --- | --- | --- |
+| ![工作台首页](docs/screenshots/01-dashboard.png) | ![边编码边渐进渲染](docs/screenshots/02-streaming-preview.png) | ![双模型盲测竞赛](docs/screenshots/03-race-mode.png) |
+
+---
+
 ## 一、在线体验与核心特性
 
 - **免注册即开即用**：打开在线链接直接进入工作台（支持 `/zh/dashboard` 首页与 `/zh/chat/:projectId` 独立路由）。内置 Cloudflare Workers AI 多模型故障转移网关（`Qwen 2.5 Coder 32B` / `DeepSeek V4.1 Flash` / `GLM-5.3` / `Llama 3.3 70B`），评审**无需注册、无需配置 API Key** 即可直接生成和交互；同时支持在右上角填入自定义 OpenAI 兼容网关。
