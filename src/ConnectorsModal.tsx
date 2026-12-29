@@ -22,7 +22,6 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   clearConnectorLogs,
   disconnectConnector,
-  fetchConnectorLogs,
   fetchSupabaseMigrationSql,
   fetchWebhookLogs,
   getWorkspaceId,
@@ -1035,8 +1034,6 @@ export function ConnectorLogStream({
     </div>
   );
 }
-
-export { fetchConnectorLogs };
 
 function ProviderIcon({ id, color }: { id: ConnectorId; color: string }) {
   switch (id) {

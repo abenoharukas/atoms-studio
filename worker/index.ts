@@ -148,7 +148,7 @@ async function ensureDefaultConnectors(
   workspaceId: string,
   origin: string
 ): Promise<void> {
-  if (!workspaceId || workspaceId === 'public') return;
+  if (!workspaceId) return;
   try {
     const row = await db
       .prepare('SELECT COUNT(*) AS cnt FROM connectors WHERE workspace_id = ?')
@@ -659,6 +659,7 @@ app.delete('/api/projects/:id', async (c) => {
 app.post('/api/projects/:id/runs', async (c) => {
   const projectId = c.req.param('id');
   const body = await c.req.json<{
+    workspaceId?: string;
     prompt: string;
     modelId?: string;
     teamMode?: boolean;
@@ -686,7 +687,9 @@ app.post('/api/projects/:id/runs', async (c) => {
     : null;
   const existingVersion = activeVersionRow ? mapVersion(activeVersionRow) : null;
   const isIteration = Boolean(existingVersion);
-  const activeConnectors = await listWorkspaceConnectors(c.env.DB, projectRow.workspace_id);
+  const targetWorkspaceId = (body.workspaceId || projectRow.workspace_id || 'anon').slice(0, 64);
+  await ensureDefaultConnectors(c.env.DB, targetWorkspaceId, new URL(c.req.url).origin);
+  const activeConnectors = await listWorkspaceConnectors(c.env.DB, targetWorkspaceId);
 
   const abortController = new AbortController();
   c.req.raw.signal.addEventListener('abort', () => abortController.abort(), { once: true });
@@ -2097,14 +2100,17 @@ app.get('/app/:slug', async (c) => {
     return c.html('<h2>应用版本为空</h2>', 404);
   }
 
-  const connectors = await listWorkspaceConnectors(c.env.DB, projectRow.workspace_id);
+  const origin = new URL(c.req.url).origin;
+  const targetWorkspaceId = (c.req.query('workspaceId') || projectRow.workspace_id || 'public').slice(0, 64);
+  await ensureDefaultConnectors(c.env.DB, targetWorkspaceId, origin);
+  const connectors = await listWorkspaceConnectors(c.env.DB, targetWorkspaceId);
   const version = mapVersion(verRow);
   const html = assembleRunnableHtml(version.files, {
     projectId: projectRow.id,
     projectTitle: projectRow.title,
     versionNum: version.versionNum,
     mode: 'published',
-    workspaceId: projectRow.workspace_id,
+    workspaceId: targetWorkspaceId,
     connectors,
   });
 

@@ -118,18 +118,29 @@ function formatModelShort(modelId?: string): string {
 function buildProgressivePreviewHtml(files: VirtualFiles): string {
   const rawHtml = files['index.html'] || '';
   const safeHtml = rawHtml
+    .replace(/<link[^>]+href=["']\.?\/?styles\.css["'][^>]*>/gi, '')
     .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<script[\s\S]*$/gi, '');
+    .replace(/<script[\s\S]*$/gi, '')
+    .replace(/\bclass="([^"]*?)\s+id=([a-zA-Z0-9_-]+)"/gi, 'class="$1" id="$2"');
   const css = files['styles.css'] || '';
+  const styleTag = `<style>
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; transition: background-color 0.2s, color 0.2s; }
+  ${css}
+</style>`;
+
+  if (/<html[\s>]/i.test(safeHtml)) {
+    if (/<\/head>/i.test(safeHtml)) {
+      return safeHtml.replace(/<\/head>/i, `${styleTag}\n</head>`);
+    }
+    return `${styleTag}\n${safeHtml}`;
+  }
+
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<style>
-  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; transition: background-color 0.2s, color 0.2s; }
-  ${css}
-</style>
+${styleTag}
 </head>
 <body>
 ${safeHtml}
@@ -330,7 +341,10 @@ export function App() {
   const runAbortRef = useRef<AbortController | null>(null);
   const lastPreviewPaintRef = useRef<number>(0);
   const queuedPromptsRef = useRef<string[]>([]);
-  queuedPromptsRef.current = queuedPrompts;
+
+  useEffect(() => {
+    queuedPromptsRef.current = queuedPrompts;
+  }, [queuedPrompts]);
 
   const activeRaceMessage = useMemo(() => {
     if (!detail) return null;
@@ -471,9 +485,11 @@ export function App() {
     if (workbenchTab === 'cloud' && activeProjectId) {
       fetchCloudRecords(activeProjectId).then(setCloudRecords);
     } else if (workbenchTab === 'logs') {
-      void refreshConnectorLogs();
+      fetchConnectorLogs()
+        .then(setConnectorLogs)
+        .catch(() => {});
     }
-  }, [workbenchTab, activeProjectId, refreshConnectorLogs]);
+  }, [workbenchTab, activeProjectId]);
 
   useEffect(() => {
     if (!feishuCardPreview) return;
@@ -564,148 +580,157 @@ export function App() {
     ) => {
       const useTeam = opts?.overrideTeamMode ?? teamMode;
       const useRace = opts?.overrideRaceMode ?? raceMode;
-      const abortCtrl = new AbortController();
-      runAbortRef.current = abortCtrl;
+      let currentPrompt: string | undefined = promptText;
+      let currentOpts = opts;
 
       setIsBuilding(true);
-      setRuntimeError(null);
-      setFeishuCardPreview(null);
-      setHudCollapsed(false);
-      setPeekRaceModels(false);
-      setLiveStream(null);
-      setStreamingSrcDoc(null);
-      lastPreviewPaintRef.current = 0;
 
-      setLiveStage({
-        agentId: useTeam ? 'mike' : 'alex',
-        statusText: useTeam
-          ? 'Mike 正在接手任务并组建多智能体流水线...'
-          : '⚡ Alex 直出模式已启动，正在直接流式编写多文件源码...',
-      });
+      while (currentPrompt) {
+        const abortCtrl = new AbortController();
+        runAbortRef.current = abortCtrl;
 
-      try {
-        await streamAgentRun({
-          projectId: targetProjectId,
-          prompt: promptText,
-          modelId: selectedModel,
-          teamMode: useTeam,
-          raceMode: useRace,
-          selectedElement: opts?.element,
-          autoHealError: opts?.healError,
-          customLlm,
-          signal: abortCtrl.signal,
-          onEvent: (ev) => {
-            if (ev.type === 'run_started') {
-              setDetail((prev) =>
-                prev && prev.project.id === targetProjectId
-                  ? { ...prev, messages: [...prev.messages, ev.userMessage] }
-                  : prev
-              );
-            } else if (ev.type === 'agent_stage') {
-              setLiveStage({
-                agentId: ev.agentId,
-                statusText: ev.statusText,
-                toolCard: ev.toolCard,
-              });
-            } else if (ev.type === 'code_stream') {
-              setLiveStream((prev) => ({
-                currentFile: ev.slot === 'B' && prev ? prev.currentFile : ev.currentFile,
-                files: ev.slot === 'B' && prev ? prev.files : ev.files,
-                charsA: ev.slot === 'B' ? prev?.charsA || 0 : ev.charsGenerated,
-                charsB: ev.slot === 'B' ? ev.charsGenerated : prev?.charsB || 0,
-              }));
-              if (ev.slot !== 'B') {
-                setDraftFiles(ev.files);
-                setActiveCodeFile(ev.currentFile);
-                setIsCodeDirty(false);
-                const htmlCandidate = ev.files['index.html'] || '';
-                const now = Date.now();
-                if (
-                  htmlCandidate.trim().length > 24 &&
-                  now - lastPreviewPaintRef.current >= 420
-                ) {
-                  lastPreviewPaintRef.current = now;
-                  setStreamingSrcDoc(buildProgressivePreviewHtml(ev.files));
-                }
-              }
-            } else if (ev.type === 'message_committed') {
-              setDetail((prev) => {
-                if (!prev || prev.project.id !== targetProjectId) return prev;
-                const exists = prev.messages.some((m) => m.id === ev.message.id);
-                return exists
-                  ? prev
-                  : { ...prev, messages: [...prev.messages, ev.message] };
-              });
-            } else if (ev.type === 'version_created') {
-              setLiveStream(null);
-              setStreamingSrcDoc(null);
-              setDetail((prev) => {
-                if (!prev || prev.project.id !== targetProjectId) return prev;
-                return {
-                  ...prev,
-                  project: ev.project,
-                  versions: [ev.version, ...prev.versions.filter((v) => v.id !== ev.version.id)],
-                };
-              });
-              setProjects((prev) => {
-                const rest = prev.filter((p) => p.id !== ev.project.id);
-                return [ev.project, ...rest];
-              });
-              setDraftFiles(ev.version.files);
-              setIsCodeDirty(false);
-              setWorkbenchTab('preview');
-              setPreviewNonce((n) => n + 1);
-            } else if (ev.type === 'race_ready') {
-              setLiveStream(null);
-              setStreamingSrcDoc(null);
-              const [verA, verB] = ev.versions;
-              setDetail((prev) => {
-                if (!prev || prev.project.id !== targetProjectId) return prev;
-                const filtered = prev.versions.filter(
-                  (v) => v.id !== verA.id && v.id !== verB.id
-                );
-                return {
-                  ...prev,
-                  project: ev.project,
-                  versions: [verB, verA, ...filtered],
-                };
-              });
-              setProjects((prev) => {
-                const rest = prev.filter((p) => p.id !== ev.project.id);
-                return [ev.project, ...rest];
-              });
-              setDraftFiles(verA.files);
-              setIsCodeDirty(false);
-              setWorkbenchTab('preview');
-              setPreviewNonce((n) => n + 1);
-            } else if (ev.type === 'run_error') {
-              setLiveStream(null);
-              setStreamingSrcDoc(null);
-              setToastError(`构建异常：${ev.error}`);
-            }
-          },
+        setRuntimeError(null);
+        setFeishuCardPreview(null);
+        setHudCollapsed(false);
+        setPeekRaceModels(false);
+        setLiveStream(null);
+        setStreamingSrcDoc(null);
+        lastPreviewPaintRef.current = 0;
+
+        setLiveStage({
+          agentId: useTeam ? 'mike' : 'alex',
+          statusText: useTeam
+            ? 'Mike 正在接手任务并组建多智能体流水线...'
+            : '⚡ Alex 直出模式已启动，正在直接流式编写多文件源码...',
         });
-      } catch (err) {
-        if (!abortCtrl.signal.aborted) {
-          setToastError(err instanceof Error ? err.message : 'Agent 执行失败');
+
+        try {
+          await streamAgentRun({
+            projectId: targetProjectId,
+            prompt: currentPrompt,
+            modelId: selectedModel,
+            teamMode: useTeam,
+            raceMode: useRace,
+            selectedElement: currentOpts?.element,
+            autoHealError: currentOpts?.healError,
+            customLlm,
+            signal: abortCtrl.signal,
+            onEvent: (ev) => {
+              if (ev.type === 'run_started') {
+                setDetail((prev) =>
+                  prev && prev.project.id === targetProjectId
+                    ? { ...prev, messages: [...prev.messages, ev.userMessage] }
+                    : prev
+                );
+              } else if (ev.type === 'agent_stage') {
+                setLiveStage({
+                  agentId: ev.agentId,
+                  statusText: ev.statusText,
+                  toolCard: ev.toolCard,
+                });
+              } else if (ev.type === 'code_stream') {
+                setLiveStream((prev) => ({
+                  currentFile: ev.slot === 'B' && prev ? prev.currentFile : ev.currentFile,
+                  files: ev.slot === 'B' && prev ? prev.files : ev.files,
+                  charsA: ev.slot === 'B' ? prev?.charsA || 0 : ev.charsGenerated,
+                  charsB: ev.slot === 'B' ? ev.charsGenerated : prev?.charsB || 0,
+                }));
+                if (ev.slot !== 'B') {
+                  setDraftFiles(ev.files);
+                  setActiveCodeFile(ev.currentFile);
+                  setIsCodeDirty(false);
+                  const htmlCandidate = ev.files['index.html'] || '';
+                  const now = Date.now();
+                  if (
+                    htmlCandidate.trim().length > 24 &&
+                    now - lastPreviewPaintRef.current >= 420
+                  ) {
+                    lastPreviewPaintRef.current = now;
+                    setStreamingSrcDoc(buildProgressivePreviewHtml(ev.files));
+                  }
+                }
+              } else if (ev.type === 'message_committed') {
+                setDetail((prev) => {
+                  if (!prev || prev.project.id !== targetProjectId) return prev;
+                  const exists = prev.messages.some((m) => m.id === ev.message.id);
+                  return exists
+                    ? prev
+                    : { ...prev, messages: [...prev.messages, ev.message] };
+                });
+              } else if (ev.type === 'version_created') {
+                setLiveStream(null);
+                setStreamingSrcDoc(null);
+                setDetail((prev) => {
+                  if (!prev || prev.project.id !== targetProjectId) return prev;
+                  return {
+                    ...prev,
+                    project: ev.project,
+                    versions: [ev.version, ...prev.versions.filter((v) => v.id !== ev.version.id)],
+                  };
+                });
+                setProjects((prev) => {
+                  const rest = prev.filter((p) => p.id !== ev.project.id);
+                  return [ev.project, ...rest];
+                });
+                setDraftFiles(ev.version.files);
+                setIsCodeDirty(false);
+                setWorkbenchTab('preview');
+                setPreviewNonce((n) => n + 1);
+              } else if (ev.type === 'race_ready') {
+                setLiveStream(null);
+                setStreamingSrcDoc(null);
+                const [verA, verB] = ev.versions;
+                setDetail((prev) => {
+                  if (!prev || prev.project.id !== targetProjectId) return prev;
+                  const filtered = prev.versions.filter(
+                    (v) => v.id !== verA.id && v.id !== verB.id
+                  );
+                  return {
+                    ...prev,
+                    project: ev.project,
+                    versions: [verB, verA, ...filtered],
+                  };
+                });
+                setProjects((prev) => {
+                  const rest = prev.filter((p) => p.id !== ev.project.id);
+                  return [ev.project, ...rest];
+                });
+                setDraftFiles(verA.files);
+                setIsCodeDirty(false);
+                setWorkbenchTab('preview');
+                setPreviewNonce((n) => n + 1);
+              } else if (ev.type === 'run_error') {
+                setLiveStream(null);
+                setStreamingSrcDoc(null);
+                setToastError(`构建异常：${ev.error}`);
+              }
+            },
+          });
+        } catch (err) {
+          if (!abortCtrl.signal.aborted) {
+            setToastError(err instanceof Error ? err.message : 'Agent 执行失败');
+          }
         }
-      } finally {
+
         if (runAbortRef.current === abortCtrl) {
           runAbortRef.current = null;
         }
         setLiveStream(null);
         setStreamingSrcDoc(null);
-        const pending = queuedPromptsRef.current;
-        if (!abortCtrl.signal.aborted && pending.length > 0) {
-          const [nextPrompt, ...rest] = pending;
+
+        if (!abortCtrl.signal.aborted && queuedPromptsRef.current.length > 0) {
+          const [nextPrompt, ...rest] = queuedPromptsRef.current;
           queuedPromptsRef.current = rest;
           setQueuedPrompts(rest);
-          void executeAgentBuild(targetProjectId, nextPrompt);
+          currentPrompt = nextPrompt;
+          currentOpts = undefined;
         } else {
-          setIsBuilding(false);
-          setLiveStage(null);
+          currentPrompt = undefined;
         }
       }
+
+      setIsBuilding(false);
+      setLiveStage(null);
     },
     [selectedModel, customLlm, teamMode, raceMode]
   );
@@ -748,7 +773,11 @@ export function App() {
     setChatInput('');
 
     if (isBuilding) {
-      setQueuedPrompts((prev) => [...prev, trimmed]);
+      setQueuedPrompts((prev) => {
+        const next = [...prev, trimmed];
+        queuedPromptsRef.current = next;
+        return next;
+      });
       return;
     }
 
@@ -1647,7 +1676,13 @@ export function App() {
                         <button
                           type="button"
                           style={{ background: 'none', border: 0, color: 'var(--ink-55)', cursor: 'pointer' }}
-                          onClick={() => setQueuedPrompts((prev) => prev.filter((_, i) => i !== idx))}
+                          onClick={() =>
+                            setQueuedPrompts((prev) => {
+                              const next = prev.filter((_, i) => i !== idx);
+                              queuedPromptsRef.current = next;
+                              return next;
+                            })
+                          }
                         >
                           ×
                         </button>

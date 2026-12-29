@@ -301,6 +301,7 @@ export async function streamAgentRun(params: {
     headers: { 'Content-Type': 'application/json' },
     signal: params.signal,
     body: JSON.stringify({
+      workspaceId: getWorkspaceId(),
       prompt: params.prompt,
       modelId: params.modelId,
       teamMode: params.teamMode,
@@ -347,12 +348,31 @@ export async function streamAgentRun(params: {
   }
 }
 
-export function exportStandaloneHtml(title: string, files: VirtualFiles): void {
-  const html = files['index.html'] || '';
+export function buildStandaloneExportHtml(title: string, files: VirtualFiles): string {
+  const rawHtml = files['index.html'] || '';
   const css = files['styles.css'] || '';
   const js = files['app.js'] || '';
 
+  const cleanedHtml = rawHtml
+    .replace(/<link[^>]+href=["']\.?\/?styles\.css["'][^>]*>/gi, '')
+    .replace(/<script[^>]+src=["']\.?\/?app\.js["'][^>]*><\/script>/gi, '')
+    .replace(/\bclass="([^"]*?)\s+id=([a-zA-Z0-9_-]+)"/gi, 'class="$1" id="$2"');
+
   const localPolyfill = `<script>
+window.AtomsConnectors = window.AtomsConnectors || { active: [] };
+window.AtomsAnalytics = window.AtomsAnalytics || { track: function(){} };
+window.AtomsAds = window.AtomsAds || { trackConversion: function(){} };
+window.AtomsWebhook = window.AtomsWebhook || {
+  async notify() { return { ok: true, offline: true }; }
+};
+window.AtomsStripe = window.AtomsStripe || {
+  checkout(opts) {
+    const item = (opts && (opts.name || opts.itemName)) || '订单支付';
+    const amt = (opts && opts.amount) || '';
+    const ok = window.confirm('离线演示收银台：确认支付 ' + item + (amt ? ' (¥' + amt + ')' : '') + '？');
+    return Promise.resolve({ paid: ok, mode: 'offline' });
+  }
+};
 window.AtomsCloud = window.AtomsCloud || {
   async list(c){ const m=JSON.parse(localStorage.getItem('atoms_'+c)||'{}'); return Object.keys(m).map(k=>({key:k,value:m[k]})); },
   async get(c,k){ const m=JSON.parse(localStorage.getItem('atoms_'+c)||'{}'); return m[k]??null; },
@@ -361,21 +381,42 @@ window.AtomsCloud = window.AtomsCloud || {
 };
 </script>`;
 
-  const doc = `<!DOCTYPE html>
+  const styleBlock = `<style>${css}</style>`;
+  const scriptBlock = `<script>${js}</script>`;
+
+  if (/<html[\s>]/i.test(cleanedHtml)) {
+    let out = cleanedHtml;
+    if (/<\/head>/i.test(out)) {
+      out = out.replace(/<\/head>/i, `${styleBlock}\n${localPolyfill}\n</head>`);
+    } else {
+      out = `${styleBlock}\n${localPolyfill}\n${out}`;
+    }
+    if (/<\/body>/i.test(out)) {
+      out = out.replace(/<\/body>/i, `${scriptBlock}\n</body>`);
+    } else {
+      out = `${out}\n${scriptBlock}`;
+    }
+    return out;
+  }
+
+  return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>${title}</title>
-<style>${css}</style>
+${styleBlock}
 ${localPolyfill}
 </head>
 <body>
-${html}
-<script>${js}</script>
+${cleanedHtml}
+${scriptBlock}
 </body>
 </html>`;
+}
 
+export function exportStandaloneHtml(title: string, files: VirtualFiles): void {
+  const doc = buildStandaloneExportHtml(title, files);
   const blob = new Blob([doc], { type: 'text/html;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

@@ -9,6 +9,7 @@ import {
 } from '../worker/agents.ts';
 import { computeFeishuSign } from '../worker/index.ts';
 import { assembleRunnableHtml } from '../worker/runtime-bridge.ts';
+import { buildStandaloneExportHtml } from '../src/api.ts';
 
 describe('SSE Token & Incremental Code Stream Parser', () => {
   it('extracts tokens from Workers AI and OpenAI SSE payloads', () => {
@@ -108,5 +109,20 @@ describe('Feishu Bot Webhook Signature & Runtime Sandbox Injection', () => {
     assert.ok(html.includes('ATOMS_INSPECT_TOGGLE'));
     assert.ok(html.includes('window.AtomsStripe'));
     assert.ok(html.includes('window.AtomsWebhook'));
+  });
+
+  it('exports full HTML documents cleanly without nesting DOCTYPE and includes offline connector polyfills', () => {
+    const exported = buildStandaloneExportHtml('Amber Cafe', {
+      'index.html': '<!DOCTYPE html><html><head><link rel="stylesheet" href="./styles.css"></head><body><main>Amber</main><script src="app.js"></script></body></html>',
+      'styles.css': 'main { color: #b45309; }',
+      'app.js': 'window.AtomsWebhook.notify("test");',
+    });
+
+    assert.equal((exported.match(/<!DOCTYPE html>/gi) || []).length, 1);
+    assert.ok(!exported.includes('href="./styles.css"'));
+    assert.ok(!exported.includes('src="app.js"'));
+    assert.ok(exported.includes('window.AtomsCloud'));
+    assert.ok(exported.includes('window.AtomsStripe'));
+    assert.ok(exported.includes('window.AtomsWebhook'));
   });
 });

@@ -114,7 +114,7 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
   window.AtomsStripe = {
     checkout(opts) {
       const info = opts || {};
-      const itemName = info.name || '订单支付';
+      const itemName = info.name || info.itemName || '订单支付';
       const amount = info.amount ?? 39;
       if (STRIPE_CFG && STRIPE_CFG.paymentLink && /^https:\\/\\//i.test(STRIPE_CFG.paymentLink)) {
         window.open(STRIPE_CFG.paymentLink, '_blank', 'noopener,noreferrer');
