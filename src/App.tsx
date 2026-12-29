@@ -327,6 +327,11 @@ export function App() {
   const [connectorLogs, setConnectorLogs] = useState<ConnectorExecutionLog[]>([]);
   const [toastError, setToastError] = useState<string | null>(null);
   const [feishuCardPreview, setFeishuCardPreview] = useState<{ title: string; body: string; time: string } | null>(null);
+  const [smokeReport, setSmokeReport] = useState<{
+    ok: boolean;
+    elementCount: number;
+    interactiveCount: number;
+  } | null>(null);
 
   const refreshConnectorLogs = useCallback(async () => {
     const list = await fetchConnectorLogs().catch(() => []);
@@ -375,6 +380,7 @@ export function App() {
         setSelectedModel(d.project.modelId || AVAILABLE_MODELS[0].id);
         setPublishSlugInput(d.project.publishedSlug || '');
         setRuntimeError(null);
+        setSmokeReport(null);
         setSelectedElement(null);
         setInspectMode(false);
         const ver =
@@ -447,6 +453,9 @@ export function App() {
 
   useEffect(() => {
     function handleMessage(ev: MessageEvent) {
+      if (iframeRef.current?.contentWindow && ev.source !== iframeRef.current.contentWindow) {
+        return;
+      }
       const data = ev.data;
       if (!data || typeof data !== 'object') return;
       if (data.type === 'ATOMS_ELEMENT_SELECTED' && data.element) {
@@ -459,6 +468,12 @@ export function App() {
         composerInputRef.current?.focus();
       } else if (data.type === 'ATOMS_RUNTIME_ERROR' && data.message) {
         setRuntimeError(String(data.message));
+      } else if (data.type === 'ATOMS_SMOKE_REPORT') {
+        setSmokeReport({
+          ok: Boolean(data.ok),
+          elementCount: Number(data.elementCount || 0),
+          interactiveCount: Number(data.interactiveCount || 0),
+        });
       } else if (data.type === 'ATOMS_CLOUD_MUTATED' && activeProjectId) {
         fetchCloudRecords(activeProjectId).then((recs) => {
           setCloudRecords(recs);
@@ -590,6 +605,7 @@ export function App() {
         runAbortRef.current = abortCtrl;
 
         setRuntimeError(null);
+        setSmokeReport(null);
         setFeishuCardPreview(null);
         setHudCollapsed(false);
         setPeekRaceModels(false);
@@ -805,6 +821,7 @@ export function App() {
       setDraftFiles(res.version.files);
       setIsCodeDirty(false);
       setRuntimeError(null);
+      setSmokeReport(null);
       setPreviewNonce((n) => n + 1);
     } catch (err) {
       setToastError(err instanceof Error ? err.message : '版本切换失败');
@@ -2055,10 +2072,30 @@ export function App() {
                               : `atoms://preview/${detail.project.id}`}
                             {inspectMode ? ' · [点选元素模式开启]' : ''}
                           </span>
-                          {streamingSrcDoc && (
+                          {streamingSrcDoc ? (
                             <span className="streaming-preview-pill">
                               ⚡ 边写边实时渲染中 ({liveStream?.currentFile || 'index.html'})
                             </span>
+                          ) : (
+                            smokeReport && (
+                              <span
+                                title="工作台预览运行在无 allow-same-origin 的独立 opaque-origin 隔离沙盒中，并已完成真实 DOM 交互节点自检"
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: 600,
+                                  padding: '1px 8px',
+                                  borderRadius: 999,
+                                  background: smokeReport.ok
+                                    ? 'rgba(5, 150, 105, 0.10)'
+                                    : 'rgba(245, 158, 11, 0.14)',
+                                  color: smokeReport.ok ? 'var(--emerald)' : '#B45309',
+                                }}
+                              >
+                                {smokeReport.ok
+                                  ? `🔒 隔离沙盒 · ${smokeReport.interactiveCount} 交互节点就绪`
+                                  : '⚠ 沙盒检测到异常'}
+                              </span>
+                            )
                           )}
                         </div>
                         <div>
@@ -2086,6 +2123,7 @@ export function App() {
                         <iframe
                           title="Atoms Progressive Streaming Viewer"
                           className="preview-iframe"
+                          sandbox=""
                           srcDoc={streamingSrcDoc}
                         />
                       ) : (
@@ -2093,6 +2131,7 @@ export function App() {
                           ref={iframeRef}
                           title="Atoms App Viewer"
                           className="preview-iframe"
+                          sandbox="allow-scripts allow-forms allow-modals allow-popups"
                           src={`/api/projects/${encodeURIComponent(detail.project.id)}/preview?versionId=${encodeURIComponent(activeVersion?.id || '')}&workspaceId=${encodeURIComponent(getWorkspaceId())}&n=${previewNonce}`}
                           onLoad={() => {
                             if (inspectMode) {
@@ -2801,7 +2840,14 @@ function MessageCard({
             {msg.meta.toolCards.map((tc) => (
               <div key={tc.id} className="tool-card-row">
                 <div className="tool-card-left">
-                  <span style={{ color: 'var(--emerald)', fontWeight: 700 }}>✓</span>
+                  <span
+                    style={{
+                      color: tc.status === 'warn' ? '#D97706' : 'var(--emerald)',
+                      fontWeight: 700,
+                    }}
+                  >
+                    {tc.status === 'warn' ? '⚠' : tc.tool === 'auto_repair' ? '⚡' : '✓'}
+                  </span>
                   <span>{tc.label}</span>
                 </div>
                 {tc.detail && <span className="tool-card-detail">{tc.detail}</span>}

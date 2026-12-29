@@ -16,6 +16,7 @@
     "deploy": "pnpm run build && wrangler deploy"
   },
   "dependencies": {
+    "acorn": "^8.19.2",
     "hono": "^5.0.6",
     "lucide-react": "^1.96.0",
     "react": "^19.3.1",

@@ -1,4 +1,5 @@
 import type { VirtualFiles, WorkspaceConnector } from '../src/types.ts';
+import { sanitizeHtmlAttributes } from './verifier.ts';
 
 export interface AssembleOptions {
   projectId: string;
@@ -196,6 +197,31 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
 })();
 </script>`;
 
+  const sandboxStorageShim = `
+<script>
+(function() {
+  function createMemoryStorage() {
+    var store = Object.create(null);
+    return {
+      getItem: function(k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+      setItem: function(k, v) { store[String(k)] = String(v); },
+      removeItem: function(k) { delete store[k]; },
+      clear: function() { store = Object.create(null); },
+      key: function(i) { return Object.keys(store)[i] || null; },
+      get length() { return Object.keys(store).length; }
+    };
+  }
+  try {
+    var testKey = '__atoms_sbx_probe__';
+    window.localStorage.setItem(testKey, '1');
+    window.localStorage.removeItem(testKey);
+  } catch (_) {
+    try { Object.defineProperty(window, 'localStorage', { value: createMemoryStorage(), configurable: true }); } catch (_) {}
+    try { Object.defineProperty(window, 'sessionStorage', { value: createMemoryStorage(), configurable: true }); } catch (_) {}
+  }
+})();
+</script>`;
+
   const cloudSdkScript = `
 <script>
 (function() {
@@ -292,6 +318,7 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
       ? `
 <script>
 (function() {
+  var bootErrors = [];
   function post(payload) {
     if (window.parent && window.parent !== window) {
       window.parent.postMessage(payload, '*');
@@ -299,9 +326,11 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
   }
 
   window.addEventListener('error', function(ev) {
+    var msg = ev.message || 'Runtime script error';
+    bootErrors.push(msg);
     post({
       type: 'ATOMS_RUNTIME_ERROR',
-      message: ev.message || 'Runtime script error',
+      message: msg,
       line: ev.lineno || 0,
       col: ev.colno || 0
     });
@@ -309,7 +338,34 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
 
   window.addEventListener('unhandledrejection', function(ev) {
     const reason = ev.reason instanceof Error ? ev.reason.message : String(ev.reason || 'Unhandled promise rejection');
+    bootErrors.push(reason);
     post({ type: 'ATOMS_RUNTIME_ERROR', message: reason, line: 0, col: 0 });
+  });
+
+  function runSmokeProbe() {
+    try {
+      var allEls = document.body ? document.body.querySelectorAll('*').length : 0;
+      var controls = document.body
+        ? document.body.querySelectorAll('button, input, select, textarea, a[href], [role="button"]').length
+        : 0;
+      var textLen = document.body ? (document.body.innerText || '').trim().length : 0;
+      var ok = bootErrors.length === 0 && allEls > 0 && (textLen > 0 || controls > 0);
+      post({
+        type: 'ATOMS_SMOKE_REPORT',
+        ok: ok,
+        elementCount: allEls,
+        interactiveCount: controls,
+        textLength: textLen,
+        bootErrors: bootErrors.slice(0, 3)
+      });
+    } catch (_) {}
+  }
+
+  window.addEventListener('DOMContentLoaded', function() {
+    setTimeout(runSmokeProbe, 380);
+  });
+  window.addEventListener('load', function() {
+    setTimeout(runSmokeProbe, 420);
   });
 
   const origError = console.error;
@@ -403,16 +459,17 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
   <button onclick="this.parentElement.remove()" aria-label="Close badge" style="background:none;border:0;color:#9CA3AF;cursor:pointer;padding:0 2px;font-size:13px;">×</button>
 </div>`;
 
-  // Strip external ./styles.css and ./app.js references & heal common LLM quote-drop typo (class="foo id=bar")
-  let cleanedHtml = rawHtml
-    .replace(/<link[^>]+href=["']\.?\/?styles\.css["'][^>]*>/gi, '')
-    .replace(/<script[^>]+src=["']\.?\/?app\.js["'][^>]*><\/script>/gi, '')
-    .replace(/\bclass="([^"]*?)\s+id=([a-zA-Z0-9_-]+)"/gi, 'class="$1" id="$2"');
+  // Strip external ./styles.css and ./app.js references & heal common LLM quote-drop typos
+  let cleanedHtml = sanitizeHtmlAttributes(
+    rawHtml
+      .replace(/<link[^>]+href=["']\.?\/?styles\.css["'][^>]*>/gi, '')
+      .replace(/<script[^>]+src=["']\.?\/?app\.js["'][^>]*><\/script>/gi, '')
+  );
 
   const styleBlock = `<style id="__atoms_styles__">\n${rawCss}\n</style>`;
   const appScriptBlock = `<script id="__atoms_app_js__">\n${rawJs}\n</script>`;
 
-  const headExtras = `${ connectorHeadTags.join('\n  ') }\n${styleBlock}\n${cloudSdkScript}\n${connectorsRuntimeScript}\n${opts.mode === 'studio' ? studioBridgeScript : ''}`;
+  const headExtras = `${connectorHeadTags.join('\n  ')}\n${styleBlock}\n${sandboxStorageShim}\n${cloudSdkScript}\n${connectorsRuntimeScript}\n${opts.mode === 'studio' ? studioBridgeScript : ''}`;
 
   if (!/<html[\s>]/i.test(cleanedHtml)) {
     return `<!DOCTYPE html>

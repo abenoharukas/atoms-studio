@@ -19,7 +19,12 @@ import type {
   WorkspaceConnector,
 } from '../src/types.ts';
 import { AVAILABLE_MODELS, CONNECTOR_SPECS } from '../src/types.ts';
-import { buildDirectPlan, runAlexEngineer, runPlanningAgents } from './agents.ts';
+import {
+  buildDirectPlan,
+  buildMikeDispatchBrief,
+  runAlexEngineer,
+  runPlanningAgents,
+} from './agents.ts';
 import { assembleRunnableHtml } from './runtime-bridge.ts';
 import { ensureSeeded } from './seed.ts';
 
@@ -744,17 +749,39 @@ app.post('/api/projects/:id/runs', async (c) => {
 
         await sendEvent({ type: 'run_started', runId: crypto.randomUUID(), userMessage: userMsg });
 
-        // Stage 1: Team Mode (Mike + Emma + Bob) OR Direct Engineer Mode (Alex Direct)
+        // Stage 1: Team Mode (Mike Coordinator -> Independent Emma PRD Call -> Independent Bob Architect Call)
         if (teamMode) {
-          await sendEvent({
-            type: 'agent_stage',
-            agentId: 'mike',
-            statusText: isIteration
-              ? 'Mike 正在分析增量修改范围与现有文件依赖...'
-              : 'Mike 正在拆解产品需求并协调专家团队...',
-            steps: ['读取用户意图与上下文约束', '制定多智能体交付简报'],
+          const mikeDispatch = buildMikeDispatchBrief({
+            prompt,
+            isIteration,
+            currentTitle: projectRow.title,
+            selectedElement: body.selectedElement,
+            autoHealError: body.autoHealError,
+            raceMode,
+            activeConnectors,
           });
 
+          const mikeMsg = await insertMessage(c.env.DB, {
+            projectId,
+            seq: seq++,
+            role: 'agent',
+            agentId: 'mike',
+            content: mikeDispatch.content,
+            meta: {
+              steps: mikeDispatch.steps,
+              briefTo: ['emma', 'bob', 'alex'],
+            },
+          });
+          await sendEvent({ type: 'message_committed', message: mikeMsg });
+
+          const emmaT0 = Date.now();
+          await sendEvent({
+            type: 'agent_stage',
+            agentId: 'emma',
+            statusText: 'Emma 正在独立推理用户场景、核心功能清单与交互验收标准...',
+          });
+
+          let bobT0 = Date.now();
           activePlan = await runPlanningAgents({
             env: c.env,
             prompt,
@@ -766,80 +793,70 @@ app.post('/api/projects/:id/runs', async (c) => {
             preferredModel,
             customLlm: body.customLlm,
             activeConnectors,
-          });
-
-          if (abortController.signal.aborted) throw new Error('ABORTSIGNAL');
-
-          const mikeMsg = await insertMessage(c.env.DB, {
-            projectId,
-            seq: seq++,
-            role: 'agent',
-            agentId: 'mike',
-            content: activePlan.mikeBrief,
-            meta: {
-              steps: [
-                isIteration ? `锁定现有版本 v${existingVersion!.versionNum} 基线` : '初始化新应用工程空间',
-                body.selectedElement ? `定向绑定 DOM 元素 ${body.selectedElement.selector}` : '拆解核心交互与数据持久化边界',
-                raceMode ? '开启双模型竞赛模式 (Race Mode) 并发派单给 @Alex' : '向 @Emma @Bob @Alex 派发协同开发任务',
-              ],
-              briefTo: ['emma', 'bob', 'alex'],
-            },
-          });
-          await sendEvent({ type: 'message_committed', message: mikeMsg });
-
-          await sendEvent({
-            type: 'agent_stage',
-            agentId: 'emma',
-            statusText: 'Emma 正在收敛 PRD 功能清单与交互验收标准...',
-          });
-
-          const emmaMsg = await insertMessage(c.env.DB, {
-            projectId,
-            seq: seq++,
-            role: 'agent',
-            agentId: 'emma',
-            content: activePlan.emmaSummary,
-            meta: {
-              blueprint: activePlan.blueprint,
-              toolCards: [
-                {
-                  id: crypto.randomUUID(),
-                  tool: 'plan_prd',
-                  label: 'Generate Product Spec',
-                  detail: `${activePlan.blueprint.coreFeatures.length} core features`,
-                  status: 'done',
+            onEmmaReady: async (emmaOut) => {
+              if (abortController.signal.aborted) throw new Error('ABORTSIGNAL');
+              const emmaMsg = await insertMessage(c.env.DB, {
+                projectId,
+                seq: seq++,
+                role: 'agent',
+                agentId: 'emma',
+                content: emmaOut.emmaSummary,
+                meta: {
+                  modelUsed: emmaOut.modelUsed,
+                  durationMs: Date.now() - emmaT0,
+                  toolCards: [
+                    {
+                      id: crypto.randomUUID(),
+                      tool: 'plan_prd',
+                      label: 'Synthesize Product Spec (Emma LLM)',
+                      detail: `${emmaOut.coreFeatures.length} features · ${emmaOut.interactionNotes.length} acceptance rules`,
+                      status: 'done',
+                    },
+                  ],
                 },
-              ],
+              });
+              await sendEvent({ type: 'message_committed', message: emmaMsg });
+
+              bobT0 = Date.now();
+              await sendEvent({
+                type: 'agent_stage',
+                agentId: 'bob',
+                statusText: 'Bob 已接收 Emma 的 PRD，正在独立设计 D1 集合与 DOM ID 绑定契约...',
+              });
             },
-          });
-          await sendEvent({ type: 'message_committed', message: emmaMsg });
-
-          await sendEvent({
-            type: 'agent_stage',
-            agentId: 'bob',
-            statusText: 'Bob 正在设计三层文件结构与 AtomsCloud D1 数据集合...',
-          });
-
-          const bobMsg = await insertMessage(c.env.DB, {
-            projectId,
-            seq: seq++,
-            role: 'agent',
-            agentId: 'bob',
-            content: activePlan.bobSummary,
-            meta: {
-              toolCards: [
-                {
-                  id: crypto.randomUUID(),
-                  tool: 'design_schema',
-                  label: 'Configure AtomsCloud Collections',
-                  target: activePlan.blueprint.cloudCollections.map((col) => col.name).join(', '),
-                  detail: activePlan.blueprint.designDirection.slice(0, 48),
-                  status: 'done',
+            onBobReady: async (bobOut, mergedBlueprint) => {
+              if (abortController.signal.aborted) throw new Error('ABORTSIGNAL');
+              const contractPreview = (bobOut.domContracts || [])
+                .slice(0, 3)
+                .map((d) => `#${d.id}`)
+                .join(', ');
+              const bobMsg = await insertMessage(c.env.DB, {
+                projectId,
+                seq: seq++,
+                role: 'agent',
+                agentId: 'bob',
+                content: bobOut.bobSummary,
+                meta: {
+                  blueprint: mergedBlueprint,
+                  modelUsed: bobOut.modelUsed,
+                  durationMs: Date.now() - bobT0,
+                  toolCards: [
+                    {
+                      id: crypto.randomUUID(),
+                      tool: 'design_schema',
+                      label: 'Lock D1 Schema & DOM Contract (Bob LLM)',
+                      target: bobOut.cloudCollections.map((col) => col.name).join(', '),
+                      detail: contractPreview
+                        ? `DOM anchors: ${contractPreview}`
+                        : bobOut.designDirection.slice(0, 46),
+                      status: 'done',
+                    },
+                  ],
                 },
-              ],
+              });
+              await sendEvent({ type: 'message_committed', message: bobMsg });
             },
           });
-          await sendEvent({ type: 'message_committed', message: bobMsg });
         }
 
         if (abortController.signal.aborted) throw new Error('ABORTSIGNAL');
@@ -881,6 +898,13 @@ app.post('/api/projects/:id/runs', async (c) => {
               activeConnectors,
               signal: abortController.signal,
               excludeModel: slot === 'B' ? modelA : undefined,
+              onRepairNotice: async (errs) => {
+                await sendEvent({
+                  type: 'agent_stage',
+                  agentId: 'alex',
+                  statusText: `🔧 竞赛候选方案 #${slot} 静态 AST/DOM 校验捕获 ${errs.length} 处问题，正在自动回炉修复...`,
+                });
+              },
               onStreamProgress: async (snap) => {
                 if (slot === 'A') latestPartialFiles = snap.files;
                 await sendEvent({
@@ -1096,6 +1120,13 @@ app.post('/api/projects/:id/runs', async (c) => {
           customLlm: body.customLlm,
           activeConnectors,
           signal: abortController.signal,
+          onRepairNotice: async (errs) => {
+            await sendEvent({
+              type: 'agent_stage',
+              agentId: 'alex',
+              statusText: `🔧 AST 语法与 DOM 契约静态校验捕获 ${errs.length} 处问题，Alex 正在执行定向自动修复...`,
+            });
+          },
           onStreamProgress: async (snap) => {
             latestPartialFiles = snap.files;
             await sendEvent({
@@ -1979,6 +2010,7 @@ app.get('/api/projects/:id/preview', async (c) => {
     projectTitle: projectRow.title,
     versionNum: version.versionNum,
     mode: 'studio',
+    apiOrigin: origin,
     workspaceId,
     connectors,
   });
@@ -1987,6 +2019,8 @@ app.get('/api/projects/:id/preview', async (c) => {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
+      'Content-Security-Policy': "frame-ancestors 'self'; object-src 'none'; base-uri 'none'",
+      'X-Content-Type-Options': 'nosniff',
     },
   });
 });
@@ -2110,6 +2144,7 @@ app.get('/app/:slug', async (c) => {
     projectTitle: projectRow.title,
     versionNum: version.versionNum,
     mode: 'published',
+    apiOrigin: origin,
     workspaceId: targetWorkspaceId,
     connectors,
   });
@@ -2117,6 +2152,8 @@ app.get('/app/:slug', async (c) => {
   return new Response(html, {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy': "object-src 'none'; base-uri 'none'",
+      'X-Content-Type-Options': 'nosniff',
     },
   });
 });

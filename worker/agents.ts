@@ -1,11 +1,13 @@
 import type {
   CustomLlmConfig,
+  DomContractItem,
   ProjectBlueprint,
   SelectedElementContext,
   ToolCard,
   VirtualFiles,
   WorkspaceConnector,
 } from '../src/types.ts';
+import { verifyGeneratedApp } from './verifier.ts';
 
 interface ChatTurn {
   role: 'system' | 'user' | 'assistant';
@@ -263,6 +265,27 @@ export async function invokeLlm(
   throw new Error(`所有模型节点均不可用: ${errors.join(' | ')}`);
 }
 
+export interface EmmaProductOutput {
+  projectTitle: string;
+  tagline: string;
+  versionLabel: string;
+  emmaSummary: string;
+  productGoal: string;
+  targetAudience: string;
+  coreFeatures: string[];
+  interactionNotes: string[];
+  modelUsed: string;
+}
+
+export interface BobArchitectureOutput {
+  bobSummary: string;
+  cloudCollections: ProjectBlueprint['cloudCollections'];
+  domContracts: DomContractItem[];
+  filePlan: ProjectBlueprint['filePlan'];
+  designDirection: string;
+  modelUsed: string;
+}
+
 export interface PlanOutput {
   projectTitle: string;
   tagline: string;
@@ -272,20 +295,18 @@ export interface PlanOutput {
   bobSummary: string;
   blueprint: ProjectBlueprint;
   modelUsed: string;
+  emmaModelUsed?: string;
+  bobModelUsed?: string;
 }
 
-export async function runPlanningAgents(opts: {
-  env: Env;
-  prompt: string;
+function buildPlanningContextHints(opts: {
   isIteration: boolean;
   currentTitle?: string;
   existingFiles?: VirtualFiles;
   selectedElement?: SelectedElementContext;
   autoHealError?: string;
-  preferredModel: string;
-  customLlm?: CustomLlmConfig;
   activeConnectors?: WorkspaceConnector[];
-}): Promise<PlanOutput> {
+}): string[] {
   const contextHints: string[] = [];
   const enabledConnIds = (opts.activeConnectors || []).filter((c) => c.enabled).map((c) => c.providerId);
   if (enabledConnIds.length > 0) {
@@ -306,84 +327,259 @@ export async function runPlanningAgents(opts: {
   if (opts.autoHealError) {
     contextHints.push(`检测到沙盒运行时异常需要自愈修复：${opts.autoHealError}`);
   }
+  return contextHints;
+}
 
-  const systemPrompt = `你是 Atoms 多智能体研发团队的规划中枢（包含 Team Leader Mike、Product Manager Emma、Architect Bob）。
-请根据用户需求输出纯 JSON（不要包裹额外解释），格式严格如下：
+export function buildMikeDispatchBrief(opts: {
+  prompt: string;
+  isIteration: boolean;
+  currentTitle?: string;
+  selectedElement?: SelectedElementContext;
+  autoHealError?: string;
+  raceMode?: boolean;
+  activeConnectors?: WorkspaceConnector[];
+}): { content: string; steps: string[] } {
+  const enabledConns = (opts.activeConnectors || []).filter((c) => c.enabled).map((c) => c.providerId);
+  const scopeDesc = opts.autoHealError
+    ? `收到沙盒运行时异常告警，启动紧急自愈流水线`
+    : opts.selectedElement
+      ? `锁定点选目标组件 \`${opts.selectedElement.selector}\` 执行定向增量改造`
+      : opts.isIteration
+        ? `基于现有工程「${opts.currentTitle || '当前应用'}」执行增量迭代升级`
+        : `初始化新项目需求「${deriveCleanTitle(opts.prompt)}」`;
+
+  const connNote =
+    enabledConns.length > 0 ? `（同步挂载 ${enabledConns.slice(0, 3).join('/')} 连接器能力）` : '';
+  const modeNote = opts.raceMode
+    ? '随后由 @Alex 启动双模型盲测竞赛并发编码'
+    : '随后交由 @Alex 流式编写源码并执行 AST 与 DOM 契约校验';
+
+  return {
+    content: `${scopeDesc}${connNote}：请 @Emma 先独立收敛用户场景与交互验收标准，再交接给 @Bob 基于 PRD 设计 AtomsCloud 数据表与核心 DOM ID 契约，${modeNote}。`,
+    steps: [
+      opts.isIteration ? '读取现有版本文件快照与变更边界' : '建立全新隔离工作区与任务上下文',
+      opts.selectedElement
+        ? `挂载局部 DOM 选择器 ${opts.selectedElement.selector}`
+        : '启动 @Emma (PRD) -> @Bob (DOM/D1 契约) 独立串接链路',
+      opts.raceMode
+        ? '准备双模型并发盲测竞技场与自动语法校验'
+        : '开启 @Alex 实时流式编码与 AST/DOM 自动修复网关',
+    ],
+  };
+}
+
+export async function runEmmaProductAgent(opts: {
+  env: Env;
+  prompt: string;
+  isIteration: boolean;
+  currentTitle?: string;
+  existingFiles?: VirtualFiles;
+  selectedElement?: SelectedElementContext;
+  autoHealError?: string;
+  preferredModel: string;
+  customLlm?: CustomLlmConfig;
+  activeConnectors?: WorkspaceConnector[];
+}): Promise<EmmaProductOutput> {
+  const hints = buildPlanningContextHints(opts);
+  const systemPrompt = `你是 Atoms 团队的产品经理 Emma。请独立分析用户诉求并输出结构化产品规格 JSON（仅输出纯 JSON，不要任何额外解释）：
 {
   "projectTitle": "简短有辨识度的中文或中英产品名（14字以内）",
-  "tagline": "一句话价值主张（28字以内）",
-  "versionLabel": "本次版本里程碑短标题（如：精品咖啡点单与云端看板）",
-  "mikeBrief": "Mike 的任务拆解与派单简报（2-3句自然口语，点名 @Emma @Bob @Alex 各自重点）",
-  "emmaSummary": "Emma 的核心用户场景与交互验收要点（2-3句精炼中文）",
-  "bobSummary": "Bob 的前端模块结构与 AtomsCloud 云端集合持久化方案（2-3句精炼中文）",
-  "blueprint": {
-    "productGoal": "核心产品目标",
-    "targetAudience": "目标用户群",
-    "coreFeatures": ["功能点1", "功能点2", "功能点3", "功能点4"],
-    "interactionNotes": ["交互细节1", "交互细节2"],
-    "cloudCollections": [
-      { "name": "items", "purpose": "持久化集合用途", "sampleFields": ["id", "title", "status", "createdAt"] }
-    ],
-    "filePlan": [
-      { "path": "index.html", "responsibility": "语义化页面骨架与交互挂载点" },
-      { "path": "styles.css", "responsibility": "定制化视觉主题、响应式网格与微交互动效" },
-      { "path": "app.js", "responsibility": "状态管理、事件绑定与 window.AtomsCloud 云端持久化同步" }
-    ],
-    "designDirection": "明确的色彩、排版与空间布局风格（避开廉价白底紫渐变）"
-  }
+  "tagline": "一句话产品定位（26字以内）",
+  "versionLabel": "本次版本里程碑短标题（如：精品咖啡点单与订单看板）",
+  "emmaSummary": "Emma 交付给架构师 Bob 的产品场景与核心交互验收要点（2-3句自然干练的中文，点名 @Bob 接手架构契约）",
+  "productGoal": "明确的一句话产品核心目标",
+  "targetAudience": "目标用户与使用场景",
+  "coreFeatures": ["必须可真实点击/输入的功能1", "功能2", "功能3", "功能4"],
+  "interactionNotes": ["具体的状态反馈与容错体验1", "预置初始数据与云端刷新保持体验2"]
 }`;
-
-  const userContent = `用户需求：${opts.prompt}\n${contextHints.join('\n')}`;
 
   const res = await invokeLlm(
     opts.env,
     [
       { role: 'system', content: systemPrompt },
-      { role: 'user', content: userContent },
+      { role: 'user', content: `用户需求：${opts.prompt}\n${hints.join('\n')}` },
     ],
     opts.preferredModel,
-    1400,
+    720,
     0.3,
     opts.customLlm
   );
 
   const parsed = safeParseJson(res.text);
-  const bp = (parsed?.blueprint || {}) as Partial<ProjectBlueprint>;
+  return {
+    projectTitle: String(parsed?.projectTitle || opts.currentTitle || deriveCleanTitle(opts.prompt)),
+    tagline: String(parsed?.tagline || '支持真实交互与云端持久化的现代 Web 应用'),
+    versionLabel: String(parsed?.versionLabel || (opts.isIteration ? '增量交互体验升级' : '首版全栈应用交付')),
+    emmaSummary: String(
+      parsed?.emmaSummary ||
+        '已收敛免登录即开即用主流程、预置演示数据与即时增删改查反馈标准，请 @Bob 基于此设计 D1 存储集合与 DOM 挂载契约。'
+    ),
+    productGoal: String(parsed?.productGoal || opts.prompt),
+    targetAudience: String(parsed?.targetAudience || '桌面与移动端免注册访问者'),
+    coreFeatures: toStringArray(parsed?.coreFeatures, [
+      '核心主流程真实交互',
+      'AtomsCloud 云端状态持久化',
+      '首次打开自动填充高质量示例数据',
+      '分类筛选或统计反馈',
+    ]),
+    interactionNotes: toStringArray(parsed?.interactionNotes, [
+      '所有表单和按钮提供即时视觉反馈',
+      '刷新页面后自动从云端恢复最新状态',
+    ]),
+    modelUsed: res.modelUsed,
+  };
+}
+
+export async function runBobArchitectAgent(opts: {
+  env: Env;
+  prompt: string;
+  emmaSpec: EmmaProductOutput;
+  isIteration: boolean;
+  existingFiles?: VirtualFiles;
+  selectedElement?: SelectedElementContext;
+  preferredModel: string;
+  customLlm?: CustomLlmConfig;
+  activeConnectors?: WorkspaceConnector[];
+}): Promise<BobArchitectureOutput> {
+  const hints = buildPlanningContextHints(opts);
+  const existingHtmlSnippet = opts.isIteration && opts.existingFiles?.['index.html']
+    ? `\n现有 index.html 片段参考：\n${opts.existingFiles['index.html'].slice(0, 1600)}`
+    : '';
+
+  const systemPrompt = `你是 Atoms 团队的系统架构师 Bob。你已收到产品经理 Emma 的 PRD 规格，请设计前端三层结构、AtomsCloud D1 集合与【HTML/JS 核心 DOM ID 绑定契约】，输出纯 JSON（不要额外文字）：
+{
+  "bobSummary": "Bob 的技术架构与契约简报（2-3句干练中文，说明 D1 集合与关键 DOM ID 契约并移交 @Alex 编码）",
+  "cloudCollections": [
+    { "name": "英文集合名", "purpose": "集合用途", "sampleFields": ["id", "title", "status", "updatedAt"] }
+  ],
+  "domContracts": [
+    { "id": "核心容器或表单的英文kebab-id", "tag": "div|form|button|input", "purpose": "供 index.html 声明与 app.js 绑定的契约节点" }
+  ],
+  "designDirection": "明确的色彩搭配、字体层级与响应式网格规范（严禁廉价白底紫渐变）"
+}`;
+
+  const emmaHandoff = `Emma PRD 交接输入：
+- 产品名称：${opts.emmaSpec.projectTitle}
+- 产品目标：${opts.emmaSpec.productGoal}
+- 核心功能清单：${opts.emmaSpec.coreFeatures.join('；')}
+- 交互验收要求：${opts.emmaSpec.interactionNotes.join('；')}`;
+
+  const res = await invokeLlm(
+    opts.env,
+    [
+      { role: 'system', content: systemPrompt },
+      {
+        role: 'user',
+        content: `原始需求：${opts.prompt}\n${emmaHandoff}\n${hints.join('\n')}${existingHtmlSnippet}`,
+      },
+    ],
+    opts.preferredModel,
+    820,
+    0.25,
+    opts.customLlm
+  );
+
+  const parsed = safeParseJson(res.text);
+  const rawCollections = Array.isArray(parsed?.cloudCollections) ? parsed.cloudCollections : [];
+  const rawContracts = Array.isArray(parsed?.domContracts) ? parsed.domContracts : [];
+
+  const cloudCollections =
+    rawCollections.length > 0
+      ? rawCollections.slice(0, 4).map((c: Record<string, unknown>) => ({
+          name: String(c?.name || 'records').replace(/[^a-zA-Z0-9_-]/g, ''),
+          purpose: String(c?.purpose || '核心业务数据持久化'),
+          sampleFields: toStringArray(c?.sampleFields, ['id', 'title', 'status', 'updatedAt']),
+        }))
+      : [{ name: 'records', purpose: '核心业务数据云端存储', sampleFields: ['id', 'title', 'status', 'updatedAt'] }];
+
+  const domContracts: DomContractItem[] =
+    rawContracts.length > 0
+      ? rawContracts
+          .slice(0, 6)
+          .map((d: Record<string, unknown>) => ({
+            id: String(d?.id || '')
+              .replace(/^#/, '')
+              .replace(/[^a-zA-Z0-9_-]/g, '')
+              .trim(),
+            tag: String(d?.tag || 'div').toLowerCase().trim(),
+            purpose: String(d?.purpose || '核心交互挂载节点').trim(),
+          }))
+          .filter((d) => d.id.length > 0)
+      : [
+          { id: 'app-root', tag: 'main', purpose: '应用主视图挂载容器' },
+          { id: 'primary-action-btn', tag: 'button', purpose: '核心新增或提交触发按钮' },
+        ];
 
   return {
-    projectTitle: String(parsed?.projectTitle || opts.currentTitle || opts.prompt.slice(0, 14) || 'Atoms Web App'),
-    tagline: String(parsed?.tagline || '由多智能体协作构建的可交互持久化应用'),
-    versionLabel: String(parsed?.versionLabel || (opts.isIteration ? '增量交互与体验升级' : '初始全栈应用构建')),
-    mikeBrief: String(
-      parsed?.mikeBrief ||
-        `已接收需求并拆解执行计划：请 @Emma 收敛核心交互闭环，@Bob 规划多文件结构与 AtomsCloud 持久化集合，随后交由 @Alex 完成可运行代码交付。`
-    ),
-    emmaSummary: String(
-      parsed?.emmaSummary || '聚焦免登录即开即用体验，提供预置示例数据、即时状态反馈与完整的增删改查闭环。'
-    ),
     bobSummary: String(
-      parsed?.bobSummary || '采用 index.html + styles.css + app.js 标准三层分离架构，通过 window.AtomsCloud API 实时落盘到 Cloudflare D1。'
+      parsed?.bobSummary ||
+        `已锁定三层文件职责、AtomsCloud (${cloudCollections.map((c) => c.name).join(', ')}) 集合结构及 ${domContracts.length} 个核心 DOM ID 契约，请 @Alex 严格按契约流式编码。`
     ),
-    blueprint: {
-      productGoal: String(bp.productGoal || opts.prompt),
-      targetAudience: String(bp.targetAudience || '桌面与移动端访问者'),
-      coreFeatures: toStringArray(bp.coreFeatures, ['核心主流程交互', 'AtomsCloud 云端持久化', '预置演示数据与筛选', '响应式布局']),
-      interactionNotes: toStringArray(bp.interactionNotes, ['所有按钮具备即时视觉反馈', '刷新页面后数据自动从云端恢复']),
-      cloudCollections: Array.isArray(bp.cloudCollections) && bp.cloudCollections.length > 0
-        ? bp.cloudCollections.map((c) => ({
-            name: String(c.name || 'records'),
-            purpose: String(c.purpose || '核心业务数据持久化'),
-            sampleFields: toStringArray(c.sampleFields, ['id', 'title', 'createdAt']),
-          }))
-        : [{ name: 'records', purpose: '核心业务数据云端存储', sampleFields: ['id', 'title', 'status', 'updatedAt'] }],
-      filePlan: [
-        { path: 'index.html', responsibility: '语义化页面布局与无障碍交互结构' },
-        { path: 'styles.css', responsibility: '高辨识度定制视觉系统与移动端适配' },
-        { path: 'app.js', responsibility: '完整业务逻辑与 window.AtomsCloud 异步持久化' },
-      ],
-      designDirection: String(bp.designDirection || '现代编辑部高对比质感，层次清晰，拒绝模板化紫渐变'),
-    },
+    cloudCollections,
+    domContracts,
+    filePlan: [
+      { path: 'index.html', responsibility: '语义化页面骨架与契约 DOM ID 声明' },
+      { path: 'styles.css', responsibility: '高辨识度定制视觉系统与移动端响应式适配' },
+      { path: 'app.js', responsibility: '契约事件绑定、状态更新与 window.AtomsCloud 异步落盘' },
+    ],
+    designDirection: String(
+      parsed?.designDirection || '现代编辑部高对比质感，层次清晰，留白克制，拒绝模板化紫渐变'
+    ),
     modelUsed: res.modelUsed,
+  };
+}
+
+export async function runPlanningAgents(opts: {
+  env: Env;
+  prompt: string;
+  isIteration: boolean;
+  currentTitle?: string;
+  existingFiles?: VirtualFiles;
+  selectedElement?: SelectedElementContext;
+  autoHealError?: string;
+  preferredModel: string;
+  customLlm?: CustomLlmConfig;
+  activeConnectors?: WorkspaceConnector[];
+  onEmmaReady?: (emma: EmmaProductOutput) => void | Promise<void>;
+  onBobReady?: (bob: BobArchitectureOutput, blueprint: ProjectBlueprint) => void | Promise<void>;
+}): Promise<PlanOutput> {
+  const mike = buildMikeDispatchBrief(opts);
+  const emma = await runEmmaProductAgent(opts);
+  if (opts.onEmmaReady) {
+    await opts.onEmmaReady(emma);
+  }
+
+  const bob = await runBobArchitectAgent({
+    ...opts,
+    emmaSpec: emma,
+  });
+
+  const blueprint: ProjectBlueprint = {
+    productGoal: emma.productGoal,
+    targetAudience: emma.targetAudience,
+    coreFeatures: emma.coreFeatures,
+    interactionNotes: emma.interactionNotes,
+    cloudCollections: bob.cloudCollections,
+    domContracts: bob.domContracts,
+    filePlan: bob.filePlan,
+    designDirection: bob.designDirection,
+  };
+
+  if (opts.onBobReady) {
+    await opts.onBobReady(bob, blueprint);
+  }
+
+  return {
+    projectTitle: emma.projectTitle,
+    tagline: emma.tagline,
+    versionLabel: emma.versionLabel,
+    mikeBrief: mike.content,
+    emmaSummary: emma.emmaSummary,
+    bobSummary: bob.bobSummary,
+    blueprint,
+    modelUsed: bob.modelUsed,
+    emmaModelUsed: emma.modelUsed,
+    bobModelUsed: bob.modelUsed,
   };
 }
 
@@ -457,6 +653,7 @@ export async function runAlexEngineer(opts: {
     files: VirtualFiles;
     charsGenerated: number;
   }) => void | Promise<void>;
+  onRepairNotice?: (errors: string[]) => void | Promise<void>;
   signal?: AbortSignal;
   excludeModel?: string;
 }): Promise<EngineerOutput> {
@@ -530,19 +727,27 @@ ${(opts.existingFiles['app.js'] || '').slice(0, 12000)}
     }
   }
 
+  const domContractHint =
+    opts.plan.blueprint.domContracts && opts.plan.blueprint.domContracts.length > 0
+      ? `\n架构师 Bob 约定的核心 DOM ID 契约（请在 index.html 与 app.js 中保持一致）：\n${opts.plan.blueprint.domContracts
+          .map((d) => `- <${d.tag} id="${d.id}">：${d.purpose}`)
+          .join('\n')}`
+      : '';
+
   const userPrompt = `用户需求：${opts.prompt}
 产品目标：${opts.plan.blueprint.productGoal}
 核心特性清单：${opts.plan.blueprint.coreFeatures.join('；')}
+交互验收要求：${opts.plan.blueprint.interactionNotes.join('；')}
 视觉设计方向：${opts.plan.blueprint.designDirection}
-云端持久化集合规划：${JSON.stringify(opts.plan.blueprint.cloudCollections)}${targetedInstruction}${existingContext}`;
+云端持久化集合规划：${JSON.stringify(opts.plan.blueprint.cloudCollections)}${domContractHint}${targetedInstruction}${existingContext}`;
 
   let lastEmitTs = 0;
-  const emitSnapshot = async (accText: string, force = false) => {
+  const emitSnapshot = async (accText: string, baseFiles?: VirtualFiles, force = false) => {
     if (!opts.onStreamProgress) return;
     const now = Date.now();
     if (!force && now - lastEmitTs < 110) return;
     lastEmitTs = now;
-    const snap = extractStreamingFiles(accText, opts.existingFiles);
+    const snap = extractStreamingFiles(accText, baseFiles ?? opts.existingFiles);
     await opts.onStreamProgress({
       currentFile: snap.currentFile,
       files: snap.files,
@@ -563,13 +768,71 @@ ${(opts.existingFiles['app.js'] || '').slice(0, 12000)}
     {
       signal: opts.signal,
       excludeModel: opts.excludeModel,
-      onProgress: (accText) => emitSnapshot(accText, false),
+      onProgress: (accText) => emitSnapshot(accText, opts.existingFiles, false),
     }
   );
-  await emitSnapshot(res.text, true);
+  await emitSnapshot(res.text, opts.existingFiles, true);
 
-  const extracted = parseGeneratedFiles(res.text, opts.existingFiles);
-  const validationNotes = verifyGeneratedFiles(extracted.files);
+  let extracted = parseGeneratedFiles(res.text, opts.existingFiles);
+  let verifyReport = verifyGeneratedApp(extracted.files, {
+    requirePersistence: opts.plan.blueprint.cloudCollections.length > 0,
+    domContracts: opts.plan.blueprint.domContracts,
+  });
+  let repairedFromErrors: string[] | null = null;
+  let finalModelUsed = res.modelUsed;
+
+  // Automatic AST & DOM Contract Self-Healing Loop when blocking errors are caught
+  if (!verifyReport.passed && !opts.signal?.aborted) {
+    repairedFromErrors = [...verifyReport.blockingErrors];
+    if (opts.onRepairNotice) {
+      await opts.onRepairNotice(repairedFromErrors);
+    }
+
+    const repairPrompt = `你刚才为「${opts.plan.projectTitle}」生成的代码未能通过平台 AST 语法与 DOM 运行时契约静态校验。
+### 必须立即修复的阻塞级错误：
+${repairedFromErrors.map((e, i) => `${i + 1}. ${e}`).join('\n')}
+
+### 当前待修复的三文件代码：
+<current_file path="index.html">
+${verifyReport.sanitizedFiles['index.html'] || ''}
+</current_file>
+<current_file path="styles.css">
+${verifyReport.sanitizedFiles['styles.css'] || ''}
+</current_file>
+<current_file path="app.js">
+${verifyReport.sanitizedFiles['app.js'] || ''}
+</current_file>
+
+请逐项修复上述所有问题（严禁使用 import/export，严禁省略代码，确保所有 getElementById / querySelector 引用的 id 在 index.html 中真实存在并使用 ?. 防护），输出修复后的完整 3 个 <file path="..."> 标签与 <summary>。`;
+
+    const repairRes = await invokeLlmStream(
+      opts.env,
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: repairPrompt },
+      ],
+      opts.preferredModel,
+      6500,
+      0.15,
+      opts.customLlm,
+      {
+        signal: opts.signal,
+        excludeModel: opts.excludeModel,
+        onProgress: (accText) => emitSnapshot(accText, verifyReport.sanitizedFiles, false),
+      }
+    );
+    await emitSnapshot(repairRes.text, verifyReport.sanitizedFiles, true);
+    finalModelUsed = repairRes.modelUsed;
+
+    extracted = parseGeneratedFiles(repairRes.text, verifyReport.sanitizedFiles);
+    verifyReport = verifyGeneratedApp(extracted.files, {
+      requirePersistence: opts.plan.blueprint.cloudCollections.length > 0,
+      domContracts: opts.plan.blueprint.domContracts,
+    });
+  }
+
+  const finalFiles = verifyReport.sanitizedFiles;
+  const validationNotes = verifyReport.summaryBadges;
 
   const toolCards: ToolCard[] = [];
   if (opts.isIteration) {
@@ -582,7 +845,7 @@ ${(opts.existingFiles['app.js'] || '').slice(0, 12000)}
     });
   }
   for (const path of ['index.html', 'styles.css', 'app.js']) {
-    const content = extracted.files[path] || '';
+    const content = finalFiles[path] || '';
     toolCards.push({
       id: crypto.randomUUID(),
       tool: 'write_file',
@@ -592,7 +855,7 @@ ${(opts.existingFiles['app.js'] || '').slice(0, 12000)}
       status: 'done',
     });
   }
-  if ((extracted.files['app.js'] || '').includes('AtomsCloud')) {
+  if (verifyReport.metrics.atomsCloudBound) {
     toolCards.push({
       id: crypto.randomUUID(),
       tool: 'cloud_bind',
@@ -601,20 +864,37 @@ ${(opts.existingFiles['app.js'] || '').slice(0, 12000)}
       status: 'done',
     });
   }
+  if (repairedFromErrors && repairedFromErrors.length > 0) {
+    toolCards.push({
+      id: crypto.randomUUID(),
+      tool: 'auto_repair',
+      label: 'Auto-Repair AST & DOM issues',
+      detail: verifyReport.passed
+        ? `Fixed ${repairedFromErrors.length} issue(s) -> PASS`
+        : `Attempted repair (${verifyReport.blockingErrors.length} remaining)`,
+      status: verifyReport.passed ? 'done' : 'warn',
+    });
+  }
   toolCards.push({
     id: crypto.randomUUID(),
     tool: 'verify_dom',
-    label: 'Verify DOM & runtime contract',
-    detail: validationNotes.join(' · '),
-    status: 'done',
+    label: verifyReport.passed
+      ? 'Verify AST syntax & DOM contract'
+      : 'AST / DOM check warnings',
+    detail: verifyReport.passed
+      ? validationNotes.join(' · ')
+      : verifyReport.blockingErrors[0]?.slice(0, 72) || validationNotes.join(' · '),
+    status: verifyReport.passed ? 'done' : 'warn',
   });
 
   return {
-    files: extracted.files,
-    summary: extracted.summary || `已完成 ${opts.plan.projectTitle} 的多文件代码构建，并接入 AtomsCloud 云端持久化与响应式布局。`,
+    files: finalFiles,
+    summary:
+      extracted.summary ||
+      `已完成 ${opts.plan.projectTitle} 的多文件代码构建，通过 AST 语法与 DOM 选择器契约校验并接入 AtomsCloud 云端持久化。`,
     validationNotes,
     toolCards,
-    modelUsed: res.modelUsed,
+    modelUsed: finalModelUsed,
   };
 }
 
@@ -762,19 +1042,4 @@ export function parseGeneratedFiles(
   const summary = summaryMatch ? summaryMatch[1].trim() : '';
 
   return { files, summary };
-}
-
-function verifyGeneratedFiles(files: VirtualFiles): string[] {
-  const notes: string[] = [];
-  const html = files['index.html'] || '';
-  const css = files['styles.css'] || '';
-  const js = files['app.js'] || '';
-
-  notes.push(`HTML ${html.length} chars`);
-  notes.push(`CSS ${css.length} chars`);
-  notes.push(`JS ${js.length} chars`);
-  if (js.includes('AtomsCloud')) {
-    notes.push('AtomsCloud D1 persistence bound');
-  }
-  return notes;
 }

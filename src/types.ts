@@ -53,11 +53,24 @@ export interface SelectedElementContext {
 
 export interface ToolCard {
   id: string;
-  tool: 'read_file' | 'write_file' | 'plan_prd' | 'design_schema' | 'verify_dom' | 'cloud_bind';
+  tool:
+    | 'read_file'
+    | 'write_file'
+    | 'plan_prd'
+    | 'design_schema'
+    | 'verify_dom'
+    | 'cloud_bind'
+    | 'auto_repair';
   label: string;
   target?: string;
   detail?: string;
   status: 'running' | 'done' | 'warn';
+}
+
+export interface DomContractItem {
+  id: string;
+  tag: string;
+  purpose: string;
 }
 
 export interface ProjectBlueprint {
@@ -70,6 +83,7 @@ export interface ProjectBlueprint {
     purpose: string;
     sampleFields: string[];
   }>;
+  domContracts?: DomContractItem[];
   filePlan: Array<{
     path: string;
     responsibility: string;

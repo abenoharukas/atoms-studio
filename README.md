@@ -24,10 +24,13 @@
 - **边编码边实时渐进渲染（True Token Streaming + Progressive Live Preview）**：
   - Alex 编码阶段采用真实 Token 级 SSE 流式传输（`code_stream`），后端增量解析正在生成的 `<file path="...">` 文件流。
   - 前端 **App Viewer** 每 420ms 安全渐进注入已生成的 `index.html` 与 `styles.css`（自动剥离未闭合脚本防止半成品语法报错），同时在右下角悬浮展示实时滚动源码视窗（Live Code HUD），用户可亲眼看着页面骨架生长、样式上色并在落盘瞬间切换为完整可交互应用。
-- **团队协作模式 vs Alex 直出模式 + 随时停止保留半成品**：
-  - **团队模式（Team Mode）**：还原 **Mike（负责人拆解简报并 `@Emma @Bob @Alex` 派单）→ Emma（PRD 规格收敛）→ Bob（文件与 `AtomsCloud` 集合设计）→ Alex（多文件流式编码）** 完整协作链。
-  - **Alex 直出模式（Engineer Direct Mode）**：针对局部微调一键跳过团队规划会议，直接调度 Alex 秒级进入代码流式输出。
+- **团队协作模式（独立多智能体契约交接） vs Alex 直出模式 + 随时停止保留半成品**：
+  - **团队模式（Team Mode）**：**Mike** 拆解上下文并调度 → **Emma（独立 LLM 调用）** 产出产品场景与交互验收规格 → **Bob（独立 LLM 调用，消费 Emma 的 PRD）** 设计 `AtomsCloud` D1 数据集合与 **HTML/JS 核心 DOM ID 绑定契约** → **Alex（流式编码 + 自动修复闭环）** 依据契约流式输出三文件源码。
+  - **Alex 直出模式（Engineer Direct Mode）**：针对局部微调一键跳过前序规划，直接调度 Alex 进入代码流式输出（实测约 1.4 秒即可看到渐进渲染反馈）。
   - **随时暂停并保留半成品（Stop & Preserve）**：构建中途点击「停止」可立即中断推理流，若已产出有效页面结构会自动保存为临时里程碑版本，方便补充遗漏需求后继续迭代。
+- **AST 语法与 DOM 契约校验 + 自动回炉修复 + 跨源隔离预览沙盒**：
+  - **生成后真实校验与自愈（`worker/verifier.ts`）**：版本落盘前通过 `acorn` 解析 `app.js` 的 ECMAScript AST 语法树，交叉比对 `index.html` 与 `app.js` 中的 DOM ID 引用、交互控件绑定及 CSS 花括号闭合；若检出语法错误、ES Module 误用或悬空 DOM 引用，自动触发 Alex 定向回炉修复（Auto-Repair）。
+  - **Opaque-Origin 强隔离沙盒**：流式预览态使用 `sandbox=""` 纯静态隔离；可交互预览态使用不含 `allow-same-origin` 的 `sandbox="allow-scripts allow-forms allow-modals allow-popups"`（运行于独立 `null` 源，阻断对父工作台 DOM 与存储的访问）配合 CSP 响应头与加载后真实 DOM 冒烟探针。
 - **双重数据持久化（Cloudflare D1 SQLite）**：
   1. **工作台工程级持久化**：所有项目、多智能体对话流、Activity/Tool 元数据、多版本源码快照与连接器配置均持久化在 Cloudflare D1。
   2. **生成子应用级云端持久化（内置 `AtomsCloud`）**：沙盒与独立发布页自动注入 `window.AtomsCloud`（`list` / `get` / `set` / `remove`），直连后端 `/api/cloud/:projectId/:collection` 落盘 D1，并在工作台 `Atoms Cloud` 标签页提供实时数据库查看器。
@@ -53,12 +56,12 @@
 
 ## 三、实现思路与关键工程取舍
 
-1. **全边缘零冷启动架构（`React 19 + Vite 8 + Hono 5 + Cloudflare Workers + D1 + Workers AI`）**：
-   - 彻底规避传统容器免费层休眠冷启动慢或 API Key 失效痛点，全球边缘节点毫秒级响应，配合 `run_worker_first: ["/api/*", "/app/*"]` 同源沙盒渲染，让预览环境与 `/app/:slug` 独立发布页保持 100% 一致。
-2. **规划合并推理 + 代码流式渐进渲染的体验平衡**：
-   - 团队模式下将前序规划合并为一次结构化 JSON 推理再按角色分步推送，同时提供了「Alex 直出模式」跳过规划，配合 Alex 编码期的 Token 流式传输与渐进 `srcDoc` 画面渲染，把首屏可见反馈压缩到 **2–3 秒内**。
-3. **标准三层 Web 虚拟文件系统 vs 重量级浏览器端编译链**：
-   - 主动舍弃首次加载慢且易因 npm 包冲突白屏的浏览器端 WebContainer，聚焦 `index.html + styles.css + app.js` + 平台级 SDK 注入（`AtomsCloud` / `AtomsStripe` / `AtomsWebhook` / `AtomsAds`），实现 100% 稳定可运行与一键离线单文件导出。
+1. **全边缘无容器休眠架构（`React 19 + Vite 8 + Hono 5 + Cloudflare Workers + D1 + Workers AI`）**：
+   - 规避传统容器免费层休眠唤醒慢或评审缺少 API Key 的阻碍，打开链接即可直接调用内置多模型网关生成应用，配合 `run_worker_first: ["/api/*", "/app/*"]` 路由让沙盒预览与 `/app/:slug` 独立发布页共享同一套运行时注入契约。
+2. **独立角色契约交接 + 代码流式渐进渲染的体验平衡**：
+   - 团队模式下由 Emma（PRD 规格）与 Bob（D1 集合 + DOM ID 契约）分步独立推理并实时推送卡片，同时提供「Alex 直出模式」跳过前序规划（实测直出模式约 1.4 秒、团队模式约 14 秒开始渐进渲染新画面），兼顾多智能体架构职责边界与迭代响应速度。
+3. **标准三层 Web 虚拟文件系统 + AST/DOM 静态校验自愈 + 独立 `null` 源隔离沙盒**：
+   - 主动舍弃首次加载重且易受 npm 包冲突影响的浏览器端 WebContainer，聚焦 `index.html + styles.css + app.js` + 平台级 SDK 注入（`AtomsCloud` / `AtomsStripe` / `AtomsWebhook` / `AtomsAds`）；结合 `acorn` AST 语法校验、DOM 选择器交叉校验与失败自动回炉修复提升生成可用率，并通过不含 `allow-same-origin` 的 `iframe sandbox` 隔离工作台宿主安全。
 
 ---
 
@@ -72,7 +75,8 @@
 | 双层真实数据持久化（工程库 + 子应用 `AtomsCloud`） | ✅ 已完成 | 基于 Cloudflare D1，刷新页面或跨设备访问均永久保留 |
 | 7 大工作区连接器 + 飞书机器人 `HmacSHA256` 签名卡片 + 审计日志 | ✅ 已完成 | 开箱预激活沙盒支付、广告转化与飞书卡片环回验证，支持填写真实飞书群 Webhook |
 | 点选元素局部修改 / 运行时报错一键自愈 / 追加消息队列 | ✅ 已完成 | 完整闭环验证 |
-| 自动化单元测试（Node Test Runner）+ GitHub Actions CI | ✅ 已完成 | 覆盖 SSE 流式解析、增量文件提取、飞书签名加密与沙盒 SDK 注入 |
+| AST 语法与 DOM 契约静态校验 + 自动回炉修复 + `null` 源隔离沙盒 | ✅ 已完成 | `acorn` AST 校验、DOM ID 交叉比对、失败自动修复与无 `allow-same-origin` 强隔离 |
+| 自动化单元测试（Node Test Runner）+ GitHub Actions CI | ✅ 已完成 | 11 项单测覆盖 SSE 流式解析、AST/DOM 校验器、飞书签名加密与沙盒 SDK 注入 |
 | 多人实时协同光标 / 自定义域名 DNS CNAME 托管 | ⏳ 未纳入本期 | 受限于免登录要求与时间窗口，留作后续迭代 |
 
 ---

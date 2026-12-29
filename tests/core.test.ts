@@ -3,12 +3,14 @@ import { createHmac } from 'node:crypto';
 import { describe, it } from 'node:test';
 import {
   buildDirectPlan,
+  buildMikeDispatchBrief,
   extractStreamingFiles,
   parseGeneratedFiles,
   parseSseToken,
 } from '../worker/agents.ts';
 import { computeFeishuSign } from '../worker/index.ts';
 import { assembleRunnableHtml } from '../worker/runtime-bridge.ts';
+import { verifyGeneratedApp } from '../worker/verifier.ts';
 import { buildStandaloneExportHtml } from '../src/api.ts';
 
 describe('SSE Token & Incremental Code Stream Parser', () => {
@@ -124,5 +126,82 @@ describe('Feishu Bot Webhook Signature & Runtime Sandbox Injection', () => {
     assert.ok(exported.includes('window.AtomsCloud'));
     assert.ok(exported.includes('window.AtomsStripe'));
     assert.ok(exported.includes('window.AtomsWebhook'));
+  });
+});
+
+describe('AST Syntax, DOM Contract Verifier & Multi-Agent Handoff', () => {
+  it('passes valid interactive HTML/CSS/JS with matched DOM IDs and AtomsCloud persistence', () => {
+    const report = verifyGeneratedApp(
+      {
+        'index.html':
+          '<main id="app-root"><input id="task-input" placeholder="输入任务" /><button id="add-btn">添加</button><ul id="task-list"></ul></main>',
+        'styles.css': 'body { margin: 0; background: #faf8f5; } #app-root { padding: 20px; }',
+        'app.js': `
+          async function init() {
+            const list = await window.AtomsCloud.list('tasks');
+            document.getElementById('add-btn')?.addEventListener('click', async () => {
+              const val = document.getElementById('task-input')?.value || '';
+              await window.AtomsCloud.set('tasks', 't1', { title: val });
+            });
+          }
+          init();
+        `,
+      },
+      {
+        requirePersistence: true,
+        domContracts: [{ id: 'app-root', tag: 'main', purpose: '主容器' }],
+      }
+    );
+
+    assert.equal(report.passed, true);
+    assert.equal(report.blockingErrors.length, 0);
+    assert.equal(report.metrics.jsSyntaxOk, true);
+    assert.equal(report.metrics.matchedDomIds, 2);
+    assert.equal(report.metrics.atomsCloudBound, true);
+  });
+
+  it('catches real JavaScript AST syntax errors and unguarded missing DOM IDs', () => {
+    const brokenSyntax = verifyGeneratedApp({
+      'index.html': '<main><button id="save-btn">保存</button></main>',
+      'styles.css': 'main { padding: 16px; }',
+      'app.js': 'function broken( { console.log("unclosed"); }',
+    });
+    assert.equal(brokenSyntax.passed, false);
+    assert.equal(brokenSyntax.metrics.jsSyntaxOk, false);
+    assert.ok(brokenSyntax.blockingErrors.some((e) => e.includes('语法错误')));
+
+    const danglingDom = verifyGeneratedApp({
+      'index.html': '<main class="wrap"><button class="btn id=real-btn">提交</button></main>',
+      'styles.css': '.wrap { display: flex; }',
+      'app.js': `document.getElementById('non-existent-btn').addEventListener('click', () => {});`,
+    });
+    assert.equal(danglingDom.passed, false);
+    assert.deepEqual(danglingDom.metrics.unguardedMissingIds, ['non-existent-btn']);
+    // Quote-drop typo on real-btn was also sanitized
+    assert.ok(danglingDom.sanitizedFiles['index.html'].includes('class="btn" id="real-btn"'));
+  });
+
+  it('flags accidental ES Module import/export in classic browser script and unbalanced CSS braces', () => {
+    const esmAndBrokenCss = verifyGeneratedApp({
+      'index.html': '<main><button id="ok-btn">确定</button></main>',
+      'styles.css': '.card { color: #111; ',
+      'app.js': `import confetti from 'canvas-confetti';\ndocument.getElementById('ok-btn')?.addEventListener('click', () => confetti());`,
+    });
+    assert.equal(esmAndBrokenCss.passed, false);
+    assert.equal(esmAndBrokenCss.metrics.cssBalanced, false);
+    assert.ok(esmAndBrokenCss.blockingErrors.some((e) => e.includes('ES Module')));
+    assert.ok(esmAndBrokenCss.blockingErrors.some((e) => e.includes('花括号未闭合')));
+  });
+
+  it('generates grounded Mike multi-agent dispatch brief referencing Emma, Bob, and Alex', () => {
+    const dispatch = buildMikeDispatchBrief({
+      prompt: '做一个门店美甲预约排班系统',
+      isIteration: false,
+      raceMode: true,
+    });
+    assert.ok(dispatch.content.includes('@Emma'));
+    assert.ok(dispatch.content.includes('@Bob'));
+    assert.ok(dispatch.content.includes('@Alex'));
+    assert.equal(dispatch.steps.length, 3);
   });
 });
