@@ -1,5 +1,7 @@
 import type {
+  ChatMessage,
   CloudRecord,
+  ConnectorExecutionLog,
   ConnectorId,
   ConnectorSpec,
   CustomLlmConfig,
@@ -116,7 +118,7 @@ export async function publishProject(
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/publish`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ slug }),
+    body: JSON.stringify({ slug, workspaceId: getWorkspaceId() }),
   });
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: string };
@@ -179,7 +181,7 @@ export async function testConnector(
   const res = await fetch(`/api/connectors/${encodeURIComponent(providerId)}/test`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ config }),
+    body: JSON.stringify({ config, workspaceId: getWorkspaceId() }),
   });
   const data = (await res.json().catch(() => ({ ok: false, message: '请求异常' }))) as {
     ok?: boolean;
@@ -205,10 +207,44 @@ export async function pushProjectToGithub(
 }
 
 export async function fetchSupabaseMigrationSql(projectId: string): Promise<string> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/connectors/supabase-sql`);
+  const ws = getWorkspaceId();
+  const res = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/connectors/supabase-sql?workspaceId=${encodeURIComponent(ws)}`
+  );
   if (!res.ok) return '-- 获取 SQL 失败';
   const data = (await res.json()) as { sql: string };
   return data.sql;
+}
+
+export async function fetchConnectorLogs(): Promise<ConnectorExecutionLog[]> {
+  const ws = getWorkspaceId();
+  const res = await fetch(`/api/connector-logs?workspaceId=${encodeURIComponent(ws)}`);
+  if (!res.ok) return [];
+  const data = (await res.json()) as { logs: ConnectorExecutionLog[] };
+  return data.logs || [];
+}
+
+export async function clearConnectorLogs(): Promise<void> {
+  const ws = getWorkspaceId();
+  await fetch(`/api/connector-logs?workspaceId=${encodeURIComponent(ws)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function triggerFeishuDemoNotify(params: {
+  projectId?: string | null;
+  scenario?: 'cafe_order' | 'sprint_ship';
+}): Promise<{ ok: boolean; message: string; log?: ConnectorExecutionLog }> {
+  const res = await fetch('/api/connectors/webhook/demo-notify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      workspaceId: getWorkspaceId(),
+      projectId: params.projectId || undefined,
+      scenario: params.scenario || 'cafe_order',
+    }),
+  });
+  return (await res.json()) as { ok: boolean; message: string; log?: ConnectorExecutionLog };
 }
 
 export interface WebhookLogItem {
@@ -225,21 +261,50 @@ export async function fetchWebhookLogs(): Promise<WebhookLogItem[]> {
   return data.logs || [];
 }
 
+export async function adoptRaceWinner(
+  projectId: string,
+  params: { messageId: string; winnerSlot: 'A' | 'B'; versionId: string }
+): Promise<{
+  ok: boolean;
+  project: ProjectSummary;
+  version: ProjectVersion;
+  message: ChatMessage | null;
+}> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/race-adopt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok) throw new Error('采纳胜出方案失败');
+  return (await res.json()) as {
+    ok: boolean;
+    project: ProjectSummary;
+    version: ProjectVersion;
+    message: ChatMessage | null;
+  };
+}
+
 export async function streamAgentRun(params: {
   projectId: string;
   prompt: string;
   modelId: string;
+  teamMode?: boolean;
+  raceMode?: boolean;
   selectedElement?: SelectedElementContext | null;
   autoHealError?: string;
   customLlm?: CustomLlmConfig;
+  signal?: AbortSignal;
   onEvent: (ev: StreamEvent) => void;
 }): Promise<void> {
   const res = await fetch(`/api/projects/${encodeURIComponent(params.projectId)}/runs`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal: params.signal,
     body: JSON.stringify({
       prompt: params.prompt,
       modelId: params.modelId,
+      teamMode: params.teamMode,
+      raceMode: params.raceMode,
       selectedElement: params.selectedElement || undefined,
       autoHealError: params.autoHealError,
       customLlm: params.customLlm?.apiKey ? params.customLlm : undefined,
@@ -255,22 +320,30 @@ export async function streamAgentRun(params: {
   const decoder = new TextDecoder();
   let buffer = '';
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const parts = buffer.split('\n\n');
-    buffer = parts.pop() || '';
-    for (const part of parts) {
-      const line = part
-        .split('\n')
-        .find((l) => l.startsWith('data: '));
-      if (!line) continue;
-      try {
-        const parsed = JSON.parse(line.slice(6)) as StreamEvent;
-        params.onEvent(parsed);
-      } catch {}
+  try {
+    while (true) {
+      if (params.signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split('\n\n');
+      buffer = parts.pop() || '';
+      for (const part of parts) {
+        const line = part
+          .split('\n')
+          .find((l) => l.startsWith('data: '));
+        if (!line) continue;
+        try {
+          const parsed = JSON.parse(line.slice(6)) as StreamEvent;
+          params.onEvent(parsed);
+        } catch {}
+      }
     }
+  } finally {
+    reader.releaseLock();
   }
 }
 

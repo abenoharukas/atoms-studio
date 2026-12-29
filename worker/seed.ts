@@ -406,7 +406,10 @@ const sprintFiles: VirtualFiles = {
       <span class="tag">SPRINT PULSE · AI NATIVE TEAM TRACKER</span>
       <h1>研发冲刺看板 · WIP 约束与进度追踪</h1>
     </div>
-    <div class="metrics" id="sprint-metrics"></div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <div class="metrics" id="sprint-metrics"></div>
+      <button type="button" id="feishu-sync-btn" style="background:#00D6B9;color:#0E1116;border:0;border-radius:8px;padding:7px 12px;font-size:12px;font-weight:700;cursor:pointer;">🔔 推送冲刺进度到飞书</button>
+    </div>
   </header>
 
   <form class="quick-add" id="task-form">
@@ -552,7 +555,25 @@ document.getElementById('task-form').addEventListener('submit', async (e) => {
   input.value = '';
   render();
   await window.AtomsCloud.set('tasks', item.id, item);
+  if (window.AtomsWebhook) {
+    window.AtomsWebhook.notify('📋 新建冲刺任务 [' + item.priority + '] ' + item.title + '（负责人：' + item.owner + '）', item);
+  }
 });
+
+const feishuSyncBtn = document.getElementById('feishu-sync-btn');
+if (feishuSyncBtn) {
+  feishuSyncBtn.addEventListener('click', async () => {
+    const doneCount = tasks.filter(t => t.col === 'done').length;
+    const doingCount = tasks.filter(t => t.col === 'doing').length;
+    const pct = tasks.length ? Math.round((doneCount / tasks.length) * 100) : 0;
+    if (window.AtomsWebhook) {
+      await window.AtomsWebhook.notify(
+        '📊 **SprintPulse 冲刺日报**\n- 总任务数：' + tasks.length + ' 项（进行中 ' + doingCount + ' / 已交付 ' + doneCount + '）\n- 当前冲刺完成率：**' + pct + '%**',
+        { total: tasks.length, doingCount, doneCount, completionPct: pct }
+      );
+    }
+  });
+}
 
 colsEl.addEventListener('click', async (e) => {
   const moveBtn = e.target.closest('[data-move]');
@@ -565,6 +586,11 @@ colsEl.addEventListener('click', async (e) => {
       t.col = next.id;
       render();
       await window.AtomsCloud.set('tasks', t.id, t);
+      if (next.id === 'done' && window.AtomsWebhook) {
+        const doneCount = tasks.filter(x => x.col === 'done').length;
+        const pct = tasks.length ? Math.round((doneCount / tasks.length) * 100) : 0;
+        window.AtomsWebhook.notify('🎉 任务已交付上线：[' + t.priority + '] ' + t.title + '（完成率升至 ' + pct + '%）', t);
+      }
     }
     return;
   }
@@ -601,10 +627,14 @@ export async function ensureSeeded(db: D1Database): Promise<void> {
     .first<{ id: string }>();
 
   if (existing) {
-    await db
-      .prepare('UPDATE versions SET files_json = ? WHERE id = ?')
-      .bind(JSON.stringify(cafeV2Files), 'ver_amber_v2')
-      .run();
+    await db.batch([
+      db
+        .prepare('UPDATE versions SET files_json = ? WHERE id = ?')
+        .bind(JSON.stringify(cafeV2Files), 'ver_amber_v2'),
+      db
+        .prepare('UPDATE versions SET files_json = ? WHERE id = ?')
+        .bind(JSON.stringify(sprintFiles), 'ver_sprint_v1'),
+    ]);
     return;
   }
 

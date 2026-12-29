@@ -40,6 +40,168 @@ function extractResponseText(raw: unknown): string {
   return JSON.stringify(raw);
 }
 
+export function parseSseToken(payload: string): string {
+  const trimmed = payload.trim();
+  if (!trimmed || trimmed === '[DONE]') return '';
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    if (typeof obj.response === 'string') return obj.response;
+    if (Array.isArray(obj.choices) && obj.choices.length > 0) {
+      const first = obj.choices[0] as Record<string, unknown>;
+      const delta = first?.delta as Record<string, unknown> | undefined;
+      if (typeof delta?.content === 'string') return delta.content;
+      const msg = first?.message as Record<string, unknown> | undefined;
+      if (typeof msg?.content === 'string') return msg.content;
+      if (typeof first?.text === 'string') return first.text;
+    }
+    if (typeof obj.output_text === 'string') return obj.output_text;
+  } catch {
+    // Ignore malformed SSE fragments
+  }
+  return '';
+}
+
+async function consumeSseStream(
+  stream: ReadableStream<Uint8Array>,
+  opts?: {
+    onProgress?: (accumulatedText: string) => void | Promise<void>;
+    signal?: AbortSignal;
+  }
+): Promise<string> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let sseBuf = '';
+  let accumulated = '';
+
+  try {
+    while (true) {
+      if (opts?.signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      sseBuf += decoder.decode(value, { stream: true });
+      const lines = sseBuf.split('\n');
+      sseBuf = lines.pop() || '';
+      let emittedInBatch = false;
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) continue;
+        const token = parseSseToken(line.slice(5));
+        if (token) {
+          accumulated += token;
+          emittedInBatch = true;
+        }
+      }
+      if (emittedInBatch && opts?.onProgress) {
+        await opts.onProgress(accumulated);
+      }
+    }
+    // Flush trailing line if present
+    const tail = sseBuf.trim();
+    if (tail.startsWith('data:')) {
+      const token = parseSseToken(tail.slice(5));
+      if (token) {
+        accumulated += token;
+        if (opts?.onProgress) await opts.onProgress(accumulated);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return accumulated;
+}
+
+export async function invokeLlmStream(
+  env: Env,
+  messages: ChatTurn[],
+  preferredModel: string,
+  maxTokens: number,
+  temperature: number,
+  customLlm?: CustomLlmConfig,
+  opts?: {
+    onProgress?: (accumulatedText: string) => void | Promise<void>;
+    signal?: AbortSignal;
+    excludeModel?: string;
+  }
+): Promise<LlmResult> {
+  if (customLlm?.apiKey && customLlm.apiKey.trim().length > 8) {
+    const baseUrl = (customLlm.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+    const model = customLlm.model?.trim() || 'gpt-4.1';
+    const resp = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${customLlm.apiKey.trim()}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages,
+        max_tokens: maxTokens,
+        temperature,
+        stream: true,
+      }),
+      signal: opts?.signal,
+    });
+    if (!resp.ok) {
+      const errBody = await resp.text();
+      throw new Error(`自定义模型网关请求失败 (${resp.status}): ${errBody.slice(0, 180)}`);
+    }
+    if (resp.body && (resp.headers.get('content-type') || '').includes('text/event-stream')) {
+      const text = (await consumeSseStream(resp.body, opts)).trim();
+      return { text, modelUsed: `custom:${model}` };
+    }
+    const json = (await resp.json()) as unknown;
+    const text = extractResponseText(json);
+    if (opts?.onProgress) await opts.onProgress(text);
+    return { text, modelUsed: `custom:${model}` };
+  }
+
+  const candidates = [
+    preferredModel,
+    ...FALLBACK_MODELS.filter((m) => m !== preferredModel),
+  ].filter((m) => Boolean(m) && m !== opts?.excludeModel);
+
+  const errors: string[] = [];
+  for (const modelId of candidates.filter(Boolean)) {
+    if (opts?.signal?.aborted) {
+      throw new Error('生成已由用户手动停止');
+    }
+    try {
+      const raw = await env.AI.run(modelId as Parameters<Ai['run']>[0], {
+        messages,
+        max_tokens: maxTokens,
+        temperature,
+        stream: true,
+      } as Record<string, unknown>);
+
+      if (raw instanceof ReadableStream) {
+        const text = (await consumeSseStream(raw as ReadableStream<Uint8Array>, opts)).trim();
+        if (text.length > 20 || opts?.signal?.aborted) {
+          return { text, modelUsed: modelId };
+        }
+        errors.push(`${modelId}: empty stream`);
+      } else {
+        const text = extractResponseText(raw).trim();
+        if (text.length > 20) {
+          if (opts?.onProgress) await opts.onProgress(text);
+          return { text, modelUsed: modelId };
+        }
+        errors.push(`${modelId}: empty output`);
+      }
+    } catch (err) {
+      if (opts?.signal?.aborted) {
+        throw new Error('生成已由用户手动停止');
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`${modelId}: ${msg}`);
+    }
+  }
+
+  throw new Error(`所有模型节点均不可用: ${errors.join(' | ')}`);
+}
+
 export async function invokeLlm(
   env: Env,
   messages: ChatTurn[],
@@ -225,6 +387,44 @@ export async function runPlanningAgents(opts: {
   };
 }
 
+export function buildDirectPlan(opts: {
+  prompt: string;
+  isIteration: boolean;
+  currentTitle?: string;
+  existingBlueprint?: ProjectBlueprint;
+  preferredModel: string;
+}): PlanOutput {
+  const shortTitle =
+    opts.currentTitle ||
+    opts.prompt.replace(/^做一个|^请帮我做一个|^帮我做一个|^请/, '').trim().slice(0, 14) ||
+    'Atoms Web App';
+
+  return {
+    projectTitle: shortTitle,
+    tagline: opts.existingBlueprint?.productGoal || '由 Alex 直出构建的实时可交互应用',
+    versionLabel: opts.isIteration ? 'Alex 直出快速迭代' : 'Alex 直出首版构建',
+    mikeBrief: '',
+    emmaSummary: '',
+    bobSummary: '',
+    blueprint: opts.existingBlueprint || {
+      productGoal: opts.prompt,
+      targetAudience: '桌面与移动端免登录访问者',
+      coreFeatures: ['核心主流程交互', 'AtomsCloud 云端持久化', '预置演示数据', '响应式布局'],
+      interactionNotes: ['即时状态反馈', '刷新后自动从 D1 恢复数据'],
+      cloudCollections: [
+        { name: 'records', purpose: '核心业务数据云端存储', sampleFields: ['id', 'title', 'status', 'updatedAt'] },
+      ],
+      filePlan: [
+        { path: 'index.html', responsibility: '语义化页面布局与交互容器' },
+        { path: 'styles.css', responsibility: '定制化视觉系统与响应式样式' },
+        { path: 'app.js', responsibility: '完整业务逻辑与 window.AtomsCloud 持久化' },
+      ],
+      designDirection: '现代高对比编辑部质感，层次清晰，拒绝廉价紫渐变',
+    },
+    modelUsed: opts.preferredModel,
+  };
+}
+
 export interface EngineerOutput {
   files: VirtualFiles;
   summary: string;
@@ -244,6 +444,13 @@ export async function runAlexEngineer(opts: {
   preferredModel: string;
   customLlm?: CustomLlmConfig;
   activeConnectors?: WorkspaceConnector[];
+  onStreamProgress?: (snapshot: {
+    currentFile: string;
+    files: VirtualFiles;
+    charsGenerated: number;
+  }) => void | Promise<void>;
+  signal?: AbortSignal;
+  excludeModel?: string;
 }): Promise<EngineerOutput> {
   const systemPrompt = `你是 Atoms 团队的全栈工程师 Alex。请编写一个【100% 真实可交互、视觉惊艳、自带云端数据持久化】的现代 Web 应用。
 
@@ -321,7 +528,21 @@ ${(opts.existingFiles['app.js'] || '').slice(0, 12000)}
 视觉设计方向：${opts.plan.blueprint.designDirection}
 云端持久化集合规划：${JSON.stringify(opts.plan.blueprint.cloudCollections)}${targetedInstruction}${existingContext}`;
 
-  const res = await invokeLlm(
+  let lastEmitTs = 0;
+  const emitSnapshot = async (accText: string, force = false) => {
+    if (!opts.onStreamProgress) return;
+    const now = Date.now();
+    if (!force && now - lastEmitTs < 110) return;
+    lastEmitTs = now;
+    const snap = extractStreamingFiles(accText, opts.existingFiles);
+    await opts.onStreamProgress({
+      currentFile: snap.currentFile,
+      files: snap.files,
+      charsGenerated: accText.length,
+    });
+  };
+
+  const res = await invokeLlmStream(
     opts.env,
     [
       { role: 'system', content: systemPrompt },
@@ -330,8 +551,14 @@ ${(opts.existingFiles['app.js'] || '').slice(0, 12000)}
     opts.preferredModel,
     6500,
     0.25,
-    opts.customLlm
+    opts.customLlm,
+    {
+      signal: opts.signal,
+      excludeModel: opts.excludeModel,
+      onProgress: (accText) => emitSnapshot(accText, false),
+    }
   );
+  await emitSnapshot(res.text, true);
 
   const extracted = parseGeneratedFiles(res.text, opts.existingFiles);
   const validationNotes = verifyGeneratedFiles(extracted.files);
@@ -401,6 +628,68 @@ function toStringArray(val: unknown, fallback: string[]): string[] {
   if (!Array.isArray(val)) return fallback;
   const items = val.map((v) => String(v || '').trim()).filter(Boolean);
   return items.length > 0 ? items : fallback;
+}
+
+export function extractStreamingFiles(
+  rawText: string,
+  baseFiles?: VirtualFiles
+): { currentFile: string; files: VirtualFiles; completedFiles: string[] } {
+  const withoutThinking = rawText
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/i, '');
+
+  const files: VirtualFiles = { ...(baseFiles || {}) };
+  const completedFiles: string[] = [];
+  let currentFile = 'index.html';
+
+  const openTagRegex = /<file\s+path=["']([^"']+)["']\s*>/gi;
+  const tags: Array<{ path: string; tagStart: number; contentStart: number }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = openTagRegex.exec(withoutThinking)) !== null) {
+    tags.push({
+      path: m[1].trim().replace(/^\.?\//, ''),
+      tagStart: m.index,
+      contentStart: m.index + m[0].length,
+    });
+  }
+
+  if (tags.length > 0) {
+    for (let i = 0; i < tags.length; i++) {
+      const t = tags[i];
+      const nextStart = i + 1 < tags.length ? tags[i + 1].tagStart : withoutThinking.length;
+      const segment = withoutThinking.slice(t.contentStart, nextStart);
+      const closeIdx = segment.search(/<\/file>/i);
+      if (closeIdx !== -1) {
+        let code = segment.slice(0, closeIdx).trim();
+        const innerFence = code.match(/^```[a-zA-Z]*\n([\s\S]*?)(?:\n```)?$/);
+        if (innerFence) code = innerFence[1].trim();
+        files[t.path] = code;
+        completedFiles.push(t.path);
+        currentFile = t.path;
+      } else {
+        const cleanOpen = segment.replace(/^\s*```[a-zA-Z]*\n/, '');
+        files[t.path] = cleanOpen;
+        currentFile = t.path;
+      }
+    }
+    return { currentFile, files, completedFiles };
+  }
+
+  // Fallback for models emitting markdown fences mid-stream
+  const fenceSpecs: Array<{ lang: RegExp; path: string }> = [
+    { lang: /```html\s*\n([\s\S]*?)(?:```|$)/i, path: 'index.html' },
+    { lang: /```css\s*\n([\s\S]*?)(?:```|$)/i, path: 'styles.css' },
+    { lang: /```(?:javascript|js)\s*\n([\s\S]*?)(?:```|$)/i, path: 'app.js' },
+  ];
+  for (const spec of fenceSpecs) {
+    const fm = withoutThinking.match(spec.lang);
+    if (fm && fm[1]) {
+      files[spec.path] = fm[1];
+      currentFile = spec.path;
+    }
+  }
+
+  return { currentFile, files, completedFiles };
 }
 
 export function parseGeneratedFiles(

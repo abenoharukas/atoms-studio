@@ -1,4 +1,5 @@
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
@@ -37,8 +38,11 @@ import {
   Settings,
   Smartphone,
   Sparkles,
+  Square,
   Tablet,
   Trash2,
+  Trophy,
+  Users,
   Wrench,
   X,
   Zap,
@@ -46,10 +50,12 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   activateVersion,
+  adoptRaceWinner,
   createProject,
   deleteProject,
   exportStandaloneHtml,
   fetchCloudRecords,
+  fetchConnectorLogs,
   fetchConnectors,
   fetchProjectDetail,
   fetchProjects,
@@ -64,6 +70,7 @@ import type {
   AgentId,
   ChatMessage,
   CloudRecord,
+  ConnectorExecutionLog,
   CustomLlmConfig,
   ProjectDetail,
   ProjectSummary,
@@ -73,9 +80,9 @@ import type {
   WorkspaceConnector,
 } from './types.ts';
 import { AGENTS, AVAILABLE_MODELS } from './types.ts';
-import { ConnectorsModal } from './ConnectorsModal.tsx';
+import { ConnectorLogStream, ConnectorsModal } from './ConnectorsModal.tsx';
 
-type WorkbenchTab = 'preview' | 'code' | 'blueprint' | 'cloud';
+type WorkbenchTab = 'preview' | 'code' | 'blueprint' | 'cloud' | 'logs';
 type ViewportSize = 'desktop' | 'tablet' | 'mobile';
 type HomeSectionTab = 'discover' | 'projects' | 'templates';
 type CoverTheme =
@@ -92,6 +99,55 @@ interface LiveStage {
   agentId: AgentId;
   statusText: string;
   toolCard?: ToolCard;
+}
+
+interface LiveCodeStreamState {
+  currentFile: string;
+  files: VirtualFiles;
+  charsA: number;
+  charsB: number;
+}
+
+function formatModelShort(modelId?: string): string {
+  if (!modelId) return 'Atoms Router';
+  if (modelId.startsWith('custom:')) return modelId.slice(7);
+  const found = AVAILABLE_MODELS.find((m) => m.id === modelId);
+  return found ? found.label : modelId.split('/').pop() || modelId;
+}
+
+function buildProgressivePreviewHtml(files: VirtualFiles): string {
+  const rawHtml = files['index.html'] || '';
+  const safeHtml = rawHtml
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<script[\s\S]*$/gi, '');
+  const css = files['styles.css'] || '';
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; transition: background-color 0.2s, color 0.2s; }
+  ${css}
+</style>
+</head>
+<body>
+${safeHtml}
+</body>
+</html>`;
+}
+
+function renderRichAgentContent(content: string) {
+  const parts = content.split(/(@(?:Mike|Emma|Bob|Alex))\b/g);
+  return parts.map((part, idx) =>
+    /^@(?:Mike|Emma|Bob|Alex)$/.test(part) ? (
+      <span key={idx} className="agent-mention-pill">
+        {part}
+      </span>
+    ) : (
+      <span key={idx}>{part}</span>
+    )
+  );
 }
 
 interface TemplateItem {
@@ -241,8 +297,14 @@ export function App() {
 
   const [chatInput, setChatInput] = useState<string>('');
   const [launchpadInput, setLaunchpadInput] = useState<string>('');
+  const [teamMode, setTeamMode] = useState<boolean>(true);
+  const [raceMode, setRaceMode] = useState<boolean>(false);
   const [isBuilding, setIsBuilding] = useState<boolean>(false);
   const [liveStage, setLiveStage] = useState<LiveStage | null>(null);
+  const [liveStream, setLiveStream] = useState<LiveCodeStreamState | null>(null);
+  const [streamingSrcDoc, setStreamingSrcDoc] = useState<string | null>(null);
+  const [hudCollapsed, setHudCollapsed] = useState<boolean>(false);
+  const [peekRaceModels, setPeekRaceModels] = useState<boolean>(false);
   const [queuedPrompts, setQueuedPrompts] = useState<string[]>([]);
 
   const [activeCodeFile, setActiveCodeFile] = useState<string>('index.html');
@@ -251,16 +313,35 @@ export function App() {
   const [isSavingCode, setIsSavingCode] = useState<boolean>(false);
 
   const [cloudRecords, setCloudRecords] = useState<CloudRecord[]>([]);
+  const [connectorLogs, setConnectorLogs] = useState<ConnectorExecutionLog[]>([]);
   const [toastError, setToastError] = useState<string | null>(null);
   const [feishuCardPreview, setFeishuCardPreview] = useState<{ title: string; body: string; time: string } | null>(null);
+
+  const refreshConnectorLogs = useCallback(async () => {
+    const list = await fetchConnectorLogs().catch(() => []);
+    setConnectorLogs(list);
+  }, []);
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const homeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const discoverRef = useRef<HTMLElement | null>(null);
+  const runAbortRef = useRef<AbortController | null>(null);
+  const lastPreviewPaintRef = useRef<number>(0);
   const queuedPromptsRef = useRef<string[]>([]);
   queuedPromptsRef.current = queuedPrompts;
+
+  const activeRaceMessage = useMemo(() => {
+    if (!detail) return null;
+    for (let i = detail.messages.length - 1; i >= 0; i--) {
+      const m = detail.messages[i];
+      if (m.meta.raceCandidates && m.meta.raceCandidates.length === 2) {
+        return m;
+      }
+    }
+    return null;
+  }, [detail]);
 
   const activeVersion = useMemo(() => {
     if (!detail) return null;
@@ -308,12 +389,14 @@ export function App() {
   useEffect(() => {
     (async () => {
       try {
-        const [list, connData] = await Promise.all([
+        const [list, connData, initialLogs] = await Promise.all([
           fetchProjects(),
           fetchConnectors().catch(() => ({ specs: [], connectors: [] })),
+          fetchConnectorLogs().catch(() => []),
         ]);
         setProjects(list);
         setConnectors(connData.connectors);
+        setConnectorLogs(initialLogs);
 
         const urlProjectId = parseProjectIdFromPath(window.location.pathname);
         if (urlProjectId && list.some((p) => p.id === urlProjectId)) {
@@ -369,23 +452,28 @@ export function App() {
             prev ? { ...prev, cloudRecordCount: recs.length } : prev
           );
         });
-      } else if (data.type === 'ATOMS_CONNECTOR_EVENT' && data.provider === 'webhook') {
-        setFeishuCardPreview({
-          title: '🔔 飞书群机器人交互卡片已送达',
-          body: String(data.message || '收到新业务通知'),
-          time: new Date().toLocaleTimeString(),
-        });
+      } else if (data.type === 'ATOMS_CONNECTOR_EVENT') {
+        void refreshConnectorLogs();
+        if (data.provider === 'webhook') {
+          setFeishuCardPreview({
+            title: '🔔 飞书群机器人交互卡片已送达',
+            body: String(data.message || '收到新业务通知'),
+            time: new Date().toLocaleTimeString(),
+          });
+        }
       }
     }
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [activeProjectId]);
+  }, [activeProjectId, refreshConnectorLogs]);
 
   useEffect(() => {
     if (workbenchTab === 'cloud' && activeProjectId) {
       fetchCloudRecords(activeProjectId).then(setCloudRecords);
+    } else if (workbenchTab === 'logs') {
+      void refreshConnectorLogs();
     }
-  }, [workbenchTab, activeProjectId]);
+  }, [workbenchTab, activeProjectId, refreshConnectorLogs]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -401,17 +489,91 @@ export function App() {
     );
   };
 
+  const handleStopBuild = useCallback(async () => {
+    runAbortRef.current?.abort();
+    runAbortRef.current = null;
+    setQueuedPrompts([]);
+    queuedPromptsRef.current = [];
+    setLiveStream(null);
+    setStreamingSrcDoc(null);
+    setIsBuilding(false);
+    setLiveStage(null);
+    if (activeProjectId) {
+      await new Promise((r) => setTimeout(r, 380));
+      try {
+        const refreshed = await fetchProjectDetail(activeProjectId);
+        setDetail(refreshed);
+        const ver =
+          refreshed.versions.find((v) => v.id === refreshed.project.activeVersionId) ||
+          refreshed.versions[0] ||
+          null;
+        if (ver) {
+          setDraftFiles(ver.files);
+          setIsCodeDirty(false);
+          setPreviewNonce((n) => n + 1);
+        }
+      } catch {}
+    }
+  }, [activeProjectId]);
+
+  const handleAdoptRaceWinner = useCallback(
+    async (messageId: string, winnerSlot: 'A' | 'B', versionId: string) => {
+      if (!activeProjectId) return;
+      try {
+        const res = await adoptRaceWinner(activeProjectId, {
+          messageId,
+          winnerSlot,
+          versionId,
+        });
+        setDetail((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            project: res.project,
+            messages: res.message
+              ? prev.messages.map((m) => (m.id === res.message!.id ? res.message! : m))
+              : prev.messages,
+          };
+        });
+        setDraftFiles(res.version.files);
+        setIsCodeDirty(false);
+        setPreviewNonce((n) => n + 1);
+      } catch (err) {
+        setToastError(err instanceof Error ? err.message : '采纳方案失败');
+      }
+    },
+    [activeProjectId]
+  );
+
   const executeAgentBuild = useCallback(
     async (
       targetProjectId: string,
       promptText: string,
-      opts?: { element?: SelectedElementContext | null; healError?: string }
+      opts?: {
+        element?: SelectedElementContext | null;
+        healError?: string;
+        overrideTeamMode?: boolean;
+        overrideRaceMode?: boolean;
+      }
     ) => {
+      const useTeam = opts?.overrideTeamMode ?? teamMode;
+      const useRace = opts?.overrideRaceMode ?? raceMode;
+      const abortCtrl = new AbortController();
+      runAbortRef.current = abortCtrl;
+
       setIsBuilding(true);
       setRuntimeError(null);
+      setHudCollapsed(false);
+      setPeekRaceModels(false);
+      setLiveStream(null);
+      setStreamingSrcDoc(null);
+      lastPreviewPaintRef.current = 0;
+
       setLiveStage({
-        agentId: 'mike',
-        statusText: 'Mike 正在接手任务并组建多智能体流水线...',
+        agentId: useTeam ? 'mike' : 'alex',
+        statusText: useTeam
+          ? 'Mike 正在接手任务并组建多智能体流水线...'
+          : '⚡ Alex 直出模式已启动，正在直接流式编写多文件源码...',
       });
 
       try {
@@ -419,9 +581,12 @@ export function App() {
           projectId: targetProjectId,
           prompt: promptText,
           modelId: selectedModel,
+          teamMode: useTeam,
+          raceMode: useRace,
           selectedElement: opts?.element,
           autoHealError: opts?.healError,
           customLlm,
+          signal: abortCtrl.signal,
           onEvent: (ev) => {
             if (ev.type === 'run_started') {
               setDetail((prev) =>
@@ -435,6 +600,27 @@ export function App() {
                 statusText: ev.statusText,
                 toolCard: ev.toolCard,
               });
+            } else if (ev.type === 'code_stream') {
+              setLiveStream((prev) => ({
+                currentFile: ev.slot === 'B' && prev ? prev.currentFile : ev.currentFile,
+                files: ev.slot === 'B' && prev ? prev.files : ev.files,
+                charsA: ev.slot === 'B' ? prev?.charsA || 0 : ev.charsGenerated,
+                charsB: ev.slot === 'B' ? ev.charsGenerated : prev?.charsB || 0,
+              }));
+              if (ev.slot !== 'B') {
+                setDraftFiles(ev.files);
+                setActiveCodeFile(ev.currentFile);
+                setIsCodeDirty(false);
+                const htmlCandidate = ev.files['index.html'] || '';
+                const now = Date.now();
+                if (
+                  htmlCandidate.trim().length > 24 &&
+                  now - lastPreviewPaintRef.current >= 420
+                ) {
+                  lastPreviewPaintRef.current = now;
+                  setStreamingSrcDoc(buildProgressivePreviewHtml(ev.files));
+                }
+              }
             } else if (ev.type === 'message_committed') {
               setDetail((prev) => {
                 if (!prev || prev.project.id !== targetProjectId) return prev;
@@ -444,6 +630,8 @@ export function App() {
                   : { ...prev, messages: [...prev.messages, ev.message] };
               });
             } else if (ev.type === 'version_created') {
+              setLiveStream(null);
+              setStreamingSrcDoc(null);
               setDetail((prev) => {
                 if (!prev || prev.project.id !== targetProjectId) return prev;
                 return {
@@ -460,16 +648,48 @@ export function App() {
               setIsCodeDirty(false);
               setWorkbenchTab('preview');
               setPreviewNonce((n) => n + 1);
+            } else if (ev.type === 'race_ready') {
+              setLiveStream(null);
+              setStreamingSrcDoc(null);
+              const [verA, verB] = ev.versions;
+              setDetail((prev) => {
+                if (!prev || prev.project.id !== targetProjectId) return prev;
+                const filtered = prev.versions.filter(
+                  (v) => v.id !== verA.id && v.id !== verB.id
+                );
+                return {
+                  ...prev,
+                  project: ev.project,
+                  versions: [verB, verA, ...filtered],
+                };
+              });
+              setProjects((prev) => {
+                const rest = prev.filter((p) => p.id !== ev.project.id);
+                return [ev.project, ...rest];
+              });
+              setDraftFiles(verA.files);
+              setIsCodeDirty(false);
+              setWorkbenchTab('preview');
+              setPreviewNonce((n) => n + 1);
             } else if (ev.type === 'run_error') {
+              setLiveStream(null);
+              setStreamingSrcDoc(null);
               setToastError(`构建异常：${ev.error}`);
             }
           },
         });
       } catch (err) {
-        setToastError(err instanceof Error ? err.message : 'Agent 执行失败');
+        if (!abortCtrl.signal.aborted) {
+          setToastError(err instanceof Error ? err.message : 'Agent 执行失败');
+        }
       } finally {
+        if (runAbortRef.current === abortCtrl) {
+          runAbortRef.current = null;
+        }
+        setLiveStream(null);
+        setStreamingSrcDoc(null);
         const pending = queuedPromptsRef.current;
-        if (pending.length > 0) {
+        if (!abortCtrl.signal.aborted && pending.length > 0) {
           const [nextPrompt, ...rest] = pending;
           queuedPromptsRef.current = rest;
           setQueuedPrompts(rest);
@@ -480,7 +700,7 @@ export function App() {
         }
       }
     },
-    [selectedModel, customLlm]
+    [selectedModel, customLlm, teamMode, raceMode]
   );
 
   const handleLaunchNewProject = async (initialPrompt: string) => {
@@ -581,6 +801,7 @@ export function App() {
       setDetail((prev) => (prev ? { ...prev, project: res.project } : prev));
       setProjects((prev) => prev.map((p) => (p.id === res.project.id ? res.project : p)));
       setPublishSlugInput(res.project.publishedSlug || '');
+      void refreshConnectorLogs();
     } catch (err) {
       setToastError(err instanceof Error ? err.message : '发布失败');
     }
@@ -1002,6 +1223,30 @@ export function App() {
                       <span className="atoms-action-dot" />
                     </button>
 
+                    <button
+                      type="button"
+                      className={`atoms-mode-trigger ${teamMode ? 'active' : ''}`}
+                      onClick={() => setTeamMode((v) => !v)}
+                      title={
+                        teamMode
+                          ? '当前：团队协作模式 (Mike + Emma + Bob + Alex) · 点击切换为 Alex 单人直出'
+                          : '当前：Alex 直出模式 (跳过规划秒速编码) · 点击切换为团队协作模式'
+                      }
+                    >
+                      <Users size={13} />
+                      <span>{teamMode ? '团队模式' : 'Alex 直出'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`atoms-mode-trigger ${raceMode ? 'race-on' : ''}`}
+                      onClick={() => setRaceMode((v) => !v)}
+                      title="竞赛模式 (Race Mode)：同一需求并发调度双模型盲测对比 A/B 方案"
+                    >
+                      <Trophy size={13} />
+                      <span>{raceMode ? '竞赛模式 · 开' : '竞赛模式'}</span>
+                    </button>
+
                     {enabledConnectorCount > 0 && (
                       <button
                         type="button"
@@ -1341,14 +1586,36 @@ export function App() {
                 {liveStage && (
                   <div className="live-stage-banner">
                     <div className="spinner" />
-                    <div style={{ minWidth: 0 }}>
+                    <div style={{ minWidth: 0, flex: 1 }}>
                       <div style={{ fontWeight: 600, color: AGENTS[liveStage.agentId].accent }}>
                         {AGENTS[liveStage.agentId].name} · {AGENTS[liveStage.agentId].roleCn}
                       </div>
                       <div style={{ color: 'var(--ink-80)', fontSize: 12.5, marginTop: 2 }}>
                         {liveStage.statusText}
                       </div>
+                      {liveStream && (
+                        <div
+                          style={{
+                            fontFamily: 'var(--font-mono)',
+                            fontSize: 11,
+                            color: 'var(--emerald)',
+                            marginTop: 4,
+                          }}
+                        >
+                          ⚡ 正在实时输出 {liveStream.currentFile} · {liveStream.charsA} chars
+                          {liveStream.charsB > 0 ? ` | 方案 B: ${liveStream.charsB} chars` : ''}
+                        </div>
+                      )}
                     </div>
+                    <button
+                      type="button"
+                      className="atoms-stop-btn"
+                      onClick={() => void handleStopBuild()}
+                      title="暂停构建并保留当前已生成的半成品"
+                    >
+                      <Square size={10} fill="currentColor" />
+                      <span>停止</span>
+                    </button>
                   </div>
                 )}
                 <div ref={chatEndRef} />
@@ -1416,20 +1683,57 @@ export function App() {
                   />
 
                   <div className="atoms-chatbox-footer" style={{ marginTop: 6 }}>
-                    <div className="atoms-chatbox-tools">
+                    <div className="atoms-chatbox-tools" style={{ flexWrap: 'wrap', gap: 5 }}>
                       <button
                         type="button"
                         className={`atoms-mode-trigger ${inspectMode ? 'active' : ''}`}
-                        style={{ height: 28, fontSize: 12.5, padding: '0 10px' }}
+                        style={{ height: 28, fontSize: 12, padding: '0 9px' }}
                         onClick={toggleInspect}
                         title="在右侧预览画面上直接点击任意组件进行局部修改"
                       >
-                        <MousePointerClick size={13} />
-                        <span>{inspectMode ? '点击右侧元素...' : '点选改元素'}</span>
+                        <MousePointerClick size={12.5} />
+                        <span>{inspectMode ? '点击元素...' : '点选改'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className={`atoms-mode-trigger ${teamMode ? 'active' : ''}`}
+                        style={{ height: 28, fontSize: 12, padding: '0 9px' }}
+                        onClick={() => setTeamMode((v) => !v)}
+                        title={
+                          teamMode
+                            ? '团队协作模式：Mike 拆解并协同 Emma / Bob / Alex'
+                            : 'Alex 直出模式：跳过规划，直接流式改代码（小修小改更快）'
+                        }
+                      >
+                        <Users size={12.5} />
+                        <span>{teamMode ? '团队' : 'Alex直出'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className={`atoms-mode-trigger ${raceMode ? 'race-on' : ''}`}
+                        style={{ height: 28, fontSize: 12, padding: '0 9px' }}
+                        onClick={() => setRaceMode((v) => !v)}
+                        title="竞赛模式：双模型并发生成盲测方案 A / B"
+                      >
+                        <Trophy size={12.5} />
+                        <span>{raceMode ? '竞赛·开' : '竞赛'}</span>
                       </button>
                     </div>
 
-                    <div className="atoms-chatbox-actions">
+                    <div className="atoms-chatbox-actions" style={{ gap: 6 }}>
+                      {isBuilding && (
+                        <button
+                          type="button"
+                          className="atoms-stop-btn"
+                          onClick={() => void handleStopBuild()}
+                          title="停止当前生成并保留已完成内容"
+                        >
+                          <Square size={10} fill="currentColor" />
+                          <span>停止</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="atoms-send-circle"
@@ -1482,6 +1786,14 @@ export function App() {
                     >
                       <Database size={13} />
                       <span>Atoms Cloud ({detail.cloudRecordCount})</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`tab-btn ${workbenchTab === 'logs' ? 'active' : ''}`}
+                      onClick={() => setWorkbenchTab('logs')}
+                    >
+                      <Activity size={13} />
+                      <span>连接器日志 ({connectorLogs.length})</span>
                     </button>
                   </div>
 
@@ -1588,7 +1900,99 @@ export function App() {
                   </div>
                 )}
 
-                {/* Tab 1: Live App Viewer */}
+                {/* Race Mode Blind A/B Evaluation Arena */}
+                {workbenchTab === 'preview' &&
+                  activeRaceMessage?.meta.raceCandidates &&
+                  activeRaceMessage.meta.raceCandidates.length === 2 && (() => {
+                    const [candA, candB] = activeRaceMessage.meta.raceCandidates!;
+                    const winnerSlot = activeRaceMessage.meta.raceWinnerSlot;
+                    const showModels = Boolean(winnerSlot) || peekRaceModels;
+                    const currentSlot: 'A' | 'B' =
+                      activeVersion?.id === candB.versionId ? 'B' : 'A';
+                    const currentCand = currentSlot === 'B' ? candB : candA;
+
+                    return (
+                      <div className="race-arena-bar">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <span style={{ fontWeight: 700, color: 'var(--ink-95)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                            <Trophy size={14} color="#ea580c" />
+                            <span>竞赛盲测对比</span>
+                          </span>
+
+                          {[candA, candB].map((cand) => {
+                            const isSel = activeVersion?.id === cand.versionId;
+                            const isWin = winnerSlot === cand.slot;
+                            return (
+                              <button
+                                key={cand.slot}
+                                type="button"
+                                className={`race-slot-btn ${isSel ? 'selected' : ''} ${isWin ? 'winner' : ''}`}
+                                onClick={() => void handleSwitchVersion(cand.versionId)}
+                              >
+                                <span>
+                                  {isWin ? '🏆 ' : ''}方案 {cand.slot}
+                                </span>
+                                <span style={{ opacity: 0.78, fontSize: 11 }}>
+                                  {showModels
+                                    ? formatModelShort(cand.modelUsed)
+                                    : `盲测模型 #${cand.slot}`}
+                                  {' · '}
+                                  {(cand.durationMs / 1000).toFixed(1)}s
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          {!winnerSlot && (
+                            <button
+                              type="button"
+                              className="pill-btn"
+                              style={{ height: 28, fontSize: 11.5 }}
+                              onClick={() => setPeekRaceModels((v) => !v)}
+                            >
+                              <Eye size={12} />
+                              <span>{peekRaceModels ? '隐藏模型名' : '偷看模型'}</span>
+                            </button>
+                          )}
+
+                          {winnerSlot === currentSlot ? (
+                            <span
+                              style={{
+                                fontSize: 12,
+                                fontWeight: 600,
+                                color: 'var(--emerald)',
+                                padding: '3px 10px',
+                                background: '#ecfdf5',
+                                borderRadius: 999,
+                              }}
+                            >
+                              ✓ 已采纳方案 {winnerSlot}（{formatModelShort(currentCand.modelUsed)}）
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="pill-btn primary"
+                              style={{ height: 28, fontSize: 12 }}
+                              onClick={() =>
+                                void handleAdoptRaceWinner(
+                                  activeRaceMessage.id,
+                                  currentSlot,
+                                  currentCand.versionId
+                                )
+                              }
+                            >
+                              <Check size={13} />
+                              <span>采纳方案 {currentSlot} 并揭晓模型</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                {/* Tab 1: Live App Viewer (with Progressive Streaming Render & Live Code HUD) */}
                 {workbenchTab === 'preview' && (
                   <div className={`preview-stage ${viewport !== 'desktop' ? 'framed' : ''}`}>
                     <div className="preview-frame-shell" style={{ width: viewportWidth }}>
@@ -1598,11 +2002,18 @@ export function App() {
                           <span />
                           <span />
                         </div>
-                        <div>
-                          {detail.project.publishedSlug
-                            ? `/app/${detail.project.publishedSlug}`
-                            : `atoms://preview/${detail.project.id}`}
-                          {inspectMode ? ' · [点选元素模式开启]' : ''}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <span>
+                            {detail.project.publishedSlug
+                              ? `/app/${detail.project.publishedSlug}`
+                              : `atoms://preview/${detail.project.id}`}
+                            {inspectMode ? ' · [点选元素模式开启]' : ''}
+                          </span>
+                          {streamingSrcDoc && (
+                            <span className="streaming-preview-pill">
+                              ⚡ 边写边实时渲染中 ({liveStream?.currentFile || 'index.html'})
+                            </span>
+                          )}
                         </div>
                         <div>
                           {detail.project.publishedSlug && (
@@ -1625,21 +2036,97 @@ export function App() {
                           )}
                         </div>
                       </div>
-                      <iframe
-                        ref={iframeRef}
-                        title="Atoms App Viewer"
-                        className="preview-iframe"
-                        src={`/api/projects/${encodeURIComponent(detail.project.id)}/preview?versionId=${encodeURIComponent(activeVersion?.id || '')}&workspaceId=${encodeURIComponent(getWorkspaceId())}&n=${previewNonce}`}
-                        onLoad={() => {
-                          if (inspectMode) {
-                            iframeRef.current?.contentWindow?.postMessage(
-                              { type: 'ATOMS_INSPECT_TOGGLE', enabled: true },
-                              '*'
-                            );
-                          }
-                        }}
-                      />
+                      {streamingSrcDoc ? (
+                        <iframe
+                          title="Atoms Progressive Streaming Viewer"
+                          className="preview-iframe"
+                          srcDoc={streamingSrcDoc}
+                        />
+                      ) : (
+                        <iframe
+                          ref={iframeRef}
+                          title="Atoms App Viewer"
+                          className="preview-iframe"
+                          src={`/api/projects/${encodeURIComponent(detail.project.id)}/preview?versionId=${encodeURIComponent(activeVersion?.id || '')}&workspaceId=${encodeURIComponent(getWorkspaceId())}&n=${previewNonce}`}
+                          onLoad={() => {
+                            if (inspectMode) {
+                              iframeRef.current?.contentWindow?.postMessage(
+                                { type: 'ATOMS_INSPECT_TOGGLE', enabled: true },
+                                '*'
+                              );
+                            }
+                          }}
+                        />
+                      )}
                     </div>
+
+                    {liveStream && (
+                      <div className="live-stream-hud">
+                        <div className="live-stream-hud-head">
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                            <span className="live-stream-pulse" />
+                            <span style={{ fontWeight: 600, color: '#f8fafc' }}>
+                              Alex 实时编码流 · {liveStream.currentFile}
+                            </span>
+                            <span style={{ color: '#94a3b8' }}>({liveStream.charsA} chars)</span>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <button
+                              type="button"
+                              onClick={() => setWorkbenchTab('code')}
+                              style={{
+                                background: 'rgba(255,255,255,0.1)',
+                                border: 0,
+                                color: '#e2e8f0',
+                                borderRadius: 6,
+                                padding: '2px 7px',
+                                fontSize: 10.5,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              看完整代码
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setHudCollapsed((v) => !v)}
+                              style={{
+                                background: 'transparent',
+                                border: 0,
+                                color: '#94a3b8',
+                                cursor: 'pointer',
+                                fontSize: 11,
+                              }}
+                            >
+                              {hudCollapsed ? '展开' : '收起'}
+                            </button>
+                          </div>
+                        </div>
+
+                        {!hudCollapsed && (
+                          <>
+                            <div className="live-stream-files-row">
+                              {['index.html', 'styles.css', 'app.js'].map((fname) => (
+                                <span
+                                  key={fname}
+                                  className={`live-stream-file-pill ${liveStream.currentFile === fname ? 'current' : ''}`}
+                                >
+                                  {fname}
+                                  {liveStream.files[fname]
+                                    ? ` · ${liveStream.files[fname].length}`
+                                    : ''}
+                                </span>
+                              ))}
+                            </div>
+                            <pre className="live-stream-code-tail">
+                              {(liveStream.files[liveStream.currentFile] || '正在连接推理流...')
+                                .split('\n')
+                                .slice(-9)
+                                .join('\n')}
+                            </pre>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1856,6 +2343,20 @@ export function App() {
                     </div>
                   </div>
                 )}
+
+                {/* Tab 5: Live Connector Execution Audit Logs & Feishu Interactive Card Preview */}
+                {workbenchTab === 'logs' && (
+                  <div className="panel-scroll">
+                    <div style={{ maxWidth: 960, margin: '0 auto' }}>
+                      <ConnectorLogStream
+                        logs={connectorLogs}
+                        activeProjectId={activeProjectId}
+                        onRefresh={refreshConnectorLogs}
+                        onOpenConfig={() => setShowConnectorsModal(true)}
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
             </main>
           </div>
@@ -2018,6 +2519,8 @@ export function App() {
           setPreviewNonce((n) => n + 1);
         }}
         activeProjectId={activeProjectId}
+        logs={connectorLogs}
+        onRefreshLogs={refreshConnectorLogs}
       />
 
       {feishuCardPreview && (
@@ -2026,22 +2529,22 @@ export function App() {
             position: 'fixed',
             right: 20,
             bottom: 20,
-            width: 340,
+            width: 356,
             zIndex: 90,
-            borderRadius: 12,
+            borderRadius: 14,
             overflow: 'hidden',
-            background: '#161B24',
-            border: '1px solid rgba(245, 158, 11, 0.45)',
-            boxShadow: '0 20px 50px rgba(0,0,0,0.6)',
+            background: '#FFFFFF',
+            border: '1px solid rgba(12, 12, 12, 0.14)',
+            boxShadow: '0 20px 48px rgba(12, 12, 12, 0.16)',
           }}
         >
           <div
             style={{
-              background: 'linear-gradient(90deg, #EA580C, #F59E0B)',
+              background: 'linear-gradient(135deg, #FF7D00 0%, #EA580C 100%)',
               color: '#fff',
               padding: '9px 13px',
               fontSize: 12.5,
-              fontWeight: 700,
+              fontWeight: 600,
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
@@ -2049,27 +2552,42 @@ export function App() {
           >
             <span>{feishuCardPreview.title}</span>
             <button
+              type="button"
               onClick={() => setFeishuCardPreview(null)}
               style={{ background: 'none', border: 0, color: '#fff', cursor: 'pointer', fontSize: 15 }}
             >
               ×
             </button>
           </div>
-          <div style={{ padding: '12px 13px', fontSize: 12.5, lineHeight: 1.55, color: '#E5E7EB' }}>
-            <div>{feishuCardPreview.body}</div>
-            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 6 }}>
-              送达时间：{feishuCardPreview.time}
+          <div style={{ padding: '12px 14px', fontSize: 12.5, lineHeight: 1.6, color: 'var(--ink-95)' }}>
+            <div style={{ whiteSpace: 'pre-wrap' }}>{feishuCardPreview.body.replace(/\*\*/g, '')}</div>
+            <div style={{ fontSize: 11, color: 'var(--ink-55)', marginTop: 6 }}>
+              送达时间：{feishuCardPreview.time} · 已写入连接器执行日志
             </div>
-            <div style={{ marginTop: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div style={{ marginTop: 10, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {!showLaunchpad && (
+                <button
+                  type="button"
+                  className="pill-btn primary"
+                  style={{ height: 27, fontSize: 11.5 }}
+                  onClick={() => {
+                    setFeishuCardPreview(null);
+                    setWorkbenchTab('logs');
+                  }}
+                >
+                  查看完整请求日志
+                </button>
+              )}
               <button
+                type="button"
                 className="pill-btn"
-                style={{ height: 26, fontSize: 11 }}
+                style={{ height: 27, fontSize: 11.5 }}
                 onClick={() => {
                   setFeishuCardPreview(null);
                   setShowConnectorsModal(true);
                 }}
               >
-                打开连接器 / 换绑真实飞书群 Webhook
+                换绑真实飞书群 Webhook
               </button>
             </div>
           </div>
@@ -2219,14 +2737,14 @@ function MessageCard({
           )}
         </div>
 
-        <div className="agent-content">{msg.content}</div>
+        <div className="agent-content">{renderRichAgentContent(msg.content)}</div>
 
         {msg.meta.steps && msg.meta.steps.length > 0 && (
           <details className="activity-steps">
             <summary>Processed {msg.meta.steps.length} activity steps</summary>
             <ul>
               {msg.meta.steps.map((s, idx) => (
-                <li key={idx}>{s}</li>
+                <li key={idx}>{renderRichAgentContent(s)}</li>
               ))}
             </ul>
           </details>
@@ -2246,20 +2764,54 @@ function MessageCard({
           </div>
         )}
 
-        {msg.meta.versionId && msg.meta.versionLabel && (
-          <div
-            className={`version-milestone-card ${isCurrentVersion ? 'current' : ''}`}
-            onClick={() => onSelectVersion(msg.meta.versionId!)}
-            title="点击切换到此版本"
-          >
-            <div>
-              <div className="version-milestone-title">{msg.meta.versionLabel}</div>
-              <div className="version-milestone-sub">
-                {isCurrentVersion ? '● 当前预览版本' : '点击回退 / 预览该里程碑'}
-              </div>
-            </div>
-            <Eye size={15} color="var(--brand-blue)" />
+        {msg.meta.raceCandidates && msg.meta.raceCandidates.length === 2 ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 10 }}>
+            {msg.meta.raceCandidates.map((cand) => {
+              const isActive = activeVersionId === cand.versionId;
+              const isWinner = msg.meta.raceWinnerSlot === cand.slot;
+              return (
+                <div
+                  key={cand.slot}
+                  className={`version-milestone-card ${isActive ? 'current' : ''}`}
+                  style={{ marginTop: 0 }}
+                  onClick={() => onSelectVersion(cand.versionId)}
+                  title="点击切换预览此候选方案"
+                >
+                  <div>
+                    <div className="version-milestone-title">
+                      {isWinner ? '🏆 ' : '🏁 '}
+                      {cand.label}
+                    </div>
+                    <div className="version-milestone-sub">
+                      {isActive ? '● 当前预览中 · ' : '点击预览 · '}
+                      {msg.meta.raceWinnerSlot
+                        ? `${formatModelShort(cand.modelUsed)} (${(cand.durationMs / 1000).toFixed(1)}s)`
+                        : `盲测模型 #${cand.slot} (${(cand.durationMs / 1000).toFixed(1)}s)`}
+                    </div>
+                  </div>
+                  <Eye size={15} color="var(--brand-blue)" />
+                </div>
+              );
+            })}
           </div>
+        ) : (
+          msg.meta.versionId &&
+          msg.meta.versionLabel && (
+            <div
+              className={`version-milestone-card ${isCurrentVersion ? 'current' : ''}`}
+              onClick={() => onSelectVersion(msg.meta.versionId!)}
+              title="点击切换到此版本"
+            >
+              <div>
+                <div className="version-milestone-title">{msg.meta.versionLabel}</div>
+                <div className="version-milestone-sub">
+                  {isCurrentVersion ? '● 当前预览版本' : '点击回退 / 预览该里程碑'}
+                  {msg.meta.modelUsed ? ` · ${formatModelShort(msg.meta.modelUsed)}` : ''}
+                </div>
+              </div>
+              <Eye size={15} color="var(--brand-blue)" />
+            </div>
+          )
         )}
       </div>
     </div>

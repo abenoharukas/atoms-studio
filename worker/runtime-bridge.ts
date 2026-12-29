@@ -48,6 +48,8 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
 <script>
 (function() {
   const PROJECT_ID = ${JSON.stringify(opts.projectId)};
+  const PROJECT_TITLE = ${JSON.stringify(opts.projectTitle)};
+  const WORKSPACE_ID = ${JSON.stringify(opts.workspaceId || '')};
   const API_ORIGIN = ${JSON.stringify(origin)};
   const ACTIVE_CONNECTORS = ${JSON.stringify(Array.from(activeMap.keys()))};
   const STRIPE_CFG = ${JSON.stringify(stripeCfg || null)};
@@ -55,6 +57,27 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
   const GA4_CFG = ${JSON.stringify(ga4Cfg || null)};
   const SUPA_CFG = ${JSON.stringify(supaCfg || null)};
   const HAS_WEBHOOK = ${JSON.stringify(Boolean(webhookCfg?.webhookUrl))};
+
+  function reportClientConnectorLog(providerId, event, summary, target, payload) {
+    fetch(API_ORIGIN + '/api/connector-logs/client-event', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspaceId: WORKSPACE_ID,
+        projectId: PROJECT_ID,
+        projectTitle: PROJECT_TITLE,
+        providerId: providerId,
+        event: event,
+        summary: summary,
+        target: target,
+        requestPayload: payload
+      })
+    }).then(function() {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'ATOMS_CONNECTOR_EVENT', provider: providerId, event: event }, '*');
+      }
+    }).catch(function() {});
+  }
 
   function showConnectorToast(text, accent) {
     const el = document.createElement('div');
@@ -71,9 +94,8 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
       if (typeof window.gtag === 'function') {
         window.gtag('event', eventName, params || {});
       }
-      if (GA4_CFG && GA4_CFG.measurementId) {
-        console.info('[Atoms GA4]', GA4_CFG.measurementId, eventName, params || {});
-      }
+      const mid = (GA4_CFG && GA4_CFG.measurementId) || 'G-SANDBOX';
+      reportClientConnectorLog('ga4', 'gtag.event.' + (eventName || 'custom'), 'GA4 埋点上报: ' + (eventName || 'event'), mid, params || {});
     }
   };
 
@@ -85,9 +107,7 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
         window.gtag('event', 'conversion', { send_to: sendTo, value: value || 1, transaction_id: 'conv_' + Date.now() });
       }
       showConnectorToast('✓ Google Ads 转化回传已触发 (' + sendTo + ' · ' + (action || 'conversion') + ')', '#34A853');
-      if (window.parent && window.parent !== window) {
-        window.parent.postMessage({ type: 'ATOMS_CONNECTOR_EVENT', provider: 'google_ads', action: action || 'conversion', value: value || 1 }, '*');
-      }
+      reportClientConnectorLog('google_ads', 'ads.conversion.' + (action || 'conversion'), 'Google Ads 转化回传 (' + sendTo + ') · 价值 ' + (value ?? 1), sendTo, { send_to: sendTo, action: action || 'conversion', value: value ?? 1 });
     }
   };
 
@@ -118,8 +138,10 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
         mask.querySelector('#__st_close__').onclick = function() { mask.remove(); resolve({ paid: false }); };
         mask.querySelector('#__st_pay__').onclick = function() {
           mask.remove();
-          showConnectorToast('✓ Stripe 支付完成 (pi_test_' + Date.now().toString().slice(-6) + ')', '#635BFF');
-          resolve({ paid: true, txId: 'pi_test_' + Date.now() });
+          const txId = 'pi_test_' + Date.now().toString().slice(-6);
+          showConnectorToast('✓ Stripe 支付完成 (' + txId + ')', '#635BFF');
+          reportClientConnectorLog('stripe', 'stripe.checkout.paid', 'Stripe 收银台支付成功：' + itemName + ' · ¥' + amount, merchant + ' (Sandbox)', { txId: txId, item: itemName, amount: amount, currency: 'CNY' });
+          resolve({ paid: true, txId: txId });
         };
       });
     }

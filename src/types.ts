@@ -77,12 +77,28 @@ export interface ProjectBlueprint {
   designDirection: string;
 }
 
+export interface RaceCandidate {
+  slot: 'A' | 'B';
+  versionId: string;
+  versionNum: number;
+  label: string;
+  summary: string;
+  modelUsed: string;
+  durationMs: number;
+}
+
 export interface MessageMeta {
   steps?: string[];
   toolCards?: ToolCard[];
   briefTo?: AgentId[];
   selectedElement?: SelectedElementContext;
   autoHealError?: string;
+  teamMode?: boolean;
+  raceMode?: boolean;
+  raceId?: string;
+  raceCandidates?: RaceCandidate[];
+  raceWinnerSlot?: 'A' | 'B';
+  interrupted?: boolean;
   versionId?: string;
   versionNum?: number;
   versionLabel?: string;
@@ -154,8 +170,23 @@ export type StreamEvent =
   | { type: 'run_started'; runId: string; userMessage: ChatMessage }
   | { type: 'agent_stage'; agentId: AgentId; statusText: string; steps?: string[]; toolCard?: ToolCard }
   | { type: 'message_committed'; message: ChatMessage }
+  | {
+      type: 'code_stream';
+      slot?: 'A' | 'B';
+      currentFile: string;
+      files: VirtualFiles;
+      charsGenerated: number;
+    }
   | { type: 'file_progress'; path: string; bytes: number }
   | { type: 'version_created'; version: ProjectVersion; project: ProjectSummary }
+  | {
+      type: 'race_ready';
+      raceId: string;
+      messageId: string;
+      candidates: [RaceCandidate, RaceCandidate];
+      versions: [ProjectVersion, ProjectVersion];
+      project: ProjectSummary;
+    }
   | { type: 'run_completed'; projectId: string; versionId: string }
   | { type: 'run_error'; error: string };
 
@@ -218,6 +249,29 @@ export interface WorkspaceConnector {
   enabled: boolean;
   config: Record<string, string>;
   updatedAt: string;
+}
+
+export interface ConnectorExecutionLog {
+  id: string;
+  workspaceId: string;
+  providerId: ConnectorId;
+  event: string;
+  status: 'success' | 'error';
+  httpStatus: number;
+  durationMs: number;
+  target: string;
+  projectId?: string;
+  projectTitle?: string;
+  summary: string;
+  feishuCard?: {
+    title: string;
+    template?: string;
+    markdown: string;
+    signed?: boolean;
+  };
+  requestPayload?: unknown;
+  responsePayload?: unknown;
+  createdAt: string;
 }
 
 export const CONNECTOR_SPECS: ConnectorSpec[] = [

@@ -1,49 +1,51 @@
 # Atoms Studio — 多智能体驱动的全栈应用生成工作台 (Atoms Demo)
 
 > **ROOT / AI Native 全栈工程师岗位笔试作品**  
-> 一句话需求输入 → **Mike · Emma · Bob · Alex** 多智能体流式协同 → 自动生成具备**真实交互 + 云端数据库持久化（Cloudflare D1）**的多文件 Web 应用，并支持**可视化点选局部改元素、沙盒异常一键自愈、多版本回退与独立 URL 发布**。
+> 一句话需求输入 → **Mike · Emma · Bob · Alex** 多智能体流式协同（或 **Alex 直出模式 / 双模型竞赛盲测模式**）→ **边编码边实时渐进渲染画面** → 自动交付具备**真实交互 + 云端数据库持久化（Cloudflare D1）+ 7 大外部连接器**的多文件 Web 应用。
 
 ---
 
 ## 一、在线体验与核心特性
 
-- **免注册即开即用**：打开在线链接直接进入工作台，内置 Cloudflare Workers AI 多模型故障转移网关（`Qwen 2.5 Coder 32B` / `DeepSeek V4.1 Flash` / `GLM-5.3` / `Llama 3.3 70B`），面试官**无需注册、无需配置任何 API Key** 即可直接生成和交互；同时也支持在右上角 `Atoms Router` 填入自定义 OpenAI 兼容端点。
-- **真实多智能体流式协同（SSE）**：
-  - **Mike（Team Leader）**：解析用户意图（或增量修改上下文、点选 DOM 选择器、运行时异常堆栈），输出可展开的 Activity 步骤卡片与任务派单简报。
-  - **Emma（Product Manager）**：收敛核心用户场景、功能验收清单与交互约束（Blueprint 面板实时可查）。
-  - **Bob（System Architect）**：规划 `index.html` / `styles.css` / `app.js` 三层结构与 `AtomsCloud` 云端集合 Schema。
-  - **Alex（Full-Stack Engineer）**：生成完整多文件可运行代码，自动绑定 `window.AtomsCloud` 云存储 SDK，输出工具执行卡片（Tool Cards）与命名里程碑版本卡（`Version N`）。
+- **免注册即开即用**：打开在线链接直接进入工作台（支持 `/zh/dashboard` 首页与 `/zh/chat/:projectId` 独立路由）。内置 Cloudflare Workers AI 多模型故障转移网关（`Qwen 2.5 Coder 32B` / `DeepSeek V4.1 Flash` / `GLM-5.3` / `Llama 3.3 70B`），评审**无需注册、无需配置 API Key** 即可直接生成和交互；同时支持在右上角填入自定义 OpenAI 兼容网关。
+- **边编码边实时渐进渲染（True Token Streaming + Progressive Live Preview）**：
+  - Alex 编码阶段采用真实 Token 级 SSE 流式传输（`code_stream`），后端增量解析正在生成的 `<file path="...">` 文件流。
+  - 前端 **App Viewer** 每 420ms 安全渐进注入已生成的 `index.html` 与 `styles.css`（自动剥离未闭合脚本防止半成品语法报错），同时在右下角悬浮展示实时滚动源码视窗（Live Code HUD），用户可亲眼看着页面骨架生长、样式上色并在落盘瞬间切换为完整可交互应用。
+- **团队协作模式 vs Alex 直出模式 + 随时停止保留半成品**：
+  - **团队模式（Team Mode）**：还原 **Mike（负责人拆解简报并 `@Emma @Bob @Alex` 派单）→ Emma（PRD 规格收敛）→ Bob（文件与 `AtomsCloud` 集合设计）→ Alex（多文件流式编码）** 完整协作链。
+  - **Alex 直出模式（Engineer Direct Mode）**：针对局部微调一键跳过团队规划会议，直接调度 Alex 秒级进入代码流式输出。
+  - **随时暂停并保留半成品（Stop & Preserve）**：构建中途点击「停止」可立即中断推理流，若已产出有效页面结构会自动保存为临时里程碑版本，方便补充遗漏需求后继续迭代。
 - **双重数据持久化（Cloudflare D1 SQLite）**：
-  1. **工作台工程级持久化**：所有项目、多智能体对话流、Activity/Tool 元数据、每一次迭代的多文件版本快照均持久化在 Cloudflare D1。
-  2. **生成子应用级云端持久化（内置 `AtomsCloud`）**：运行沙盒与独立发布页自动注入 `window.AtomsCloud`（`list` / `get` / `set` / `remove`），直连后端 `/api/cloud/:projectId/:collection`（D1 `app_kv_store` 表 + 本地乐观缓存兜底）。**连 AI 生成出来的咖啡点单系统、敏捷看板、待办清单都天然具备真实服务端数据库持久化**，并在工作台 `Atoms Cloud` 标签页提供实时数据表查看器。
+  1. **工作台工程级持久化**：所有项目、多智能体对话流、Activity/Tool 元数据、多版本源码快照与连接器配置均持久化在 Cloudflare D1。
+  2. **生成子应用级云端持久化（内置 `AtomsCloud`）**：沙盒与独立发布页自动注入 `window.AtomsCloud`（`list` / `get` / `set` / `remove`），直连后端 `/api/cloud/:projectId/:collection` 落盘 D1，并在工作台 `Atoms Cloud` 标签页提供实时数据库查看器。
 
 ---
 
-## 二、四个延展 / 衍生能力亮点
+## 二、六个延展 / 衍生能力亮点
 
-1. **可视化点选局部修改（Visual Point-to-Edit）**：
-   - 开启聊天框左下角 **「点选改元素」** 后，鼠标悬停在右侧预览网页任意组件上会实时绘制几何高亮选框与精准选择器标签（如 `button.pick-btn`）。
-   - 点击目标元素即可将其 DOM 选择器、文本摘要与 HTML 片段挂载到输入框上下文芯片，让 Alex 定向做局部样式或逻辑增量修改，避免全量重写破坏既有结构。
-2. **预览沙盒异常捕获与一键自愈（Issue Report Auto-Heal）**：
-   - 预览沙盒注入轻量级 `error` / `unhandledrejection` 探针。一旦生成的应用出现运行时脚本错误，工作台顶部自动弹出 **Issue Report** 告警条，点击 **「让 Alex 一键修复」** 即可将报错现场自动回传给智能体完成闭环修复。
-3. **构建期追加指令队列（Non-blocking Follow-up Queue）**：
-   - 对齐 Atoms 官方交互体验：当智能体团队正在构建时，用户可以继续发送新想法，消息不会打断当前构建，而是进入可视化排队队列（可随时取消），并在当前版本落盘后自动衔接执行。
-4. **版本快照回退、在线源码微调与独立 URL 发布（`/app/:slug`）**：
-   - 支持任意历史 `Version N` 一键切换回退；
-   - 内置 `index.html` / `styles.css` / `app.js` 多文件源码编辑器，手动修改可保存为新版本快照或一键导出离线单文件 HTML；
-   - 点击右上角 **「发布上线」** 可生成独立访问地址 `/app/:slug`（草稿迭代与线上已发布版本解耦，点击「更新线上版本」才同步至公开链接）。
+1. **竞赛模式（Race Mode · 双模型并发盲测对比）**：
+   - 开启输入框「竞赛模式」后，系统同一需求并发调度两个不同大模型（如 `Qwen 2.5 Coder 32B` vs `DeepSeek V4.1 Flash`）同步生成 **方案 A** 与 **方案 B**。
+   - 预览区顶部自动出现**盲测竞技场**（默认隐藏模型名防止品牌偏见），支持一键切换试玩两版真实网页，点击 **「采纳方案并揭晓模型」** 即可锁定胜出版本并展示各自底层模型与耗时。
+2. **可视化点选局部修改（Visual Point-to-Edit）**：
+   - 开启 **「点选改」** 后，跨 iframe 悬停在预览网页任意组件上实时绘制高亮选框与 DOM 选择器标签；点击即可挂载到输入框，让 Alex 精准定向修改局部区域。
+3. **预览沙盒异常捕获与一键自愈（Issue Report Auto-Heal）**：
+   - 自动捕获预览沙盒内 `error` / `unhandledrejection` 运行时异常，顶部弹出 **Issue Report** 告警条，一键触发 Alex 定向修复。
+4. **7 大真实工作区连接器中心（Workspace Connectors Hub）**：
+   - 支持 **GitHub**（真实 Token 鉴权校验与一键推送多文件源码至仓库）、**Supabase**（PostgREST 连通性校验与一键导出业务表 PostgreSQL DDL + RLS 迁移脚本）、**Stripe**（收银台沙盒/Payment Link 注入）、**GA4**、**Google Search Console**、**Google Ads**（转化事件回传验证）以及 **飞书群机器人 / Webhook**（官方 `HmacSHA256` 签名橙色交互卡片推送 + 内置免配置环回接收器与实时卡片弹窗预览），所有触发均写入「连接器日志」审计面板。
+5. **构建期追加指令排队队列（Non-blocking Follow-up Queue）**：
+   - 智能体忙碌时继续发送新消息不会打断当前任务，自动进入可视化排队队列并在当前构建结束后依次衔接运行。
+6. **版本历史回退、多文件在线源码编辑、单文件离线导出与 `/app/:slug` 独立 URL 发布**（含桌面/平板/手机三端响应式视口切换）。
 
 ---
 
 ## 三、实现思路与关键工程取舍
 
-### 1. 架构选型：为什么选择 `React + Vite + Hono + Cloudflare Workers + D1 + Workers AI`？
-- **评审零门槛与高可用可交付性**：传统容器免费层存在冷启动休眠（首屏等待 30s+）或环境变量 Key 过期问题。部署在 Cloudflare Workers 边缘节点配合 D1 SQLite 与 Workers AI 原生绑定（`env.DB` / `env.AI`），实现了 **0 冷启动休眠、全球低延迟访问、免配置开箱即用**。
-- **同源沙盒路由设计（`run_worker_first: ["/api/*", "/app/*"]`）**：预览沙盒通过 `/api/projects/:id/preview` 同源渲染而非裸 `srcdoc`，既解决了无源 iframe 无法读写存储与相对路径 API 的问题，又让 `/app/:slug` 独立发布路由与预览运行环境保持 100% 一致。
-
-### 2. 关键取舍（6–8 小时窗口内的复杂度控制）
-- **规划阶段合并推理降低首字延迟**：如果 Mike、Emma、Bob 串行发起 3 次独立大模型请求，总耗时将增加 12–18 秒。我将规划中枢收敛为 **1 次结构化 JSON 规划推理 + 分阶段流式事件拆解推送**，把核心 Token 预算和等待时间留给 Alex 的高质量多文件代码合成，兼顾了真实多角色产物（Brief / PRD / Schema Blueprint）与端到端生成速度。
-- **三层标准 Web 虚拟文件系统 vs 重量级 WebContainer 编译链**：在浏览器内跑完整 Node/Webpack WebContainer 首次加载需下载数十 MB 依赖且极易因依赖版本冲突白屏。采用语义化 `index.html + styles.css + app.js` + 平台注入 `window.AtomsCloud` 云端 SDK 的方案，让生成产物**秒级可预览、100% 可预测、可一键导出单文件**，在有限时间内把交互完成度和数据持久化做到极致。
+1. **全边缘零冷启动架构（`React 19 + Vite 8 + Hono 5 + Cloudflare Workers + D1 + Workers AI`）**：
+   - 彻底规避传统容器免费层休眠冷启动慢或 API Key 失效痛点，全球边缘节点毫秒级响应，配合 `run_worker_first: ["/api/*", "/app/*"]` 同源沙盒渲染，让预览环境与 `/app/:slug` 独立发布页保持 100% 一致。
+2. **规划合并推理 + 代码流式渐进渲染的体验平衡**：
+   - 团队模式下将前序规划合并为一次结构化 JSON 推理再按角色分步推送，同时提供了「Alex 直出模式」跳过规划，配合 Alex 编码期的 Token 流式传输与渐进 `srcDoc` 画面渲染，把首屏可见反馈压缩到 **2–3 秒内**。
+3. **标准三层 Web 虚拟文件系统 vs 重量级浏览器端编译链**：
+   - 主动舍弃首次加载慢且易因 npm 包冲突白屏的浏览器端 WebContainer，聚焦 `index.html + styles.css + app.js` + 平台级 SDK 注入（`AtomsCloud` / `AtomsStripe` / `AtomsWebhook` / `AtomsAds`），实现 100% 稳定可运行与一键离线单文件导出。
 
 ---
 
@@ -51,42 +53,41 @@
 
 | 模块 | 状态 | 说明 |
 | --- | --- | --- |
-| 多智能体流式生成主流程（Mike/Emma/Bob/Alex） | ✅ 已完成 | 真实 LLM 驱动 + SSE 实时阶段、活动步数、Tool Cards 与版本卡 |
-| 双层真实数据持久化（工程库 + 子应用 `AtomsCloud`） | ✅ 已完成 | 基于 Cloudflare D1，刷新页面或跨设备打开均持久保留 |
-| 免注册工作台 + 预置多版本交互示例项目 | ✅ 已完成 | 开箱预置「琥珀手冲咖啡馆（含 v1/v2 双版本）」与「敏捷冲刺看板」 |
-| 延展 1：可视化点选元素局部修改（Inspect Bridge） | ✅ 已完成 | 支持跨 iframe 悬停选框、选择器提取与定向增量迭代 |
-| 延展 2：运行时异常捕获与一键自愈（Issue Report） | ✅ 已完成 | 自动拦截运行时报错并支持一键触发 Alex 修复 |
-| 延展 3：版本切换、多文件编辑、离线导出与 `/app/:slug` 发布 | ✅ 已完成 | 支持桌面/平板/手机三端视口切换与独立 URL 发布 |
-| 多人实时协同光标 / 外部 GitHub OAuth 双向同步 | ⏳ 未纳入本期 | 受限于笔试免登录要求与时间窗口，留作下一阶段扩展 |
+| 多智能体协同（团队模式 + Alex 直出模式 + 随时停止保留半成品） | ✅ 已完成 | 真实 LLM 驱动 + `@` 提及派单、折叠步骤卡、Tool Cards 与里程碑版本卡 |
+| 边编码边渐进渲染画面 + 右下角实时代码流视窗 | ✅ 已完成 | Token 级 SSE 流式增量解析 `<file>`，实时上色渲染与源码联动 |
+| 竞赛模式（Race Mode 双模型并发盲测对比与胜出采纳） | ✅ 已完成 | 并发生成方案 A/B，盲测切换交互后一键采纳并揭晓底层模型 |
+| 双层真实数据持久化（工程库 + 子应用 `AtomsCloud`） | ✅ 已完成 | 基于 Cloudflare D1，刷新页面或跨设备访问均永久保留 |
+| 7 大工作区连接器 + 飞书机器人 `HmacSHA256` 签名卡片 + 审计日志 | ✅ 已完成 | 开箱预激活沙盒支付、广告转化与飞书卡片环回验证，支持填写真实飞书群 Webhook |
+| 点选元素局部修改 / 运行时报错一键自愈 / 追加消息队列 | ✅ 已完成 | 完整闭环验证 |
+| 自动化单元测试（Node Test Runner）+ GitHub Actions CI | ✅ 已完成 | 覆盖 SSE 流式解析、增量文件提取、飞书签名加密与沙盒 SDK 注入 |
+| 多人实时协同光标 / 自定义域名 DNS CNAME 托管 | ⏳ 未纳入本期 | 受限于免登录要求与时间窗口，留作后续迭代 |
 
 ---
 
 ## 五、如果继续投入时间：后续扩展路线与优先级判断
 
-1. **P0 — 代码增量 AST Patch 引擎（提升大项目迭代速度与稳定性）**：
-   - 目前增量迭代采用输出完整三文件替换以保证一致性；后续当单应用超过千行代码时，改为 Search/Replace Hunk Diff 协议并配合语法树校验，可将二次修改耗时从 ~15s 压降至 **3–5s**。
-2. **P1 — Race Mode（多模型赛马双盲对比）**：
-   - 并发调度 2 个不同编码模型生成候选版本，在右侧提供左右分屏或一键切换对比，用户点选更满意的一版晋级为主分支，并沉淀线上评测偏好数据。
-3. **P1 — 组件级流式增量热更新与 Playwright 视觉自检子 Agent**：
-   - 引入无头浏览器截图巡检子 Agent，在交付版本前自动检测空白页、布局溢出或对比度问题并自愈。
-4. **P2 — 外部生态连接器（Supabase / Stripe / 自定义域名绑定）**：
-   - 将内置 `AtomsCloud` 抽象为标准 Adapter，支持一键导出建表 SQL 并切换到用户自己的 Supabase 实例。
+1. **P0 — AST 校验下的代码增量 Hunk Diff Patch 引擎**：当单应用代码超过千行时，由全文件流式替换升级为局部 Hunk Patch，将小改动延迟进一步压缩至 3 秒内。
+2. **P1 — 无头浏览器视觉巡检子 Agent（VLM Visual QA）**：在版本交付前自动跑一次无头渲染截图与按钮点击巡检，主动拦截布局溢出或对比度问题。
+3. **P1 — 竞赛模式 Elo 模型胜率排行榜**：汇总工作区内所有盲测采纳记录，用 Elo 评分机制实时统计各编码模型在不同类型应用上的真实人类偏好胜率。
 
 ---
 
-## 六、本地运行与部署指南
+## 六、本地运行、测试与部署指南
 
 ```bash
 # 1. 安装依赖
 pnpm install
 
-# 2. 初始化本地 D1 数据库表结构
-pnpm run db:migrate:local
+# 2. 运行核心单元测试、代码检查与类型构建校验
+pnpm run test
+pnpm run lint
+pnpm run build
 
-# 3. 构建前端并启动本地 Cloudflare Worker 全栈开发服务 (http://127.0.0.1:8787)
+# 3. 初始化本地 D1 数据库表结构并启动全栈开发服务 (http://127.0.0.1:8787)
+pnpm run db:migrate:local
 pnpm run dev
 
-# 4. 部署至 Cloudflare Workers 生产环境
+# 4. 同步远程 D1 迁移并部署至 Cloudflare Workers 生产环境
 pnpm run db:migrate:remote
 pnpm run deploy
 ```
