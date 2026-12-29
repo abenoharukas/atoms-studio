@@ -377,6 +377,69 @@ async function deliverWebhookWithAuditLog(opts: {
   } catch {}
 
   try {
+    // Support Feishu Open Platform Bot API (https://open.feishu.cn/open-apis/im/v1/messages?chat_id=oc_...) with secret="cli_xxx:appSecret"
+    if (/open\.feishu\.cn\/open-apis\/im\/v1\/messages/i.test(cleanUrl) && opts.secret && opts.secret.includes(':')) {
+      const [appId, appSecret] = opts.secret.trim().split(':');
+      const u = new URL(cleanUrl);
+      const chatId = u.searchParams.get('chat_id') || u.searchParams.get('receive_id') || '';
+      const receiveType = chatId.startsWith('ou_') ? 'open_id' : 'chat_id';
+
+      const tokResp = await fetch('https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
+      });
+      const tokJson = (await tokResp.json()) as { code?: number; msg?: string; tenant_access_token?: string };
+      if (!tokJson.tenant_access_token) {
+        throw new Error(`获取飞书 tenant_access_token 失败: ${tokJson.msg || tokResp.status}`);
+      }
+
+      const imBody = {
+        receive_id: chatId,
+        msg_type: 'interactive',
+        content: JSON.stringify(bodyObj.card),
+      };
+      const imResp = await fetch(
+        `https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=${receiveType}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${tokJson.tenant_access_token}`,
+          },
+          body: JSON.stringify(imBody),
+        }
+      );
+      const imJson = (await imResp.json()) as { code?: number; msg?: string; data?: { message_id?: string } };
+      const ok = imResp.ok && imJson.code === 0;
+      const msgId = imJson.data?.message_id || '';
+      const detail = ok
+        ? `✓ 飞书交互卡片已真实送达群聊 (${chatId.slice(0, 10)}... · message_id: ${msgId})`
+        : `飞书 Open API 错误 (${imJson.code}): ${imJson.msg || imResp.status}`;
+
+      const log = await recordConnectorLog(opts.db, {
+        workspaceId: opts.workspaceId,
+        providerId: 'webhook',
+        event: opts.event,
+        status: ok ? 'success' : 'error',
+        httpStatus: imResp.status,
+        durationMs: Math.max(1, Date.now() - t0),
+        target: `open.feishu.cn/im/v1/messages (${chatId})`,
+        projectId: opts.projectId,
+        projectTitle: opts.projectTitle,
+        summary: `${opts.title} (${detail})`,
+        feishuCard: {
+          title: opts.title,
+          template: cardTemplate,
+          markdown: opts.markdownText,
+          signed: true,
+        },
+        requestPayload: { receive_id: chatId, msg_type: 'interactive', card: bodyObj.card },
+        responsePayload: { code: imJson.code, msg: imJson.msg, message_id: msgId },
+      });
+      return { ok, detail, log };
+    }
+
     const resp = await fetch(cleanUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

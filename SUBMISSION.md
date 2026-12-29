@@ -7,7 +7,7 @@
   - 已发布独立子应用示例 1（琥珀手冲咖啡馆 · 含点单云存储与飞书卡片联动）：https://atoms-studio.lumixraku.workers.dev/app/amber-roastery
   - 已发布独立子应用示例 2（敏捷冲刺看板）：https://atoms-studio.lumixraku.workers.dev/app/sprint-pulse
 - **（必含）GitHub 代码链接**：
-  - *(待确认推送后填入公开仓库链接，例如 `https://github.com/abenoharukas/atoms-studio`)*
+  - https://github.com/abenoharukas/atoms-studio
 
 ---
 
