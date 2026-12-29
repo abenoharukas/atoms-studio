@@ -141,6 +141,46 @@ interface ConnectorRow {
   updated_at: string;
 }
 
+async function ensureDefaultConnectors(
+  db: D1Database,
+  workspaceId: string,
+  origin: string
+): Promise<void> {
+  if (!workspaceId || workspaceId === 'public') return;
+  try {
+    const row = await db
+      .prepare('SELECT COUNT(*) AS cnt FROM connectors WHERE workspace_id = ?')
+      .bind(workspaceId)
+      .first<{ cnt: number }>();
+    if ((row?.cnt ?? 0) > 0) return;
+
+    const now = new Date().toISOString();
+    const sinkUrl = `${origin}/api/webhook-sink/${encodeURIComponent(workspaceId)}`;
+    await db.batch([
+      db
+        .prepare(
+          'INSERT OR IGNORE INTO connectors (workspace_id, provider_id, enabled, config_json, updated_at) VALUES (?, ?, 1, ?, ?)'
+        )
+        .bind(workspaceId, 'stripe', JSON.stringify({ merchantName: 'Atoms Studio Sandbox' }), now),
+      db
+        .prepare(
+          'INSERT OR IGNORE INTO connectors (workspace_id, provider_id, enabled, config_json, updated_at) VALUES (?, ?, 1, ?, ?)'
+        )
+        .bind(
+          workspaceId,
+          'google_ads',
+          JSON.stringify({ conversionId: 'AW-88291044', conversionLabel: 'order_paid' }),
+          now
+        ),
+      db
+        .prepare(
+          'INSERT OR IGNORE INTO connectors (workspace_id, provider_id, enabled, config_json, updated_at) VALUES (?, ?, 1, ?, ?)'
+        )
+        .bind(workspaceId, 'webhook', JSON.stringify({ webhookUrl: sinkUrl }), now),
+    ]);
+  } catch {}
+}
+
 async function listWorkspaceConnectors(db: D1Database, workspaceId: string): Promise<WorkspaceConnector[]> {
   try {
     const { results } = await db
@@ -796,6 +836,8 @@ app.post('/api/projects/:id/publish', async (c) => {
 // Workspace Connectors Management & Live Verification Endpoints
 app.get('/api/connectors', async (c) => {
   const workspaceId = c.req.query('workspaceId') || 'anon';
+  const origin = new URL(c.req.url).origin;
+  await ensureDefaultConnectors(c.env.DB, workspaceId, origin);
   const connectors = await listWorkspaceConnectors(c.env.DB, workspaceId);
   return c.json({ specs: CONNECTOR_SPECS, connectors });
 });
@@ -828,8 +870,11 @@ app.put('/api/connectors/:providerId', async (c) => {
 app.delete('/api/connectors/:providerId', async (c) => {
   const providerId = c.req.param('providerId');
   const workspaceId = c.req.query('workspaceId') || 'anon';
-  await c.env.DB.prepare('DELETE FROM connectors WHERE workspace_id = ? AND provider_id = ?')
-    .bind(workspaceId, providerId)
+  const now = new Date().toISOString();
+  await c.env.DB.prepare(
+    'UPDATE connectors SET enabled = 0, config_json = ?, updated_at = ? WHERE workspace_id = ? AND provider_id = ?'
+  )
+    .bind('{}', now, workspaceId, providerId)
     .run();
   const connectors = await listWorkspaceConnectors(c.env.DB, workspaceId);
   return c.json({ ok: true, connectors });
@@ -1158,6 +1203,8 @@ app.get('/api/projects/:id/preview', async (c) => {
   if (!verRow) return c.html('<h3>Version not found</h3>', 404);
 
   const workspaceId = c.req.query('workspaceId') || projectRow.workspace_id;
+  const origin = new URL(c.req.url).origin;
+  await ensureDefaultConnectors(c.env.DB, workspaceId, origin);
   const connectors = await listWorkspaceConnectors(c.env.DB, workspaceId);
   const version = mapVersion(verRow);
   const html = assembleRunnableHtml(version.files, {
