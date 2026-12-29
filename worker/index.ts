@@ -2005,8 +2005,10 @@ app.get('/api/projects/:id/preview', async (c) => {
   await ensureDefaultConnectors(c.env.DB, workspaceId, origin);
   const connectors = await listWorkspaceConnectors(c.env.DB, workspaceId);
   const version = mapVersion(verRow);
+  const cloudScopeId = version.label.includes('[方案 B]') ? `${projectId}__slotB` : projectId;
   const html = assembleRunnableHtml(version.files, {
     projectId,
+    cloudScopeId,
     projectTitle: projectRow.title,
     versionNum: version.versionNum,
     mode: 'studio',
@@ -2028,10 +2030,20 @@ app.get('/api/projects/:id/preview', async (c) => {
 // Studio AtomsCloud Data Explorer endpoint
 app.get('/api/projects/:id/cloud', async (c) => {
   const projectId = c.req.param('id');
+  const proj = await c.env.DB.prepare('SELECT active_version_id FROM projects WHERE id = ?')
+    .bind(projectId)
+    .first<{ active_version_id: string | null }>();
+  const activeVer = proj?.active_version_id
+    ? await c.env.DB.prepare('SELECT label FROM versions WHERE id = ?')
+        .bind(proj.active_version_id)
+        .first<{ label: string }>()
+    : null;
+  const targetCloudId = activeVer?.label?.includes('[方案 B]') ? `${projectId}__slotB` : projectId;
+
   const { results } = await c.env.DB.prepare(
     'SELECT collection, item_key, value_json, updated_at FROM app_kv_store WHERE project_id = ? ORDER BY collection ASC, updated_at DESC LIMIT 200'
   )
-    .bind(projectId)
+    .bind(targetCloudId)
     .all<{ collection: string; item_key: string; value_json: string; updated_at: string }>();
 
   const records: CloudRecord[] = (results || []).map((r) => {
@@ -2139,8 +2151,10 @@ app.get('/app/:slug', async (c) => {
   await ensureDefaultConnectors(c.env.DB, targetWorkspaceId, origin);
   const connectors = await listWorkspaceConnectors(c.env.DB, targetWorkspaceId);
   const version = mapVersion(verRow);
+  const cloudScopeId = version.label.includes('[方案 B]') ? `${projectRow.id}__slotB` : projectRow.id;
   const html = assembleRunnableHtml(version.files, {
     projectId: projectRow.id,
+    cloudScopeId,
     projectTitle: projectRow.title,
     versionNum: version.versionNum,
     mode: 'published',

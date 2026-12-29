@@ -3,6 +3,7 @@ import { sanitizeHtmlAttributes } from './verifier.ts';
 
 export interface AssembleOptions {
   projectId: string;
+  cloudScopeId?: string;
   projectTitle: string;
   versionNum: number;
   mode: 'studio' | 'published';
@@ -226,8 +227,9 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
 <script>
 (function() {
   const PROJECT_ID = ${JSON.stringify(opts.projectId)};
+  const CLOUD_ID = ${JSON.stringify(opts.cloudScopeId || opts.projectId)};
   const API_ORIGIN = ${JSON.stringify(origin)};
-  const LS_PREFIX = 'atoms_cloud_' + PROJECT_ID + '_';
+  const LS_PREFIX = 'atoms_cloud_' + CLOUD_ID + '_';
 
   function readLocal(collection) {
     try {
@@ -249,7 +251,7 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
     async list(collection) {
       const col = String(collection || 'default');
       try {
-        const res = await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(PROJECT_ID) + '/' + encodeURIComponent(col));
+        const res = await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(CLOUD_ID) + '/' + encodeURIComponent(col));
         if (res.ok) {
           const data = await res.json();
           const items = Array.isArray(data.items) ? data.items : [];
@@ -266,7 +268,7 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
       const col = String(collection || 'default');
       const k = String(key);
       try {
-        const res = await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(PROJECT_ID) + '/' + encodeURIComponent(col) + '/' + encodeURIComponent(k));
+        const res = await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(CLOUD_ID) + '/' + encodeURIComponent(col) + '/' + encodeURIComponent(k));
         if (res.ok) {
           const data = await res.json();
           return data.value ?? null;
@@ -282,7 +284,7 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
       map[k] = value;
       writeLocal(col, map);
       try {
-        await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(PROJECT_ID) + '/' + encodeURIComponent(col) + '/' + encodeURIComponent(k), {
+        await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(CLOUD_ID) + '/' + encodeURIComponent(col) + '/' + encodeURIComponent(k), {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ value })
@@ -300,7 +302,7 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
       delete map[k];
       writeLocal(col, map);
       try {
-        await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(PROJECT_ID) + '/' + encodeURIComponent(col) + '/' + encodeURIComponent(k), {
+        await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(CLOUD_ID) + '/' + encodeURIComponent(col) + '/' + encodeURIComponent(k), {
           method: 'DELETE'
         });
         if (window.parent && window.parent !== window) {
@@ -459,14 +461,25 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
   <button onclick="this.parentElement.remove()" aria-label="Close badge" style="background:none;border:0;color:#9CA3AF;cursor:pointer;padding:0 2px;font-size:13px;">×</button>
 </div>`;
 
-  // Strip external ./styles.css and ./app.js references & heal common LLM quote-drop typos
+  // Strip external ./styles.css and ./app.js references, make Google Fonts non-render-blocking for mainland networks & heal quote-drop typos
   let cleanedHtml = sanitizeHtmlAttributes(
     rawHtml
       .replace(/<link[^>]+href=["']\.?\/?styles\.css["'][^>]*>/gi, '')
       .replace(/<script[^>]+src=["']\.?\/?app\.js["'][^>]*><\/script>/gi, '')
+      .replace(
+        /<link\b([^>]*href=["']https?:\/\/fonts\.googleapis\.com[^"']*["'][^>]*)>/gi,
+        (full, attrs) =>
+          /media=/i.test(attrs)
+            ? full
+            : `<link ${attrs.replace(/\/$/, '')} media="print" onload="this.media='all'">`
+      )
   );
 
-  const styleBlock = `<style id="__atoms_styles__">\n${rawCss}\n</style>`;
+  const safeCss = rawCss.replace(
+    /@import\s+url\([^)]*fonts\.googleapis\.com[^)]*\)\s*;?/gi,
+    ''
+  );
+  const styleBlock = `<style id="__atoms_styles__">\n${safeCss}\n</style>`;
   const appScriptBlock = `<script id="__atoms_app_js__">\n${rawJs}\n</script>`;
 
   const headExtras = `${connectorHeadTags.join('\n  ')}\n${styleBlock}\n${sandboxStorageShim}\n${cloudSdkScript}\n${connectorsRuntimeScript}\n${opts.mode === 'studio' ? studioBridgeScript : ''}`;

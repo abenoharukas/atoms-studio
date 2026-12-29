@@ -127,6 +127,7 @@ function analyzeDomIdBindings(
 ): {
   queriedIds: string[];
   matchedCount: number;
+  missingIds: string[];
   unguardedMissingIds: string[];
 } {
   const queriedSet = new Set<string>();
@@ -138,9 +139,9 @@ function analyzeDomIdBindings(
   let m: RegExpExecArray | null;
   while ((m = unguardedGetById.exec(js)) !== null) {
     const id = m[1];
-    queriedSet.add(id);
-    if (!declaredIds.has(id) && !id.startsWith('__')) {
-      unguardedMissing.add(id);
+    if (!id.startsWith('__')) {
+      queriedSet.add(id);
+      if (!declaredIds.has(id)) unguardedMissing.add(id);
     }
   }
 
@@ -148,13 +149,30 @@ function analyzeDomIdBindings(
     /document\.querySelector\(\s*["']#([a-zA-Z0-9_-]+)["']\s*\)\s*\.(?!\?)/g;
   while ((m = unguardedQuerySel.exec(js)) !== null) {
     const id = m[1];
-    queriedSet.add(id);
-    if (!declaredIds.has(id) && !id.startsWith('__')) {
-      unguardedMissing.add(id);
+    if (!id.startsWith('__')) {
+      queriedSet.add(id);
+      if (!declaredIds.has(id)) unguardedMissing.add(id);
     }
   }
 
-  // 2. All static ID queries (including optional-chained or variable-assigned ones)
+  // 2. Variable-assigned DOM lookups (e.g., const bar = document.getElementById('progress-fill'); bar.style.width = ...)
+  const varAssignRegex =
+    /(?:const|let|var)\s+([a-zA-Z_$][\w$]*)\s*=\s*document\.(?:getElementById\(\s*["']([a-zA-Z0-9_-]+)["']\s*\)|querySelector\(\s*["']#([a-zA-Z0-9_-]+)["']\s*\))/g;
+  while ((m = varAssignRegex.exec(js)) !== null) {
+    const varName = m[1];
+    const id = m[2] || m[3];
+    if (id && !id.startsWith('__')) {
+      queriedSet.add(id);
+      if (!declaredIds.has(id)) {
+        const directDotUse = new RegExp(`\\b${varName}\\s*\\.(?!\\?)`);
+        if (directDotUse.test(js)) {
+          unguardedMissing.add(id);
+        }
+      }
+    }
+  }
+
+  // 3. All static ID queries (including optional-chained ones)
   const allGetById = /getElementById\(\s*["']([a-zA-Z0-9_-]+)["']\s*\)/g;
   while ((m = allGetById.exec(js)) !== null) {
     if (!m[1].startsWith('__')) queriedSet.add(m[1]);
@@ -165,11 +183,13 @@ function analyzeDomIdBindings(
   }
 
   const queriedIds = Array.from(queriedSet);
-  const matchedCount = queriedIds.filter((id) => declaredIds.has(id)).length;
+  const missingIds = queriedIds.filter((id) => !declaredIds.has(id));
+  const matchedCount = queriedIds.length - missingIds.length;
 
   return {
     queriedIds,
     matchedCount,
+    missingIds,
     unguardedMissingIds: Array.from(unguardedMissing),
   };
 }
@@ -239,23 +259,17 @@ export function verifyGeneratedApp(
 
   if (domAnalysis.unguardedMissingIds.length > 0) {
     blockingErrors.push(
-      `app.js 对 index.html 中不存在的 DOM ID 直接进行了非可选链属性访问（运行时必抛 null TypeError）：${domAnalysis.unguardedMissingIds
+      `app.js 对 index.html 中不存在的 DOM ID 进行了非可选链属性读写（如 .style / .addEventListener，运行时必抛 null TypeError）：${domAnalysis.unguardedMissingIds
         .map((id) => `#${id}`)
-        .join(', ')}。请在 index.html 补齐对应 id 元素或使用可选链 ?. 防护。`
+        .join(', ')}。请在 index.html 补齐对应 id 元素并使用 ?. 防护。`
     );
-  } else if (
-    domAnalysis.queriedIds.length >= 3 &&
-    domAnalysis.matchedCount === 0
-  ) {
+  } else if (domAnalysis.missingIds.length > 0) {
     blockingErrors.push(
-      `app.js 查询的 DOM ID (${domAnalysis.queriedIds
+      `app.js 查询的 DOM ID (${domAnalysis.missingIds
         .slice(0, 5)
         .map((id) => `#${id}`)
-        .join(', ')}) 在 index.html 中全部缺失，界面事件将完全失效。`
+        .join(', ')}) 在 index.html 与动态模板中均不存在，会导致对应交互或状态更新失效，请统一 HTML 与 JS 的 id 命名。`
     );
-  } else if (domAnalysis.matchedCount < domAnalysis.queriedIds.length) {
-    const missing = domAnalysis.queriedIds.filter((id) => !declaredIds.has(id));
-    warnings.push(`部分可选 DOM ID 未在静态 HTML 声明 (${missing.slice(0, 4).map((x) => `#${x}`).join(', ')})`);
   }
 
   // 5. Bob's Architectural DOM Contract Check
@@ -298,15 +312,15 @@ export function verifyGeneratedApp(
   const passed = blockingErrors.length === 0;
 
   const summaryBadges: string[] = [
-    jsCheck.ok ? 'JS AST syntax OK' : 'JS AST syntax FAIL',
-    cssCheck.ok ? 'CSS braces OK' : 'CSS unbalanced',
+    jsCheck.ok ? 'AST OK' : 'AST FAIL',
+    cssCheck.ok ? 'CSS OK' : 'CSS FAIL',
     domAnalysis.queriedIds.length > 0
-      ? `DOM IDs ${domAnalysis.matchedCount}/${domAnalysis.queriedIds.length} matched`
-      : `${declaredIds.size} DOM anchors`,
-    `${interactiveControls} interactive controls`,
+      ? `DOM ${domAnalysis.matchedCount}/${domAnalysis.queriedIds.length}`
+      : `${declaredIds.size} anchors`,
+    `${interactiveControls} controls`,
   ];
   if (atomsCloudBound) {
-    summaryBadges.push('AtomsCloud D1 bound');
+    summaryBadges.push('D1 bound');
   }
 
   return {

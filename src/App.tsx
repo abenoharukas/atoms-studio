@@ -119,10 +119,14 @@ function buildProgressivePreviewHtml(files: VirtualFiles): string {
   const rawHtml = files['index.html'] || '';
   const safeHtml = rawHtml
     .replace(/<link[^>]+href=["']\.?\/?styles\.css["'][^>]*>/gi, '')
+    .replace(/<link[^>]+fonts\.(?:googleapis|gstatic)\.com[^>]*>/gi, '')
     .replace(/<script[\s\S]*?<\/script>/gi, '')
     .replace(/<script[\s\S]*$/gi, '')
     .replace(/\bclass="([^"]*?)\s+id=([a-zA-Z0-9_-]+)"/gi, 'class="$1" id="$2"');
-  const css = files['styles.css'] || '';
+  const css = (files['styles.css'] || '').replace(
+    /@import\s+url\([^)]*fonts\.googleapis\.com[^)]*\)\s*;?/gi,
+    ''
+  );
   const styleTag = `<style>
   body { margin: 0; font-family: system-ui, -apple-system, sans-serif; transition: background-color 0.2s, color 0.2s; }
   ${css}

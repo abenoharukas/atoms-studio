@@ -179,6 +179,19 @@ describe('AST Syntax, DOM Contract Verifier & Multi-Agent Handoff', () => {
     assert.deepEqual(danglingDom.metrics.unguardedMissingIds, ['non-existent-btn']);
     // Quote-drop typo on real-btn was also sanitized
     assert.ok(danglingDom.sanitizedFiles['index.html'].includes('class="btn" id="real-btn"'));
+
+    const varAssignedMissing = verifyGeneratedApp({
+      'index.html': '<main><div id="progress-track"></div><button id="add-btn">+250ml</button></main>',
+      'styles.css': '#progress-track { height: 10px; }',
+      'app.js': `
+        const progressFill = document.getElementById('progress-fill');
+        document.getElementById('add-btn')?.addEventListener('click', () => {
+          progressFill.style.width = '50%';
+        });
+      `,
+    });
+    assert.equal(varAssignedMissing.passed, false);
+    assert.deepEqual(varAssignedMissing.metrics.unguardedMissingIds, ['progress-fill']);
   });
 
   it('flags accidental ES Module import/export in classic browser script and unbalanced CSS braces', () => {

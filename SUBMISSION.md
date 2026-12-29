@@ -8,6 +8,9 @@
   - 已发布独立子应用示例 2（敏捷冲刺看板）：https://atoms-studio.lumixraku.workers.dev/app/sprint-pulse
 - **（必含）GitHub 代码链接**：
   - https://github.com/abenoharukas/atoms-studio
+- **全流程实测演示视频（90 秒高清录屏）**：
+  - 在线播放页：https://github.com/abenoharukas/atoms-studio/issues/1
+  - 视频直链：https://github.com/user-attachments/assets/03e252a1-ae4b-44e6-bfbe-5e44d7fc489b
 
 ---
 
