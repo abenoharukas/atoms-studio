@@ -19,6 +19,7 @@
 
 ## 一、在线体验与核心特性
 
+- **在线体验地址**：[https://atoms-studio.lumixraku.workers.dev/zh/dashboard](https://atoms-studio.lumixraku.workers.dev/zh/dashboard)（免注册、免 API Key，打开即用）。
 - **免注册即开即用**：打开在线链接直接进入工作台（支持 `/zh/dashboard` 首页与 `/zh/chat/:projectId` 独立路由）。内置 Cloudflare Workers AI 多模型故障转移网关（`Qwen 2.5 Coder 32B` / `DeepSeek V4.1 Flash` / `GLM-5.3` / `Llama 3.3 70B`），评审**无需注册、无需配置 API Key** 即可直接生成和交互；同时支持在右上角填入自定义 OpenAI 兼容网关。
 - **边编码边实时渐进渲染（True Token Streaming + Progressive Live Preview）**：
   - Alex 编码阶段采用真实 Token 级 SSE 流式传输（`code_stream`），后端增量解析正在生成的 `<file path="...">` 文件流。
