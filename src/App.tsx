@@ -1,7 +1,15 @@
 import {
   AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  Bell,
   Check,
+  ChevronDown,
+  ChevronRight,
+  Clock,
   Code2,
+  Compass,
   Copy,
   Cpu,
   Database,
@@ -10,23 +18,30 @@ import {
   Eye,
   FileCode,
   FolderKanban,
+  Gamepad2,
   Globe,
   History,
+  Home,
   Layers,
+  LayoutGrid,
+  Mic,
   Monitor,
   MousePointerClick,
+  PanelLeft,
   Plug,
   Plus,
+  Presentation,
   RefreshCw,
   Rocket,
   Save,
-  Send,
+  Settings,
   Smartphone,
   Sparkles,
   Tablet,
   Trash2,
   Wrench,
   X,
+  Zap,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -62,6 +77,16 @@ import { ConnectorsModal } from './ConnectorsModal.tsx';
 
 type WorkbenchTab = 'preview' | 'code' | 'blueprint' | 'cloud';
 type ViewportSize = 'desktop' | 'tablet' | 'mobile';
+type HomeSectionTab = 'discover' | 'projects' | 'templates';
+type CoverTheme =
+  | 'roastery'
+  | 'kanban'
+  | 'mirabelle'
+  | 'windfall'
+  | 'ridge'
+  | 'pomodoro'
+  | 'quote'
+  | 'sub';
 
 interface LiveStage {
   agentId: AgentId;
@@ -69,38 +94,134 @@ interface LiveStage {
   toolCard?: ToolCard;
 }
 
-const STARTER_BLUEPRINTS = [
+interface TemplateItem {
+  id: string;
+  title: string;
+  author: string;
+  likes: number;
+  avatarBg: string;
+  theme: CoverTheme;
+  desc: string;
+  prompt: string;
+}
+
+const CURATED_TEMPLATES: TemplateItem[] = [
   {
-    title: '极简番茄钟与每日深度工作复盘台',
-    desc: '25/5 分钟专注计时器 + 任务专注统计 + AtomsCloud 云端每日复盘记录',
+    id: 'tpl-mirabelle',
+    title: '室内色彩工作室',
+    author: 'Mirabelle Studio',
+    likes: 184,
+    avatarBg: '#6D4C7D',
+    theme: 'mirabelle',
+    desc: '色彩情绪板试色搭配 + 空间墙面预览 + AtomsCloud 云端灵感色卡收藏',
     prompt:
-      '做一个高质感深色工业风的「番茄专注与每日复盘工作台」：包含可开始/暂停/重置的 25 分钟专注倒计时、当前专注目标绑定、今日完成番茄数卡片，以及自动持久化到 AtomsCloud 的专注历史清单（支持新增与删除记录）。',
+      '做一个法式现代建筑感的「Mirabelle 室内色彩工作室」交互网站：支持点击切换客厅/书房墙面主色与软装撞色搭配、实时预览空间色块效果，并可将喜欢的配色方案保存到 AtomsCloud 云端灵感库（支持新增备注与删除）。',
   },
   {
-    title: '自由设计师报价单与项目里程碑计算器',
+    id: 'tpl-windfall',
+    title: '手工冰淇淋与季节菜单预订',
+    author: 'Windfall Gelato',
+    likes: 142,
+    avatarBg: '#C97A3E',
+    theme: 'windfall',
+    desc: '奶油杂志感排版 + 当季果味雪葩口味混搭选盒 + 云端自提预约单',
+    prompt:
+      '做一个温暖奶油杂志排版的「Windfall 手工冰淇淋与雪葩工坊」应用：展示当季限定口味（秋李雪葩、焦糖海盐、开心果），支持顾客自由挑选 3 球装盒组合、填写到店自提时间并提交订单持久化到 AtomsCloud。',
+  },
+  {
+    id: 'tpl-ridge',
+    title: '山地越野赛报名与配速计算台',
+    author: 'Highday Trail',
+    likes: 219,
+    avatarBg: '#D97706',
+    theme: 'ridge',
+    desc: '海拔爬升分段配速推算 + 装备必带核对清单 + 选手报名持久化',
+    prompt:
+      '做一个琥珀户外海报风格的「山地越野赛配速计算与报名站」：支持切换 25km / 50km 组别、拖动目标完赛时间实时推算各补给站关门配速，内置强制装备勾选清单，并支持提交选手报名记录到 AtomsCloud。',
+  },
+  {
+    id: 'tpl-pomodoro',
+    title: '极简番茄钟与每日深度工作复盘台',
+    author: 'Atoms Official',
+    likes: 268,
+    avatarBg: '#4267FF',
+    theme: 'pomodoro',
+    desc: '25/5 分钟专注计时器 + 任务专注统计 + AtomsCloud 云端每日复盘记录',
+    prompt:
+      '做一个极简现代风格的「番茄专注与每日复盘工作台」：包含可开始/暂停/重置的 25 分钟专注倒计时、当前专注目标绑定、今日完成番茄数卡片，以及自动持久化到 AtomsCloud 的专注历史清单（支持新增与删除记录）。',
+  },
+  {
+    id: 'tpl-quote',
+    title: '自由设计师报价单与里程碑计算器',
+    author: 'Lillian Sanders',
+    likes: 126,
+    avatarBg: '#059669',
+    theme: 'quote',
     desc: '交互式服务项勾选 + 实时税费总价试算 + 云端客户报价单归档',
     prompt:
       '做一个给独立设计师用的「项目报价单生成与归档工具」：支持勾选品牌设计、网页开发、动效设计等模块并调节工时滑块，实时算出总报价与首尾款比例，点击保存可将客户报价单持久化到 AtomsCloud 列表并随时查看或删除。',
   },
   {
-    title: '团队灵感投票墙与排期路线图',
-    desc: '免登录提交产品点子 + 一键点赞排序 + 状态流转云端同步',
-    prompt:
-      '做一个免登录的产品功能投票墙（Feature Voting Board）：访客可提交新点子并选择分类标签，点击投票按钮实时累加票数并自动按热度排序，所有点子和票数通过 AtomsCloud 实时持久化。',
-  },
-  {
+    id: 'tpl-sub',
     title: '个人订阅账单管家与月度支出看板',
+    author: 'Felix Chen',
+    likes: 205,
+    avatarBg: '#0C0C0C',
+    theme: 'sub',
     desc: 'AI / 流媒体 / 云服务月度与年度折算 + 分类占比条形图',
     prompt:
-      '做一个「数字订阅账单管家」Web 应用：支持录入订阅名称、金额、按月或按年计费、分类标签（AI 工具 / 开发云服务 / 影音娱乐），顶部自动折算每月固定总支出与分类占比进度条，数据保存在 AtomsCloud。',
+      '做一个清爽浅色卡片风「数字订阅账单管家」Web 应用：支持录入订阅名称、金额、按月或按年计费、分类标签（AI 工具 / 开发云服务 / 影音娱乐），顶部自动折算每月固定总支出与分类占比进度条，数据保存在 AtomsCloud。',
   },
 ];
+
+const QUICK_SHORTCUTS = [
+  {
+    label: '幻灯片',
+    icon: Presentation,
+    prompt:
+      '做一个可键盘左右翻页的「AI 产品发布会交互式幻灯片」Web 应用：包含封面、核心痛点、产品架构图、增长数据动态图表与现场观众投票页（投票结果通过 AtomsCloud 实时持久化）。',
+  },
+  {
+    label: '游戏',
+    icon: Gamepad2,
+    prompt:
+      '做一个手感丝滑的「2048 极简数字合成小游戏」：支持方向键与点击操作、步数与最高分实时记录，并支持玩家提交昵称将高分战绩保存到 AtomsCloud 云端排行榜。',
+  },
+  {
+    label: '全栈看板',
+    icon: LayoutGrid,
+    prompt:
+      '做一个支持优先级筛选与状态流转的「产品研发需求看板（待办 / 进行中 / 已上线）」，所有卡片新增、状态推进与删除均通过 AtomsCloud 实时持久化。',
+  },
+  {
+    label: '预约点单',
+    icon: Sparkles,
+    prompt:
+      '做一个「暖色精品手冲咖啡馆在线点单与留言墙」：支持冷热甜度定制、购物车实时算价、提交订单与吧台今日订单列表，所有数据通过 AtomsCloud 云端持久化。',
+  },
+];
+
+function parseProjectIdFromPath(pathname: string): string | null {
+  const m = pathname.match(/^\/(?:zh\/)?chat\/([^/?#]+)/);
+  return m ? decodeURIComponent(m[1]) : null;
+}
 
 export function App() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
-  const [showLaunchpad, setShowLaunchpad] = useState<boolean>(false);
+  const [showLaunchpad, setShowLaunchpad] = useState<boolean>(
+    () => !parseProjectIdFromPath(window.location.pathname)
+  );
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
+    () => Boolean(parseProjectIdFromPath(window.location.pathname))
+  );
+  const [foldersExpanded, setFoldersExpanded] = useState<boolean>(true);
+  const [recentExpanded, setRecentExpanded] = useState<boolean>(true);
+
+  const [homeTab, setHomeTab] = useState<HomeSectionTab>('discover');
+  const [showTemplateModal, setShowTemplateModal] = useState<boolean>(false);
+  const [showConnectorBanner, setShowConnectorBanner] = useState<boolean>(true);
 
   const [selectedModel, setSelectedModel] = useState<string>(AVAILABLE_MODELS[0].id);
   const [customLlm, setCustomLlm] = useState<CustomLlmConfig>(() => loadCustomLlm());
@@ -131,10 +252,15 @@ export function App() {
 
   const [cloudRecords, setCloudRecords] = useState<CloudRecord[]>([]);
   const [toastError, setToastError] = useState<string | null>(null);
+  const [feishuCardPreview, setFeishuCardPreview] = useState<{ title: string; body: string; time: string } | null>(null);
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const homeInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const discoverRef = useRef<HTMLElement | null>(null);
+  const queuedPromptsRef = useRef<string[]>([]);
+  queuedPromptsRef.current = queuedPrompts;
 
   const activeVersion = useMemo(() => {
     if (!detail) return null;
@@ -145,28 +271,39 @@ export function App() {
     );
   }, [detail]);
 
-  const loadProject = useCallback(async (projectId: string) => {
-    try {
-      const d = await fetchProjectDetail(projectId);
-      setDetail(d);
-      setActiveProjectId(projectId);
-      setSelectedModel(d.project.modelId || AVAILABLE_MODELS[0].id);
-      setPublishSlugInput(d.project.publishedSlug || '');
-      setRuntimeError(null);
-      setSelectedElement(null);
-      setInspectMode(false);
-      const ver =
-        d.versions.find((v) => v.id === d.project.activeVersionId) || d.versions[0] || null;
-      if (ver) {
-        setDraftFiles(ver.files);
-        setIsCodeDirty(false);
-      } else {
-        setDraftFiles({});
+  const loadProject = useCallback(
+    async (projectId: string, openWorkspace = true, pushHistory = true) => {
+      try {
+        const d = await fetchProjectDetail(projectId);
+        setDetail(d);
+        setActiveProjectId(projectId);
+        setSelectedModel(d.project.modelId || AVAILABLE_MODELS[0].id);
+        setPublishSlugInput(d.project.publishedSlug || '');
+        setRuntimeError(null);
+        setSelectedElement(null);
+        setInspectMode(false);
+        const ver =
+          d.versions.find((v) => v.id === d.project.activeVersionId) || d.versions[0] || null;
+        if (ver) {
+          setDraftFiles(ver.files);
+          setIsCodeDirty(false);
+        } else {
+          setDraftFiles({});
+        }
+        if (openWorkspace) {
+          setShowLaunchpad(false);
+          setSidebarCollapsed(true);
+          const targetPath = `/zh/chat/${encodeURIComponent(projectId)}`;
+          if (pushHistory && window.location.pathname !== targetPath) {
+            window.history.pushState({ view: 'chat', projectId }, '', targetPath);
+          }
+        }
+      } catch (err) {
+        setToastError(err instanceof Error ? err.message : '加载项目失败');
       }
-    } catch (err) {
-      setToastError(err instanceof Error ? err.message : '加载项目失败');
-    }
-  }, []);
+    },
+    []
+  );
 
   useEffect(() => {
     (async () => {
@@ -177,10 +314,17 @@ export function App() {
         ]);
         setProjects(list);
         setConnectors(connData.connectors);
-        if (list.length > 0) {
-          await loadProject(list[0].id);
-        } else {
-          setShowLaunchpad(true);
+
+        const urlProjectId = parseProjectIdFromPath(window.location.pathname);
+        if (urlProjectId && list.some((p) => p.id === urlProjectId)) {
+          await loadProject(urlProjectId, true, false);
+        } else if (list.length > 0) {
+          if (urlProjectId) {
+            window.history.replaceState({ view: 'dashboard' }, '', '/zh/dashboard');
+            setShowLaunchpad(true);
+            setSidebarCollapsed(false);
+          }
+          await loadProject(list[0].id, false, false);
         }
       } catch (err) {
         setToastError(err instanceof Error ? err.message : '初始化工作台失败');
@@ -188,7 +332,22 @@ export function App() {
     })();
   }, [loadProject]);
 
-  // Listen to Preview Sandbox Bridge Messages (Inspect Element / Runtime Error / AtomsCloud Mutation)
+  // Support browser native Back / Forward buttons (popstate)
+  useEffect(() => {
+    const onPopState = () => {
+      const pid = parseProjectIdFromPath(window.location.pathname);
+      if (pid) {
+        void loadProject(pid, true, false);
+      } else {
+        setShowLaunchpad(true);
+        setSidebarCollapsed(false);
+        setRuntimeError(null);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [loadProject]);
+
   useEffect(() => {
     function handleMessage(ev: MessageEvent) {
       const data = ev.data;
@@ -209,6 +368,12 @@ export function App() {
           setDetail((prev) =>
             prev ? { ...prev, cloudRecordCount: recs.length } : prev
           );
+        });
+      } else if (data.type === 'ATOMS_CONNECTOR_EVENT' && data.provider === 'webhook') {
+        setFeishuCardPreview({
+          title: '🔔 飞书群机器人交互卡片已送达',
+          body: String(data.message || '收到新业务通知'),
+          time: new Date().toLocaleTimeString(),
         });
       }
     }
@@ -303,27 +468,27 @@ export function App() {
       } catch (err) {
         setToastError(err instanceof Error ? err.message : 'Agent 执行失败');
       } finally {
-        setIsBuilding(false);
-        setLiveStage(null);
+        const pending = queuedPromptsRef.current;
+        if (pending.length > 0) {
+          const [nextPrompt, ...rest] = pending;
+          queuedPromptsRef.current = rest;
+          setQueuedPrompts(rest);
+          void executeAgentBuild(targetProjectId, nextPrompt);
+        } else {
+          setIsBuilding(false);
+          setLiveStage(null);
+        }
       }
     },
     [selectedModel, customLlm]
   );
 
-  // Auto-drain Follow-up Queue when current build completes
-  useEffect(() => {
-    if (!isBuilding && queuedPrompts.length > 0 && activeProjectId) {
-      const [nextPrompt, ...rest] = queuedPrompts;
-      setQueuedPrompts(rest);
-      void executeAgentBuild(activeProjectId, nextPrompt);
-    }
-  }, [isBuilding, queuedPrompts, activeProjectId, executeAgentBuild]);
-
   const handleLaunchNewProject = async (initialPrompt: string) => {
     const trimmed = initialPrompt.trim();
     if (!trimmed) return;
     try {
-      const shortTitle = trimmed.slice(0, 18);
+      setShowTemplateModal(false);
+      const shortTitle = trimmed.replace(/^做一个|^请帮我做一个|^帮我做一个/, '').slice(0, 18) || trimmed.slice(0, 18);
       const created = await createProject(shortTitle, selectedModel);
       setProjects((prev) => [created, ...prev]);
       setDetail({
@@ -334,6 +499,11 @@ export function App() {
       });
       setActiveProjectId(created.id);
       setShowLaunchpad(false);
+      setSidebarCollapsed(true);
+      const targetPath = `/zh/chat/${encodeURIComponent(created.id)}`;
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({ view: 'chat', projectId: created.id }, '', targetPath);
+      }
       setLaunchpadInput('');
       await executeAgentBuild(created.id, trimmed);
     } catch (err) {
@@ -347,7 +517,6 @@ export function App() {
     setChatInput('');
 
     if (isBuilding) {
-      // Queue follow-up message without interrupting running agents!
       setQueuedPrompts((prev) => [...prev, trimmed]);
       return;
     }
@@ -425,15 +594,26 @@ export function App() {
       setProjects(remaining);
       if (activeProjectId === id) {
         if (remaining.length > 0) {
-          await loadProject(remaining[0].id);
+          await loadProject(remaining[0].id, !showLaunchpad, !showLaunchpad);
         } else {
           setDetail(null);
           setActiveProjectId(null);
           setShowLaunchpad(true);
+          setSidebarCollapsed(false);
+          window.history.pushState({ view: 'dashboard' }, '', '/zh/dashboard');
         }
       }
     } catch (err) {
       setToastError(err instanceof Error ? err.message : '删除失败');
+    }
+  };
+
+  const goHome = () => {
+    setShowLaunchpad(true);
+    setSidebarCollapsed(false);
+    setRuntimeError(null);
+    if (parseProjectIdFromPath(window.location.pathname)) {
+      window.history.pushState({ view: 'dashboard' }, '', '/zh/dashboard');
     }
   };
 
@@ -443,244 +623,710 @@ export function App() {
   const currentModelMeta =
     AVAILABLE_MODELS.find((m) => m.id === selectedModel) || AVAILABLE_MODELS[0];
 
+  const enabledConnectorCount = connectors.filter((c) => c.enabled).length;
+
   const fullPublishedUrl = detail?.project.publishedSlug
     ? `${window.location.origin}/app/${detail.project.publishedSlug}`
     : '';
 
   return (
-    <div className="studio-root">
-      {/* Top Global Bar */}
-      <header className="studio-topbar">
-        <div className="topbar-left">
-          <div className="brand-mark" onClick={() => setShowLaunchpad(false)}>
-            <div className="brand-orb">A</div>
-            <span className="brand-name">ATOMS STUDIO</span>
-            <span className="brand-tag">MULTI-AGENT</span>
-          </div>
-
-          {detail && !showLaunchpad && (
-            <>
-              <div className="divider-v" />
-              <div className="active-proj-pill">
-                <span className={`status-dot ${isBuilding ? 'building' : ''}`} />
-                <span>{detail.project.title}</span>
-                {activeVersion && (
-                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-muted)' }}>
-                    v{activeVersion.versionNum}
-                  </span>
-                )}
-              </div>
-            </>
-          )}
-        </div>
-
-        <div className="topbar-right">
+    <div className="atoms-app-shell">
+      {/* ===================================================================
+          Official Atoms Left Collapsible Sidebar (270px / 56px)
+          =================================================================== */}
+      <aside className={`atoms-sidebar ${sidebarCollapsed ? 'collapsed' : ''}`}>
+        <div className="atoms-sidebar-header">
           <button
-            className={`pill-btn ${connectors.some((c) => c.enabled) ? 'active' : ''}`}
-            onClick={() => setShowConnectorsModal(true)}
-            title="管理 GitHub / Supabase / Stripe / GA4 / Google Ads 等连接器"
+            type="button"
+            className="atoms-logo-trigger"
+            onClick={goHome}
+            title="Atoms 首页"
           >
-            <Plug size={14} color="var(--amber)" />
-            <span>
-              连接器
-              {connectors.filter((c) => c.enabled).length > 0
-                ? ` (${connectors.filter((c) => c.enabled).length})`
-                : ''}
+            <span className="atoms-logo-rail">
+              <AtomsLogoMark size={20} />
+            </span>
+            <span className="atoms-logo-wordmark atoms-hide-collapsed">
+              <AtomsWordmark />
             </span>
           </button>
 
           <button
-            className="pill-btn"
-            onClick={() => setShowModelModal(true)}
-            title="切换底层推理模型或自定义 API Key"
+            type="button"
+            className="atoms-dock-btn atoms-hide-collapsed"
+            onClick={() => setSidebarCollapsed(true)}
+            title="收起侧边栏"
           >
-            <Cpu size={14} color="var(--amber)" />
-            <span>{customLlm.apiKey ? `Custom · ${customLlm.model || 'BYOK'}` : currentModelMeta.label}</span>
-          </button>
-
-          {detail && !showLaunchpad && activeVersion && (
-            <>
-              <button
-                className="pill-btn"
-                onClick={() => exportStandaloneHtml(detail.project.title, activeVersion.files)}
-                title="下载可离线运行的单文件 HTML"
-              >
-                <Download size={14} />
-                <span>导出</span>
-              </button>
-
-              <button
-                className="pill-btn primary"
-                onClick={() => {
-                  setPublishSlugInput(
-                    detail.project.publishedSlug ||
-                      `app-${detail.project.id.replace(/^proj_/, '').slice(0, 8)}`
-                  );
-                  setShowPublishModal(true);
-                }}
-              >
-                <Rocket size={14} />
-                <span>{detail.project.publishedSlug ? '已发布 · 更新' : '发布上线'}</span>
-              </button>
-            </>
-          )}
-        </div>
-      </header>
-
-      {toastError && (
-        <div className="issue-report-banner" style={{ zIndex: 50 }}>
-          <span>⚠️ {toastError}</span>
-          <button className="icon-btn" onClick={() => setToastError(null)}>
-            <X size={13} />
+            <PanelLeft size={17} />
           </button>
         </div>
-      )}
 
-      {/* Main Studio Body */}
-      <div className="studio-body">
-        {/* Left Project Switcher Rail */}
-        <aside className="project-rail">
+        {sidebarCollapsed && (
           <button
-            className="new-proj-btn"
+            type="button"
+            className="atoms-dock-btn"
+            style={{ margin: '2px auto 4px' }}
+            onClick={() => setSidebarCollapsed(false)}
+            title="展开侧边栏"
+          >
+            <PanelLeft size={17} />
+          </button>
+        )}
+
+        {/* Workspace Selector */}
+        <button
+          type="button"
+          className="atoms-workspace-selector"
+          onClick={() => setShowModelModal(true)}
+          title="切换工作区与推理网关配置"
+        >
+          <span className="atoms-ws-avatar">A</span>
+          <span className="atoms-ws-title atoms-hide-collapsed">Atoms Studio&apos;s Space</span>
+          <ChevronDown size={14} color="var(--ink-55)" className="atoms-hide-collapsed" />
+        </button>
+
+        {/* Primary Menu: 首页 / 资源 / 项目 / 定时任务(连接器) */}
+        <nav className="atoms-nav-menu">
+          <button
+            type="button"
+            className={`atoms-nav-item ${showLaunchpad && homeTab === 'discover' ? 'active' : ''}`}
             onClick={() => {
-              setShowLaunchpad(true);
-              setRuntimeError(null);
+              goHome();
+              setHomeTab('discover');
             }}
+            title="首页"
           >
-            <Plus size={15} />
-            <span>新建智能体应用</span>
+            <span className="atoms-nav-rail">
+              <Home size={18} />
+            </span>
+            <span className="atoms-hide-collapsed">首页</span>
           </button>
 
           <button
-            className="pill-btn"
-            style={{ width: '100%', justifyContent: 'space-between', height: 34 }}
-            onClick={() => setShowConnectorsModal(true)}
+            type="button"
+            className="atoms-nav-item"
+            onClick={() => setShowTemplateModal(true)}
+            title="资源与现成模板"
           >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <Plug size={13} color="var(--amber)" />
-              <span>连接器 (Connectors)</span>
+            <span className="atoms-nav-rail">
+              <Compass size={18} />
             </span>
-            <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--emerald)' }}>
-              {connectors.filter((c) => c.enabled).length} 已启用
-            </span>
+            <span className="atoms-hide-collapsed">资源</span>
           </button>
 
-          <div className="rail-section-label">Workspace & Showcase</div>
-          <div className="project-list">
-            {projects.map((p) => (
-              <div
-                key={p.id}
-                className={`project-item ${!showLaunchpad && p.id === activeProjectId ? 'selected' : ''}`}
+          <button
+            type="button"
+            className={`atoms-nav-item ${showLaunchpad && homeTab === 'projects' ? 'active' : ''}`}
+            onClick={() => {
+              goHome();
+              setHomeTab('projects');
+              setTimeout(() => discoverRef.current?.scrollIntoView({ behavior: 'smooth' }), 40);
+            }}
+            title="我的项目"
+          >
+            <span className="atoms-nav-rail">
+              <FolderKanban size={18} />
+            </span>
+            <span className="atoms-hide-collapsed">项目</span>
+            {projects.length > 0 && (
+              <span className="atoms-nav-badge atoms-hide-collapsed">{projects.length}</span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            className="atoms-nav-item"
+            onClick={() => setShowConnectorsModal(true)}
+            title="连接器与外部自动化 (GitHub / Supabase / Stripe / 飞书)"
+          >
+            <span className="atoms-nav-rail">
+              <Clock size={18} />
+            </span>
+            <span className="atoms-hide-collapsed">连接器与自动化</span>
+            {enabledConnectorCount > 0 && (
+              <span className="atoms-nav-badge atoms-hide-collapsed">{enabledConnectorCount}</span>
+            )}
+          </button>
+        </nav>
+
+        {/* Scrollable Folders & Recent Projects */}
+        <div className="atoms-sidebar-scroll atoms-hide-collapsed">
+          <div>
+            <div className="atoms-group-header">
+              <button
+                type="button"
+                className="atoms-group-toggle"
+                onClick={() => setFoldersExpanded((v) => !v)}
+              >
+                <ChevronRight
+                  size={12}
+                  style={{
+                    transform: foldersExpanded ? 'rotate(90deg)' : 'none',
+                    transition: 'transform 0.15s',
+                  }}
+                />
+                <span>文件夹</span>
+              </button>
+              <button
+                type="button"
+                className="atoms-dock-btn"
+                style={{ width: 24, height: 24 }}
                 onClick={() => {
-                  setShowLaunchpad(false);
-                  void loadProject(p.id);
+                  goHome();
+                  setTimeout(() => homeInputRef.current?.focus(), 40);
+                }}
+                title="新建应用"
+              >
+                <Plus size={14} />
+              </button>
+            </div>
+            {foldersExpanded && (
+              <button
+                type="button"
+                className="atoms-folder-create-row"
+                onClick={() => {
+                  goHome();
+                  setTimeout(() => homeInputRef.current?.focus(), 40);
                 }}
               >
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div className="project-item-title">{p.title}</div>
-                  <div className="project-item-sub">
-                    {p.isFeatured ? (
-                      <span style={{ color: 'var(--amber-bright)' }}>★ 官方示例</span>
-                    ) : (
-                      <span>我的项目</span>
-                    )}
-                    {p.publishedSlug && (
-                      <span style={{ color: 'var(--emerald)' }}>· 已发布</span>
-                    )}
-                  </div>
-                </div>
-                {!p.isFeatured && (
-                  <button
-                    className="del-proj-btn"
-                    title="删除该项目"
-                    onClick={(e) => handleDeleteProject(e, p.id)}
-                  >
-                    <Trash2 size={13} />
-                  </button>
-                )}
-              </div>
-            ))}
+                <Plus size={15} />
+                <span>新建应用项目</span>
+              </button>
+            )}
           </div>
 
-          {/* 4-Agent Specialist Team Roster */}
           <div>
-            <div className="rail-section-label" style={{ marginBottom: 6 }}>
-              Active AI Team
+            <div className="atoms-group-header">
+              <button
+                type="button"
+                className="atoms-group-toggle"
+                onClick={() => setRecentExpanded((v) => !v)}
+              >
+                <ChevronRight
+                  size={12}
+                  style={{
+                    transform: recentExpanded ? 'rotate(90deg)' : 'none',
+                    transition: 'transform 0.15s',
+                  }}
+                />
+                <span>最近</span>
+              </button>
             </div>
-            <div className="agent-roster-box">
-              {Object.values(AGENTS).map((ag) => (
-                <div key={ag.id} className="roster-chip">
-                  <span className="roster-dot" style={{ background: ag.accent }} />
-                  <div>
-                    <div style={{ fontWeight: 700, color: 'var(--text-primary)' }}>{ag.name}</div>
-                    <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{ag.roleCn}</div>
+
+            {recentExpanded && (
+              <div className="atoms-recent-list">
+                {projects.length === 0 ? (
+                  <div style={{ padding: '8px 10px', fontSize: 12.5, color: 'var(--ink-55)' }}>
+                    还没有项目，在右侧输入框开始构建。
                   </div>
-                </div>
+                ) : (
+                  projects.map((p) => (
+                    <div
+                      key={p.id}
+                      className={`atoms-recent-item ${!showLaunchpad && p.id === activeProjectId ? 'selected' : ''}`}
+                      onClick={() => void loadProject(p.id, true)}
+                    >
+                      <span
+                        className="status-dot"
+                        style={{
+                          width: 6,
+                          height: 6,
+                          flexShrink: 0,
+                          background: p.publishedSlug ? 'var(--emerald)' : 'rgba(12,12,12,0.28)',
+                        }}
+                      />
+                      <span className="atoms-recent-title">{p.title}</span>
+                      {!p.isFeatured && (
+                        <button
+                          type="button"
+                          className="del-proj-btn"
+                          title="删除该项目"
+                          onClick={(e) => handleDeleteProject(e, p.id)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Bottom AI Team Card & User Settings Bar */}
+        <div className="atoms-sidebar-footer">
+          <button
+            type="button"
+            className="atoms-promo-card atoms-hide-collapsed"
+            onClick={() => setShowModelModal(true)}
+          >
+            <div className="atoms-promo-avatars">
+              {Object.values(AGENTS).map((ag) => (
+                <span
+                  key={ag.id}
+                  className="atoms-promo-avatar"
+                  style={{ background: ag.accent }}
+                  title={`${ag.name} · ${ag.roleCn}`}
+                >
+                  {ag.name[0]}
+                </span>
               ))}
             </div>
+            <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--ink-95)' }}>
+              多智能体协同团队在线
+            </div>
+            <div style={{ fontSize: 11.5, color: 'var(--ink-55)', marginTop: 1 }}>
+              Mike · Emma · Bob · Alex
+            </div>
+          </button>
+
+          <div className="atoms-user-bar">
+            <span className="atoms-user-avatar" title="Atoms 免登录体验工作区">
+              R
+            </span>
+            <div className="atoms-hide-collapsed" style={{ display: 'flex', gap: 2 }}>
+              <button
+                type="button"
+                className="atoms-dock-btn"
+                onClick={() => setShowModelModal(true)}
+                title="模型路由设置"
+              >
+                <Settings size={16} />
+              </button>
+              <button
+                type="button"
+                className="atoms-dock-btn"
+                onClick={() => setShowConnectorsModal(true)}
+                title="已启用连接器通知"
+              >
+                <Bell size={16} />
+              </button>
+            </div>
           </div>
-        </aside>
+        </div>
+      </aside>
 
-        {/* Launchpad Overlay OR Active Project Split Studio */}
-        {showLaunchpad || !detail ? (
-          <main className="launchpad-overlay">
-            <div className="launchpad-card">
-              <div className="launchpad-eyebrow">
-                <Sparkles size={13} />
-                <span>MIKE · EMMA · BOB · ALEX 多智能体实时协同</span>
+      {/* ===================================================================
+          Main Content Area: Dashboard Home (/zh/dashboard) OR Split Workspace
+          =================================================================== */}
+      {showLaunchpad || !detail ? (
+        <main className="atoms-home-main">
+          {toastError && (
+            <div className="issue-report-banner">
+              <span>⚠️ {toastError}</span>
+              <button className="icon-btn" onClick={() => setToastError(null)}>
+                <X size={13} />
+              </button>
+            </div>
+          )}
+
+          {/* Top-Right Plan & Credits Bar (Matches atoms.dev/zh/dashboard) */}
+          <header className="atoms-home-topbar">
+            <div className="atoms-topbar-cluster">
+              {detail && (
+                <button
+                  type="button"
+                  className="atoms-credits-pill"
+                  onClick={() => {
+                    setShowLaunchpad(false);
+                    setSidebarCollapsed(true);
+                    const targetPath = `/zh/chat/${encodeURIComponent(detail.project.id)}`;
+                    if (window.location.pathname !== targetPath) {
+                      window.history.pushState(
+                        { view: 'chat', projectId: detail.project.id },
+                        '',
+                        targetPath
+                      );
+                    }
+                  }}
+                  title="返回刚才打开的项目工作台"
+                >
+                  <span className="status-dot" />
+                  <span>继续编辑：{detail.project.title}</span>
+                  <ArrowRight size={13} />
+                </button>
+              )}
+
+              <div className="atoms-upgrade-pill">
+                <span style={{ fontWeight: 500 }}>Pro · Multi-Agent</span>
+                <span className="atoms-upgrade-divider" />
+                <button
+                  type="button"
+                  className="atoms-upgrade-btn"
+                  onClick={() => setShowModelModal(true)}
+                >
+                  {customLlm.apiKey ? `BYOK · ${customLlm.model || 'Custom'}` : currentModelMeta.label}
+                </button>
               </div>
-              <h1 className="launchpad-title">一句话想法，直接交付可交互、带云数据库的 Web 应用</h1>
-              <p className="launchpad-sub">
-                无需注册配置。输入你的业务需求，Mike 拆解任务简报，Emma 收敛产品规格，Bob 设计 AtomsCloud (D1) 持久化结构，Alex 编写多文件应用并支持可视化点选局部修改与一键独立 URL 发布。
-              </p>
 
-              <div className="launchpad-composer">
+              <button
+                type="button"
+                className="atoms-credits-pill"
+                onClick={() => setShowConnectorsModal(true)}
+                title="Cloudflare Workers AI + D1 持久化就绪"
+              >
+                <Zap size={13} color="var(--orange-500)" fill="var(--orange-500)" />
+                <span>∞ 免配置就绪</span>
+              </button>
+            </div>
+          </header>
+
+          {/* Hero Greeting + Rounded-24px White Composer + Connector Banner */}
+          <section className="atoms-hero-section">
+            <h1 className="atoms-greeting-title">你的下一个产品从这里开始。</h1>
+
+            <div className="atoms-composer-stack">
+              <div className="atoms-chatbox">
                 <textarea
+                  ref={homeInputRef}
                   value={launchpadInput}
                   onChange={(e) => setLaunchpadInput(e.target.value)}
-                  placeholder="描述你想构建的应用，例如：帮我做一个极简个人记账本，支持按餐饮/交通/数码分类记一笔，顶部显示本月总支出卡片，数据持久化保存..."
+                  placeholder="请 Alex 制作一个带云端数据库的网站或应用，例如：暖色精品咖啡馆在线点单系统..."
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                    if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
                       void handleLaunchNewProject(launchpadInput);
                     }
                   }}
                 />
-                <div className="launchpad-composer-foot">
-                  <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    当前模型：<strong style={{ color: 'var(--amber-bright)' }}>{currentModelMeta.label}</strong> · 按 ⌘/Ctrl + Enter 立即启动
-                  </span>
-                  <button
-                    className="pill-btn primary"
-                    disabled={!launchpadInput.trim() || isBuilding}
-                    onClick={() => void handleLaunchNewProject(launchpadInput)}
-                  >
-                    <Sparkles size={14} />
-                    <span>启动智能体团队构建</span>
-                  </button>
+
+                <div className="atoms-chatbox-footer">
+                  <div className="atoms-chatbox-tools">
+                    <button
+                      type="button"
+                      className="atoms-circle-action"
+                      onClick={() => setShowTemplateModal(true)}
+                      title="从现成的模板开始"
+                    >
+                      <Plus size={16} />
+                      <span className="atoms-action-dot" />
+                    </button>
+
+                    {enabledConnectorCount > 0 && (
+                      <button
+                        type="button"
+                        className="atoms-mode-trigger active"
+                        onClick={() => setShowConnectorsModal(true)}
+                        title="管理已启用的外部工具连接器"
+                      >
+                        <Plug size={13} />
+                        <span>已连接 {enabledConnectorCount} 项</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="atoms-chatbox-actions">
+                    <button
+                      type="button"
+                      className="atoms-mode-trigger"
+                      onClick={() => setShowModelModal(true)}
+                      title="选择构建模式与推理模型"
+                    >
+                      <span>构建</span>
+                      <ChevronDown size={13} />
+                    </button>
+
+                    <button
+                      type="button"
+                      className="atoms-circle-action"
+                      onClick={() => homeInputRef.current?.focus()}
+                      title="聚焦输入框"
+                    >
+                      <Mic size={15} />
+                    </button>
+
+                    <button
+                      type="button"
+                      className="atoms-send-circle"
+                      disabled={!launchpadInput.trim() || isBuilding}
+                      onClick={() => void handleLaunchNewProject(launchpadInput)}
+                      title="开始构建 (Enter)"
+                    >
+                      <ArrowUp size={16} strokeWidth={2.4} />
+                    </button>
+                  </div>
                 </div>
               </div>
 
-              <div className="rail-section-label" style={{ marginTop: 22 }}>
-                或者点选一个场景蓝图一键体验实时生成：
-              </div>
-              <div className="starter-grid">
-                {STARTER_BLUEPRINTS.map((item) => (
+              {showConnectorBanner && (
+                <div
+                  className="atoms-connector-banner"
+                  onClick={() => setShowConnectorsModal(true)}
+                  role="button"
+                  tabIndex={0}
+                >
+                  <div className="atoms-connector-banner-left">
+                    <Plug size={15} color="var(--ink-55)" />
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      将你的工具连接到 Atoms
+                      {enabledConnectorCount > 0 ? ` · 已激活 ${enabledConnectorCount} 个集成` : ''}
+                    </span>
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
+                    <ConnectorBrandStack />
+                    <button
+                      type="button"
+                      className="atoms-dock-btn"
+                      style={{ width: 22, height: 22 }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setShowConnectorBanner(false);
+                      }}
+                      title="关闭提示"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Quick Creation Shortcuts (幻灯片 / 游戏 / 全栈看板 / 预约点单) */}
+            <div className="atoms-shortcuts-row">
+              {QUICK_SHORTCUTS.map((sc) => {
+                const Icon = sc.icon;
+                return (
                   <button
-                    key={item.title}
-                    className="starter-card"
-                    onClick={() => void handleLaunchNewProject(item.prompt)}
+                    key={sc.label}
+                    type="button"
+                    className="atoms-shortcut-pill"
+                    onClick={() => {
+                      setLaunchpadInput(sc.prompt);
+                      homeInputRef.current?.focus();
+                    }}
                   >
-                    <div className="starter-card-title">{item.title}</div>
-                    <div className="starter-card-desc">{item.desc}</div>
+                    <Icon size={15} color="var(--ink-55)" />
+                    <span>{sc.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Below-the-Fold Tabs (发现 / 项目 / 模板) & 3-Column Visual Cards */}
+          <section ref={discoverRef} className="atoms-discover-section">
+            <div className="atoms-tabs-row">
+              <div className="atoms-tabs-left">
+                <button
+                  type="button"
+                  className={`atoms-workspace-tab ${homeTab === 'discover' ? 'active' : ''}`}
+                  onClick={() => setHomeTab('discover')}
+                >
+                  发现
+                </button>
+                <button
+                  type="button"
+                  className={`atoms-workspace-tab ${homeTab === 'projects' ? 'active' : ''}`}
+                  onClick={() => setHomeTab('projects')}
+                >
+                  项目 ({projects.length})
+                </button>
+                <button
+                  type="button"
+                  className={`atoms-workspace-tab ${homeTab === 'templates' ? 'active' : ''}`}
+                  onClick={() => setHomeTab('templates')}
+                >
+                  模板
+                </button>
+              </div>
+
+              <button
+                type="button"
+                className="atoms-view-all-btn"
+                onClick={() => setShowTemplateModal(true)}
+              >
+                <span>查看全部</span>
+                <ChevronRight size={15} />
+              </button>
+            </div>
+
+            <div className="atoms-card-grid">
+              {/* Live D1 Projects shown in Discover & Projects tabs */}
+              {(homeTab === 'discover' || homeTab === 'projects') &&
+                projects.map((p, idx) => {
+                  const coverTheme: CoverTheme =
+                    p.publishedSlug === 'amber-roastery' || p.title.includes('咖啡')
+                      ? 'roastery'
+                      : p.publishedSlug === 'sprint-pulse' || p.title.includes('看板')
+                        ? 'kanban'
+                        : idx % 2 === 0
+                          ? 'pomodoro'
+                          : 'sub';
+                  return (
+                    <div
+                      key={p.id}
+                      className="atoms-project-card"
+                      onClick={() => void loadProject(p.id, true)}
+                    >
+                      <div className="atoms-card-cover">
+                        <div className="atoms-card-cover-inner">
+                          <CardCoverArt theme={coverTheme} title={p.title} />
+                        </div>
+                      </div>
+                      <div className="atoms-card-info">
+                        <div className="atoms-card-info-left">
+                          <span
+                            className="atoms-card-avatar"
+                            style={{ background: p.isFeatured ? '#0C0C0C' : '#4267FF' }}
+                          >
+                            {p.isFeatured ? 'A' : 'R'}
+                          </span>
+                          <div style={{ minWidth: 0 }}>
+                            <div className="atoms-card-title">{p.title}</div>
+                            <div className="atoms-card-sub">
+                              <span>{p.isFeatured ? 'Atoms Showcase' : '我的项目'}</span>
+                              <span>·</span>
+                              <span style={{ color: p.publishedSlug ? 'var(--emerald)' : 'var(--ink-55)' }}>
+                                {p.publishedSlug ? '已发布在线' : '可交互草稿'}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+
+              {/* Curated Templates shown in Discover & Templates tabs */}
+              {(homeTab === 'discover' || homeTab === 'templates') &&
+                CURATED_TEMPLATES.slice(0, homeTab === 'templates' ? 6 : 4).map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    className="atoms-project-card"
+                    onClick={() => void handleLaunchNewProject(tpl.prompt)}
+                  >
+                    <div className="atoms-card-cover">
+                      <div className="atoms-card-cover-inner">
+                        <CardCoverArt theme={tpl.theme} title={tpl.title} />
+                      </div>
+                    </div>
+                    <div className="atoms-card-info">
+                      <div className="atoms-card-info-left">
+                        <span
+                          className="atoms-card-avatar"
+                          style={{ background: tpl.avatarBg }}
+                        >
+                          {tpl.author[0]}
+                        </span>
+                        <div style={{ minWidth: 0 }}>
+                          <div className="atoms-card-title">{tpl.title}</div>
+                          <div className="atoms-card-sub">
+                            <span>{tpl.author}</span>
+                            <span>·</span>
+                            <span>{tpl.likes}</span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
                   </button>
                 ))}
+            </div>
+          </section>
+        </main>
+      ) : (
+        /* ===================================================================
+           Split Project Workspace (Chat Left + App Viewer Workbench Right)
+           =================================================================== */
+        <div className="atoms-workspace-shell">
+          <header className="atoms-workspace-topbar">
+            <div className="ws-topbar-left">
+              <button
+                type="button"
+                className="ws-back-home-btn"
+                onClick={goHome}
+                title="返回 Atoms 首页 (/zh/dashboard)"
+              >
+                <ArrowLeft size={13.5} />
+                <span>首页</span>
+              </button>
+              <span className="ws-topbar-divider" />
+              <div className="active-proj-pill">
+                <span className={`status-dot ${isBuilding ? 'building' : ''}`} />
+                <span>{detail.project.title}</span>
+                {activeVersion && (
+                  <span
+                    style={{
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: 11.5,
+                      color: 'var(--ink-55)',
+                      background: 'var(--hover-fill)',
+                      padding: '1px 7px',
+                      borderRadius: 999,
+                    }}
+                  >
+                    v{activeVersion.versionNum}
+                  </span>
+                )}
               </div>
             </div>
-          </main>
-        ) : (
-          <>
-            {/* Left Chat & Multi-Agent Activity Stream */}
+
+            <div className="ws-topbar-right">
+              <button
+                type="button"
+                className={`pill-btn ${enabledConnectorCount > 0 ? 'active' : ''}`}
+                onClick={() => setShowConnectorsModal(true)}
+                title="管理 GitHub / Supabase / Stripe / GA4 / Google Ads / 飞书连接器"
+              >
+                <Plug size={13.5} />
+                <span>连接器{enabledConnectorCount > 0 ? ` (${enabledConnectorCount})` : ''}</span>
+              </button>
+
+              <button
+                type="button"
+                className="pill-btn"
+                onClick={() => setShowModelModal(true)}
+                title="切换底层推理模型或自定义 API Key"
+              >
+                <Cpu size={13.5} />
+                <span>
+                  {customLlm.apiKey ? `BYOK · ${customLlm.model || 'Custom'}` : currentModelMeta.label}
+                </span>
+              </button>
+
+              {activeVersion && (
+                <>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={() => exportStandaloneHtml(detail.project.title, activeVersion.files)}
+                    title="下载可离线运行的单文件 HTML"
+                  >
+                    <Download size={13.5} />
+                    <span>导出</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="pill-btn primary"
+                    onClick={() => {
+                      setPublishSlugInput(
+                        detail.project.publishedSlug ||
+                          `app-${detail.project.id.replace(/^proj_/, '').slice(0, 8)}`
+                      );
+                      setShowPublishModal(true);
+                    }}
+                  >
+                    <Rocket size={13.5} />
+                    <span>{detail.project.publishedSlug ? '已发布 · 更新' : '发布'}</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </header>
+
+          {toastError && (
+            <div className="issue-report-banner">
+              <span>⚠️ {toastError}</span>
+              <button className="icon-btn" onClick={() => setToastError(null)}>
+                <X size={13} />
+              </button>
+            </div>
+          )}
+
+          <div className="atoms-workspace-body">
+            {/* Left Multi-Agent Chat & Activity Stream */}
             <section className="chat-pane">
               <div className="chat-timeline">
                 {detail.messages.map((msg) => (
@@ -696,10 +1342,10 @@ export function App() {
                   <div className="live-stage-banner">
                     <div className="spinner" />
                     <div style={{ minWidth: 0 }}>
-                      <div style={{ fontWeight: 700, color: AGENTS[liveStage.agentId].accent }}>
+                      <div style={{ fontWeight: 600, color: AGENTS[liveStage.agentId].accent }}>
                         {AGENTS[liveStage.agentId].name} · {AGENTS[liveStage.agentId].roleCn}
                       </div>
-                      <div style={{ color: 'var(--text-secondary)', fontSize: 12, marginTop: 2 }}>
+                      <div style={{ color: 'var(--ink-80)', fontSize: 12.5, marginTop: 2 }}>
                         {liveStage.statusText}
                       </div>
                     </div>
@@ -708,12 +1354,12 @@ export function App() {
                 <div ref={chatEndRef} />
               </div>
 
-              {/* Follow-up Queue & Point-to-Edit Chip & Input */}
+              {/* Follow-up Queue + Point-to-Edit Chip + Official Rounded White Composer */}
               <div className="chat-composer-wrap">
                 {queuedPrompts.length > 0 && (
                   <div className="queue-box">
-                    <div style={{ fontWeight: 700, color: 'var(--sky)' }}>
-                      排队中的追加指令 ({queuedPrompts.length}) · 当前任务完成后自动执行
+                    <div style={{ fontWeight: 600, color: 'var(--sky)' }}>
+                      排队中的追加指令 ({queuedPrompts.length}) · 当前任务完成后自动衔接
                     </div>
                     {queuedPrompts.map((qp, idx) => (
                       <div key={idx} className="queue-item">
@@ -721,7 +1367,8 @@ export function App() {
                           {idx + 1}. {qp}
                         </span>
                         <button
-                          style={{ background: 'none', border: 0, color: 'var(--text-muted)', cursor: 'pointer' }}
+                          type="button"
+                          style={{ background: 'none', border: 0, color: 'var(--ink-55)', cursor: 'pointer' }}
                           onClick={() => setQueuedPrompts((prev) => prev.filter((_, i) => i !== idx))}
                         >
                           ×
@@ -734,11 +1381,12 @@ export function App() {
                 {selectedElement && (
                   <div className="selected-chip-bar">
                     <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      🎯 已锁定元素: <strong>{selectedElement.selector}</strong>
+                      🎯 已点选: <strong>{selectedElement.selector}</strong>
                       {selectedElement.textSnippet ? ` "${selectedElement.textSnippet.slice(0, 22)}"` : ''}
                     </div>
                     <button
-                      style={{ background: 'none', border: 0, color: 'var(--amber-bright)', cursor: 'pointer' }}
+                      type="button"
+                      style={{ background: 'none', border: 0, color: 'var(--brand-blue-dark)', cursor: 'pointer' }}
                       onClick={() => setSelectedElement(null)}
                     >
                       <X size={13} />
@@ -746,17 +1394,18 @@ export function App() {
                   </div>
                 )}
 
-                <div className="composer-box">
+                <div className="atoms-chatbox" style={{ borderRadius: 20, padding: '12px 14px' }}>
                   <textarea
                     ref={composerInputRef}
+                    style={{ fontSize: 14, minHeight: 50 }}
                     value={chatInput}
                     onChange={(e) => setChatInput(e.target.value)}
                     placeholder={
                       selectedElement
-                        ? `告诉 Alex 如何修改 ${selectedElement.selector}（例如：改成深琥珀渐变并加大字号）...`
+                        ? `告诉 Alex 如何修改 ${selectedElement.selector}（例如：改成圆角卡片并加大字号）...`
                         : isBuilding
                           ? '智能体正在构建中，现在发送的消息会自动进入排队队列...'
-                          : '继续迭代需求（例如：增加按关键词搜索过滤，或者把配色改成深色黑金风）...'
+                          : '向智能体团队描述修改想法...'
                     }
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && !e.shiftKey) {
@@ -765,390 +1414,536 @@ export function App() {
                       }
                     }}
                   />
-                  <div className="composer-actions">
-                    <button
-                      type="button"
-                      className={`pill-btn ${inspectMode ? 'active' : ''}`}
-                      style={{ height: 27, fontSize: 11.5 }}
-                      onClick={toggleInspect}
-                      title="在右侧预览画面上直接点击任意按钮或卡片进行局部修改"
-                    >
-                      <MousePointerClick size={13} />
-                      <span>{inspectMode ? '请点击右侧画面元素...' : '点选改元素'}</span>
-                    </button>
 
-                    <button
-                      type="button"
-                      className="send-btn"
-                      disabled={!chatInput.trim()}
-                      onClick={() => void handleSendChat()}
-                    >
-                      <Send size={12} />
-                      <span>{isBuilding ? '加入队列' : '发送'}</span>
-                    </button>
+                  <div className="atoms-chatbox-footer" style={{ marginTop: 6 }}>
+                    <div className="atoms-chatbox-tools">
+                      <button
+                        type="button"
+                        className={`atoms-mode-trigger ${inspectMode ? 'active' : ''}`}
+                        style={{ height: 28, fontSize: 12.5, padding: '0 10px' }}
+                        onClick={toggleInspect}
+                        title="在右侧预览画面上直接点击任意组件进行局部修改"
+                      >
+                        <MousePointerClick size={13} />
+                        <span>{inspectMode ? '点击右侧元素...' : '点选改元素'}</span>
+                      </button>
+                    </div>
+
+                    <div className="atoms-chatbox-actions">
+                      <button
+                        type="button"
+                        className="atoms-send-circle"
+                        style={{ width: 30, height: 30 }}
+                        disabled={!chatInput.trim()}
+                        onClick={() => void handleSendChat()}
+                        title={isBuilding ? '加入排队队列' : '发送 (Enter)'}
+                      >
+                        <ArrowUp size={15} strokeWidth={2.4} />
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
             </section>
 
-            {/* Right Multi-Mode Engineering Workbench */}
+            {/* Right Multi-Mode Workbench Card */}
             <main className="workbench-pane">
-              <div className="workbench-toolbar">
-                <div className="tab-group">
-                  <button
-                    className={`tab-btn ${workbenchTab === 'preview' ? 'active' : ''}`}
-                    onClick={() => setWorkbenchTab('preview')}
-                  >
-                    <Eye size={13} />
-                    <span>App Viewer</span>
-                  </button>
-                  <button
-                    className={`tab-btn ${workbenchTab === 'code' ? 'active' : ''}`}
-                    onClick={() => setWorkbenchTab('code')}
-                  >
-                    <Code2 size={13} />
-                    <span>Code {isCodeDirty ? '●' : ''}</span>
-                  </button>
-                  <button
-                    className={`tab-btn ${workbenchTab === 'blueprint' ? 'active' : ''}`}
-                    onClick={() => setWorkbenchTab('blueprint')}
-                  >
-                    <Layers size={13} />
-                    <span>Blueprint</span>
-                  </button>
-                  <button
-                    className={`tab-btn ${workbenchTab === 'cloud' ? 'active' : ''}`}
-                    onClick={() => setWorkbenchTab('cloud')}
-                  >
-                    <Database size={13} />
-                    <span>Atoms Cloud ({detail.cloudRecordCount})</span>
-                  </button>
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  {workbenchTab === 'preview' && (
-                    <div className="tab-group">
-                      <button
-                        className={`tab-btn ${viewport === 'desktop' ? 'active' : ''}`}
-                        onClick={() => setViewport('desktop')}
-                        title="桌面端视口"
-                      >
-                        <Monitor size={13} />
-                      </button>
-                      <button
-                        className={`tab-btn ${viewport === 'tablet' ? 'active' : ''}`}
-                        onClick={() => setViewport('tablet')}
-                        title="平板端视口 (768px)"
-                      >
-                        <Tablet size={13} />
-                      </button>
-                      <button
-                        className={`tab-btn ${viewport === 'mobile' ? 'active' : ''}`}
-                        onClick={() => setViewport('mobile')}
-                        title="手机端视口 (390px)"
-                      >
-                        <Smartphone size={13} />
-                      </button>
-                    </div>
-                  )}
-
-                  {detail.versions.length > 0 && (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                      <History size={13} color="var(--text-muted)" />
-                      <select
-                        value={activeVersion?.id || ''}
-                        onChange={(e) => void handleSwitchVersion(e.target.value)}
-                        style={{
-                          height: 30,
-                          borderRadius: 7,
-                          background: 'var(--bg-elevated)',
-                          color: 'var(--text-primary)',
-                          border: '1px solid var(--line-subtle)',
-                          padding: '0 8px',
-                          fontSize: 12,
-                          maxWidth: 210,
-                        }}
-                      >
-                        {detail.versions.map((v) => (
-                          <option key={v.id} value={v.id}>
-                            {v.label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-
-                  <button
-                    className="icon-btn"
-                    onClick={() => setPreviewNonce((n) => n + 1)}
-                    title="强制刷新预览沙盒"
-                  >
-                    <RefreshCw size={13} />
-                  </button>
-                </div>
-              </div>
-
-              {/* Runtime Error Auto-Heal Issue Report Banner */}
-              {runtimeError && (
-                <div className="issue-report-banner">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                    <AlertTriangle size={15} />
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      <strong>Issue Report:</strong> 捕获到沙盒运行时异常 <code>{runtimeError}</code>
-                    </span>
-                  </div>
-                  <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
-                    <button className="pill-btn primary" style={{ height: 28 }} onClick={handleAutoHeal}>
-                      <Wrench size={12} />
-                      <span>让 Alex 一键修复</span>
+              <div className="workbench-card">
+                <div className="workbench-toolbar">
+                  <div className="tab-group">
+                    <button
+                      type="button"
+                      className={`tab-btn ${workbenchTab === 'preview' ? 'active' : ''}`}
+                      onClick={() => setWorkbenchTab('preview')}
+                    >
+                      <Eye size={13} />
+                      <span>App Viewer</span>
                     </button>
-                    <button className="icon-btn" style={{ height: 28 }} onClick={() => setRuntimeError(null)}>
-                      <X size={12} />
+                    <button
+                      type="button"
+                      className={`tab-btn ${workbenchTab === 'code' ? 'active' : ''}`}
+                      onClick={() => setWorkbenchTab('code')}
+                    >
+                      <Code2 size={13} />
+                      <span>Code {isCodeDirty ? '●' : ''}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`tab-btn ${workbenchTab === 'blueprint' ? 'active' : ''}`}
+                      onClick={() => setWorkbenchTab('blueprint')}
+                    >
+                      <Layers size={13} />
+                      <span>Blueprint</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`tab-btn ${workbenchTab === 'cloud' ? 'active' : ''}`}
+                      onClick={() => setWorkbenchTab('cloud')}
+                    >
+                      <Database size={13} />
+                      <span>Atoms Cloud ({detail.cloudRecordCount})</span>
                     </button>
                   </div>
-                </div>
-              )}
 
-              {/* Tab 1: Live App Viewer */}
-              {workbenchTab === 'preview' && (
-                <div className="preview-stage">
-                  <div className="preview-frame-shell" style={{ width: viewportWidth }}>
-                    <div className="preview-url-bar">
-                      <div className="traffic-dots">
-                        <span />
-                        <span />
-                        <span />
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    {workbenchTab === 'preview' && (
+                      <div className="tab-group">
+                        <button
+                          type="button"
+                          className={`tab-btn ${viewport === 'desktop' ? 'active' : ''}`}
+                          style={{ padding: '0 8px' }}
+                          onClick={() => setViewport('desktop')}
+                          title="桌面端视口"
+                        >
+                          <Monitor size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className={`tab-btn ${viewport === 'tablet' ? 'active' : ''}`}
+                          style={{ padding: '0 8px' }}
+                          onClick={() => setViewport('tablet')}
+                          title="平板端视口 (768px)"
+                        >
+                          <Tablet size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className={`tab-btn ${viewport === 'mobile' ? 'active' : ''}`}
+                          style={{ padding: '0 8px' }}
+                          onClick={() => setViewport('mobile')}
+                          title="手机端视口 (390px)"
+                        >
+                          <Smartphone size={13} />
+                        </button>
                       </div>
-                      <div>
-                        {detail.project.publishedSlug
-                          ? `/app/${detail.project.publishedSlug}`
-                          : `studio://preview/${detail.project.id}`}
-                        {inspectMode ? ' · [点选元素模式开启]' : ''}
-                      </div>
-                      <div>
-                        {detail.project.publishedSlug && (
-                          <a
-                            href={`/app/${detail.project.publishedSlug}`}
-                            target="_blank"
-                            rel="noreferrer"
-                            style={{ color: 'var(--amber-bright)', display: 'inline-flex', alignItems: 'center', gap: 4, textDecoration: 'none' }}
-                          >
-                            <span>新窗口打开</span>
-                            <ExternalLink size={11} />
-                          </a>
-                        )}
-                      </div>
-                    </div>
-                    <iframe
-                      ref={iframeRef}
-                      title="Atoms App Viewer"
-                      className="preview-iframe"
-                      src={`/api/projects/${encodeURIComponent(detail.project.id)}/preview?versionId=${encodeURIComponent(activeVersion?.id || '')}&workspaceId=${encodeURIComponent(getWorkspaceId())}&n=${previewNonce}`}
-                      onLoad={() => {
-                        if (inspectMode) {
-                          iframeRef.current?.contentWindow?.postMessage(
-                            { type: 'ATOMS_INSPECT_TOGGLE', enabled: true },
-                            '*'
-                          );
-                        }
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
+                    )}
 
-              {/* Tab 2: Multi-File Code Editor */}
-              {workbenchTab === 'code' && (
-                <div className="code-workbench">
-                  <div className="file-tree">
-                    <div className="rail-section-label" style={{ marginBottom: 6 }}>
-                      Project Files
-                    </div>
-                    {Object.keys(draftFiles).map((path) => (
-                      <button
-                        key={path}
-                        className={`file-tree-btn ${activeCodeFile === path ? 'active' : ''}`}
-                        onClick={() => setActiveCodeFile(path)}
-                      >
-                        <FileCode size={14} />
-                        <span>{path}</span>
-                      </button>
-                    ))}
-                  </div>
-                  <div className="code-editor-area">
-                    <div className="code-editor-head">
-                      <span>{activeCodeFile}</span>
-                      <div style={{ display: 'flex', gap: 8 }}>
-                        {isCodeDirty && (
-                          <button
-                            className="pill-btn primary"
-                            style={{ height: 26, fontSize: 11.5 }}
-                            disabled={isSavingCode}
-                            onClick={handleSaveManualCode}
-                          >
-                            <Save size={12} />
-                            <span>{isSavingCode ? '保存中...' : '保存为新版本并刷新预览'}</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                    <textarea
-                      className="code-textarea"
-                      spellCheck={false}
-                      value={draftFiles[activeCodeFile] ?? ''}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setDraftFiles((prev) => ({ ...prev, [activeCodeFile]: val }));
-                        setIsCodeDirty(true);
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {/* Tab 3: Emma PRD & Bob Architecture Blueprint */}
-              {workbenchTab === 'blueprint' && (
-                <div className="panel-scroll">
-                  {activeVersion ? (
-                    <div className="blueprint-grid">
-                      <div className="bp-card full">
-                        <h3>
-                          <FolderKanban size={15} />
-                          <span>Emma · 产品规格与目标受众 (PRD)</span>
-                        </h3>
-                        <p>
-                          <strong>核心目标：</strong>
-                          {activeVersion.blueprint.productGoal || detail.project.tagline}
-                        </p>
-                        <p>
-                          <strong>目标用户：</strong>
-                          {activeVersion.blueprint.targetAudience || '桌面与移动端免登录访客'}
-                        </p>
-                        <p>
-                          <strong>视觉设计主张：</strong>
-                          {activeVersion.blueprint.designDirection}
-                        </p>
-                      </div>
-
-                      <div className="bp-card">
-                        <h3>
-                          <Sparkles size={15} />
-                          <span>核心功能验收清单</span>
-                        </h3>
-                        <ul>
-                          {activeVersion.blueprint.coreFeatures.map((f, i) => (
-                            <li key={i}>{f}</li>
+                    {detail.versions.length > 0 && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                        <History size={13} color="var(--ink-55)" />
+                        <select
+                          value={activeVersion?.id || ''}
+                          onChange={(e) => void handleSwitchVersion(e.target.value)}
+                          style={{
+                            height: 28,
+                            borderRadius: 999,
+                            background: 'var(--beige-100)',
+                            color: 'var(--ink-95)',
+                            border: '1px solid var(--line-strong)',
+                            padding: '0 10px',
+                            fontSize: 12,
+                            maxWidth: 200,
+                            outline: 'none',
+                          }}
+                        >
+                          {detail.versions.map((v) => (
+                            <option key={v.id} value={v.id}>
+                              {v.label}
+                            </option>
                           ))}
-                        </ul>
+                        </select>
                       </div>
+                    )}
 
-                      <div className="bp-card">
-                        <h3>
-                          <Database size={15} />
-                          <span>Bob · AtomsCloud (D1) 数据集合规划</span>
-                        </h3>
-                        {activeVersion.blueprint.cloudCollections.map((col, i) => (
-                          <div key={i} style={{ marginBottom: 10 }}>
-                            <div style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--emerald)' }}>
-                              collection("{col.name}")
-                            </div>
-                            <p style={{ margin: '4px 0' }}>{col.purpose}</p>
-                            <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-muted)' }}>
-                              Fields: {col.sampleFields.join(', ')}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  ) : (
-                    <p style={{ color: 'var(--text-muted)', textAlign: 'center' }}>等待生成首个架构蓝图...</p>
-                  )}
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      style={{ height: 28 }}
+                      onClick={() => setPreviewNonce((n) => n + 1)}
+                      title="刷新预览沙盒"
+                    >
+                      <RefreshCw size={13} />
+                    </button>
+                  </div>
                 </div>
-              )}
 
-              {/* Tab 4: Live AtomsCloud D1 Database Inspector */}
-              {workbenchTab === 'cloud' && (
-                <div className="panel-scroll">
-                  <div style={{ maxWidth: 960, margin: '0 auto' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-                      <div>
-                        <h3 style={{ margin: 0, fontSize: 16 }}>Atoms Cloud · 子应用实时云端数据库 (Cloudflare D1)</h3>
-                        <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                          右侧预览应用通过 <code>window.AtomsCloud</code> 写入的所有业务数据均持久化在此表中，刷新页面或跨设备打开已发布链接数据永久保留。
-                        </p>
-                      </div>
+                {/* Runtime Error Auto-Heal Issue Report Banner */}
+                {runtimeError && (
+                  <div className="issue-report-banner">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                      <AlertTriangle size={15} />
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        <strong>Issue Report:</strong> 捕获到沙盒运行时异常 <code>{runtimeError}</code>
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
                       <button
-                        className="pill-btn"
-                        onClick={() => activeProjectId && fetchCloudRecords(activeProjectId).then(setCloudRecords)}
+                        type="button"
+                        className="pill-btn primary"
+                        style={{ height: 28 }}
+                        onClick={handleAutoHeal}
                       >
-                        <RefreshCw size={13} />
-                        <span>刷新数据表</span>
+                        <Wrench size={12} />
+                        <span>让 Alex 一键修复</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        style={{ height: 28 }}
+                        onClick={() => setRuntimeError(null)}
+                      >
+                        <X size={12} />
                       </button>
                     </div>
+                  </div>
+                )}
 
-                    {cloudRecords.length === 0 ? (
-                      <div className="bp-card" style={{ textAlign: 'center', padding: 32 }}>
-                        <p>当前应用暂未写入云端记录。去 App Viewer 里提交一条数据试试！</p>
+                {/* Tab 1: Live App Viewer */}
+                {workbenchTab === 'preview' && (
+                  <div className={`preview-stage ${viewport !== 'desktop' ? 'framed' : ''}`}>
+                    <div className="preview-frame-shell" style={{ width: viewportWidth }}>
+                      <div className="preview-url-bar">
+                        <div className="traffic-dots">
+                          <span />
+                          <span />
+                          <span />
+                        </div>
+                        <div>
+                          {detail.project.publishedSlug
+                            ? `/app/${detail.project.publishedSlug}`
+                            : `atoms://preview/${detail.project.id}`}
+                          {inspectMode ? ' · [点选元素模式开启]' : ''}
+                        </div>
+                        <div>
+                          {detail.project.publishedSlug && (
+                            <a
+                              href={`/app/${detail.project.publishedSlug}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              style={{
+                                color: 'var(--brand-blue-dark)',
+                                fontWeight: 500,
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                textDecoration: 'none',
+                              }}
+                            >
+                              <span>新窗口打开</span>
+                              <ExternalLink size={11} />
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                      <iframe
+                        ref={iframeRef}
+                        title="Atoms App Viewer"
+                        className="preview-iframe"
+                        src={`/api/projects/${encodeURIComponent(detail.project.id)}/preview?versionId=${encodeURIComponent(activeVersion?.id || '')}&workspaceId=${encodeURIComponent(getWorkspaceId())}&n=${previewNonce}`}
+                        onLoad={() => {
+                          if (inspectMode) {
+                            iframeRef.current?.contentWindow?.postMessage(
+                              { type: 'ATOMS_INSPECT_TOGGLE', enabled: true },
+                              '*'
+                            );
+                          }
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Tab 2: Multi-File Code Editor */}
+                {workbenchTab === 'code' && (
+                  <div className="code-workbench">
+                    <div className="file-tree">
+                      <div className="rail-section-label" style={{ marginBottom: 4 }}>
+                        Project Files
+                      </div>
+                      {Object.keys(draftFiles).map((path) => (
+                        <button
+                          key={path}
+                          type="button"
+                          className={`file-tree-btn ${activeCodeFile === path ? 'active' : ''}`}
+                          onClick={() => setActiveCodeFile(path)}
+                        >
+                          <FileCode size={14} />
+                          <span>{path}</span>
+                        </button>
+                      ))}
+                    </div>
+                    <div className="code-editor-area">
+                      <div className="code-editor-head">
+                        <span>{activeCodeFile}</span>
+                        <div style={{ display: 'flex', gap: 8 }}>
+                          {isCodeDirty && (
+                            <button
+                              type="button"
+                              className="pill-btn primary"
+                              style={{ height: 26, fontSize: 11.5 }}
+                              disabled={isSavingCode}
+                              onClick={handleSaveManualCode}
+                            >
+                              <Save size={12} />
+                              <span>{isSavingCode ? '保存中...' : '保存为新版本并刷新预览'}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <textarea
+                        className="code-textarea"
+                        spellCheck={false}
+                        value={draftFiles[activeCodeFile] ?? ''}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setDraftFiles((prev) => ({ ...prev, [activeCodeFile]: val }));
+                          setIsCodeDirty(true);
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Tab 3: Emma PRD & Bob Architecture Blueprint */}
+                {workbenchTab === 'blueprint' && (
+                  <div className="panel-scroll">
+                    {activeVersion ? (
+                      <div className="blueprint-grid">
+                        <div className="bp-card full">
+                          <h3>
+                            <FolderKanban size={15} color="var(--brand-blue)" />
+                            <span>Emma · 产品规格与目标受众 (PRD)</span>
+                          </h3>
+                          <p>
+                            <strong>核心目标：</strong>
+                            {activeVersion.blueprint.productGoal || detail.project.tagline}
+                          </p>
+                          <p>
+                            <strong>目标用户：</strong>
+                            {activeVersion.blueprint.targetAudience || '桌面与移动端免登录访客'}
+                          </p>
+                          <p>
+                            <strong>视觉设计主张：</strong>
+                            {activeVersion.blueprint.designDirection}
+                          </p>
+                        </div>
+
+                        <div className="bp-card">
+                          <h3>
+                            <Sparkles size={15} color="var(--brand-blue)" />
+                            <span>核心功能验收清单</span>
+                          </h3>
+                          <ul>
+                            {activeVersion.blueprint.coreFeatures.map((f, i) => (
+                              <li key={i}>{f}</li>
+                            ))}
+                          </ul>
+                        </div>
+
+                        <div className="bp-card">
+                          <h3>
+                            <Database size={15} color="var(--emerald)" />
+                            <span>Bob · AtomsCloud (D1) 数据集合规划</span>
+                          </h3>
+                          {activeVersion.blueprint.cloudCollections.map((col, i) => (
+                            <div key={i} style={{ marginBottom: 10 }}>
+                              <div
+                                style={{
+                                  fontFamily: 'var(--font-mono)',
+                                  fontSize: 12,
+                                  color: 'var(--emerald)',
+                                  fontWeight: 600,
+                                }}
+                              >
+                                collection(&quot;{col.name}&quot;)
+                              </div>
+                              <p style={{ margin: '4px 0' }}>{col.purpose}</p>
+                              <div
+                                style={{
+                                  fontFamily: 'var(--font-mono)',
+                                  fontSize: 11,
+                                  color: 'var(--ink-55)',
+                                }}
+                              >
+                                Fields: {col.sampleFields.join(', ')}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
                       </div>
                     ) : (
-                      <table className="cloud-table">
-                        <thead>
-                          <tr>
-                            <th>Collection</th>
-                            <th>Record Key</th>
-                            <th>JSON Payload</th>
-                            <th>Updated At</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {cloudRecords.map((rec) => (
-                            <tr key={`${rec.collection}:${rec.key}`}>
-                              <td style={{ fontFamily: 'var(--font-mono)', color: 'var(--amber-bright)' }}>
-                                {rec.collection}
-                              </td>
-                              <td style={{ fontFamily: 'var(--font-mono)' }}>{rec.key}</td>
-                              <td style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5, color: '#d1d5db', wordBreak: 'break-all' }}>
-                                {JSON.stringify(rec.value)}
-                              </td>
-                              <td style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
-                                {new Date(rec.updatedAt).toLocaleTimeString()}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                      <p style={{ color: 'var(--ink-55)', textAlign: 'center' }}>
+                        等待生成首个架构蓝图...
+                      </p>
                     )}
                   </div>
-                </div>
-              )}
+                )}
+
+                {/* Tab 4: Live AtomsCloud D1 Database Inspector */}
+                {workbenchTab === 'cloud' && (
+                  <div className="panel-scroll">
+                    <div style={{ maxWidth: 960, margin: '0 auto' }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          marginBottom: 14,
+                        }}
+                      >
+                        <div>
+                          <h3 style={{ margin: 0, fontSize: 16 }}>
+                            Atoms Cloud · 子应用实时云端数据库 (Cloudflare D1)
+                          </h3>
+                          <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--ink-55)' }}>
+                            预览应用通过 <code>window.AtomsCloud</code> 写入的所有业务数据均持久化在此表中，刷新或跨设备打开已发布链接永久保留。
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          onClick={() =>
+                            activeProjectId && fetchCloudRecords(activeProjectId).then(setCloudRecords)
+                          }
+                        >
+                          <RefreshCw size={13} />
+                          <span>刷新数据表</span>
+                        </button>
+                      </div>
+
+                      {cloudRecords.length === 0 ? (
+                        <div className="bp-card" style={{ textAlign: 'center', padding: 32 }}>
+                          <p>当前应用暂未写入云端记录。去 App Viewer 里提交一条数据试试！</p>
+                        </div>
+                      ) : (
+                        <table className="cloud-table">
+                          <thead>
+                            <tr>
+                              <th>Collection</th>
+                              <th>Record Key</th>
+                              <th>JSON Payload</th>
+                              <th>Updated At</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {cloudRecords.map((rec) => (
+                              <tr key={`${rec.collection}:${rec.key}`}>
+                                <td
+                                  style={{
+                                    fontFamily: 'var(--font-mono)',
+                                    color: 'var(--brand-blue-dark)',
+                                    fontWeight: 500,
+                                  }}
+                                >
+                                  {rec.collection}
+                                </td>
+                                <td style={{ fontFamily: 'var(--font-mono)' }}>{rec.key}</td>
+                                <td
+                                  style={{
+                                    fontFamily: 'var(--font-mono)',
+                                    fontSize: 11.5,
+                                    color: 'var(--ink-80)',
+                                    wordBreak: 'break-all',
+                                  }}
+                                >
+                                  {JSON.stringify(rec.value)}
+                                </td>
+                                <td
+                                  style={{
+                                    fontFamily: 'var(--font-mono)',
+                                    fontSize: 11,
+                                    color: 'var(--ink-55)',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  {new Date(rec.updatedAt).toLocaleTimeString()}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
             </main>
-          </>
-        )}
-      </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================
+          Official Atoms "从现成的模板开始" Centered Template Guide Modal
+          =================================================================== */}
+      {showTemplateModal && (
+        <div className="modal-backdrop" onClick={() => setShowTemplateModal(false)}>
+          <div className="atoms-template-modal" onClick={(e) => e.stopPropagation()}>
+            <header className="atoms-template-modal-header">
+              <h2 className="atoms-template-modal-title">从现成的模板开始</h2>
+              <button
+                type="button"
+                className="atoms-template-close"
+                aria-label="关闭模板指南"
+                onClick={() => setShowTemplateModal(false)}
+              >
+                <X size={18} />
+              </button>
+            </header>
+
+            <div className="atoms-template-modal-body">
+              <div className="atoms-card-grid">
+                {CURATED_TEMPLATES.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    className="atoms-project-card"
+                    onClick={() => void handleLaunchNewProject(tpl.prompt)}
+                  >
+                    <div className="atoms-card-cover">
+                      <div className="atoms-card-cover-inner">
+                        <CardCoverArt theme={tpl.theme} title={tpl.title} />
+                      </div>
+                    </div>
+                    <div className="atoms-card-info">
+                      <div className="atoms-card-title">{tpl.title}</div>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="atoms-template-modal-footer">
+              <button
+                type="button"
+                className="atoms-explore-cta"
+                onClick={() => {
+                  setShowTemplateModal(false);
+                  goHome();
+                  setHomeTab('templates');
+                  setTimeout(() => discoverRef.current?.scrollIntoView({ behavior: 'smooth' }), 40);
+                }}
+              >
+                <span>探索全部模板</span>
+                <ArrowRight size={16} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Publish & Live URL Modal */}
       {showPublishModal && detail && (
         <div className="modal-backdrop" onClick={() => setShowPublishModal(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3>🚀 发布独立在线应用 (Publish to Live URL)</h3>
+              <h3>发布独立在线应用</h3>
               <button className="icon-btn" onClick={() => setShowPublishModal(false)}>
                 <X size={14} />
               </button>
             </div>
-            <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', margin: '6px 0 14px' }}>
-              发布后将生成免登录独立访问地址，访客可直接体验完整交互与 AtomsCloud 云端持久化。后续在编辑器中的草稿改动不会影响线上，直到你点击「更新线上版本」。
+            <p style={{ fontSize: 13, color: 'var(--ink-55)', margin: '6px 0 14px' }}>
+              发布后将生成免登录独立访问地址，访客可直接体验完整交互与 AtomsCloud 云端持久化。
             </p>
 
             <div className="modal-field">
-              <label>自定义短路径 Slug（仅限小写字母、数字与连字符）</label>
+              <label>自定义短路径 Slug（小写字母、数字与连字符）</label>
               <div style={{ display: 'flex', gap: 8 }}>
                 <input
                   value={publishSlugInput}
                   onChange={(e) => setPublishSlugInput(e.target.value)}
                   placeholder="例如：amber-roastery"
                 />
-                <button className="pill-btn primary" style={{ height: 36 }} onClick={handlePublish}>
+                <button className="pill-btn primary" style={{ height: 38 }} onClick={handlePublish}>
                   <Globe size={14} />
                   <span>{detail.project.publishedSlug ? '更新线上版本' : '立即发布'}</span>
                 </button>
@@ -1160,13 +1955,14 @@ export function App() {
                 style={{
                   marginTop: 16,
                   padding: 12,
-                  borderRadius: 10,
-                  background: 'rgba(16,185,129,0.1)',
-                  border: '1px solid rgba(16,185,129,0.35)',
+                  borderRadius: 12,
+                  background: 'rgba(5, 150, 105, 0.08)',
+                  border: '1px solid rgba(5, 150, 105, 0.28)',
                 }}
               >
-                <div style={{ fontSize: 11.5, color: 'var(--emerald)', fontWeight: 700, marginBottom: 6 }}>
-                  ✓ 线上地址已就绪（当前绑定版本：{detail.versions.find((v) => v.id === detail.project.publishedVersionId)?.label || '最新版'}）
+                <div style={{ fontSize: 12, color: 'var(--emerald)', fontWeight: 600, marginBottom: 6 }}>
+                  ✓ 线上地址已就绪（绑定版本：
+                  {detail.versions.find((v) => v.id === detail.project.publishedVersionId)?.label || '最新版'}）
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                   <a
@@ -1176,7 +1972,7 @@ export function App() {
                     style={{
                       fontFamily: 'var(--font-mono)',
                       fontSize: 12,
-                      color: 'var(--text-primary)',
+                      color: 'var(--ink-95)',
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
                       whiteSpace: 'nowrap',
@@ -1186,6 +1982,7 @@ export function App() {
                   </a>
                   <div style={{ display: 'flex', gap: 6 }}>
                     <button
+                      type="button"
                       className="icon-btn"
                       onClick={() => {
                         navigator.clipboard.writeText(fullPublishedUrl);
@@ -1223,18 +2020,74 @@ export function App() {
         activeProjectId={activeProjectId}
       />
 
+      {feishuCardPreview && (
+        <div
+          style={{
+            position: 'fixed',
+            right: 20,
+            bottom: 20,
+            width: 340,
+            zIndex: 90,
+            borderRadius: 12,
+            overflow: 'hidden',
+            background: '#161B24',
+            border: '1px solid rgba(245, 158, 11, 0.45)',
+            boxShadow: '0 20px 50px rgba(0,0,0,0.6)',
+          }}
+        >
+          <div
+            style={{
+              background: 'linear-gradient(90deg, #EA580C, #F59E0B)',
+              color: '#fff',
+              padding: '9px 13px',
+              fontSize: 12.5,
+              fontWeight: 700,
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+            }}
+          >
+            <span>{feishuCardPreview.title}</span>
+            <button
+              onClick={() => setFeishuCardPreview(null)}
+              style={{ background: 'none', border: 0, color: '#fff', cursor: 'pointer', fontSize: 15 }}
+            >
+              ×
+            </button>
+          </div>
+          <div style={{ padding: '12px 13px', fontSize: 12.5, lineHeight: 1.55, color: '#E5E7EB' }}>
+            <div>{feishuCardPreview.body}</div>
+            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 6 }}>
+              送达时间：{feishuCardPreview.time}
+            </div>
+            <div style={{ marginTop: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <button
+                className="pill-btn"
+                style={{ height: 26, fontSize: 11 }}
+                onClick={() => {
+                  setFeishuCardPreview(null);
+                  setShowConnectorsModal(true);
+                }}
+              >
+                打开连接器 / 换绑真实飞书群 Webhook
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Model Router & Optional BYOK Gateway Modal */}
       {showModelModal && (
         <div className="modal-backdrop" onClick={() => setShowModelModal(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3>⚡ Atoms Router · 多模型网关配置</h3>
+              <h3>Atoms Router · 多模型网关配置</h3>
               <button className="icon-btn" onClick={() => setShowModelModal(false)}>
                 <X size={14} />
               </button>
             </div>
-            <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', margin: '6px 0 12px' }}>
-              默认内置 Cloudflare Workers AI 多模型自动故障转移网关（免配置开箱即用）。你也可以按需切换主力模型或填入自定义 OpenAI 兼容端点。
+            <p style={{ fontSize: 13, color: 'var(--ink-55)', margin: '6px 0 12px' }}>
+              内置 Cloudflare Workers AI 多模型故障转移网关（免配置即开即用），也可按需切换主力模型或填入自定义 OpenAI 兼容端点。
             </p>
 
             <div className="modal-field">
@@ -1255,7 +2108,7 @@ export function App() {
                 borderTop: '1px solid var(--line-subtle)',
               }}
             >
-              <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--amber-bright)' }}>
+              <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--brand-blue-dark)' }}>
                 可选：自定义 OpenAI 兼容 API（仅保存在当前浏览器本地）
               </div>
               <div className="modal-field">
@@ -1297,9 +2150,10 @@ export function App() {
               </div>
             </div>
 
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 18 }}>
               {customLlm.apiKey && (
                 <button
+                  type="button"
                   className="pill-btn"
                   onClick={() => {
                     setCustomLlm({});
@@ -1309,7 +2163,7 @@ export function App() {
                   清除自定义 Key
                 </button>
               )}
-              <button className="pill-btn primary" onClick={() => setShowModelModal(false)}>
+              <button type="button" className="pill-btn primary" onClick={() => setShowModelModal(false)}>
                 完成
               </button>
             </div>
@@ -1345,6 +2199,7 @@ function MessageCard({
   }
 
   const profile = AGENTS[msg.agentId || 'alex'] || AGENTS.alex;
+  const isCurrentVersion = Boolean(msg.meta.versionId && activeVersionId === msg.meta.versionId);
 
   return (
     <div className="msg-block">
@@ -1358,7 +2213,7 @@ function MessageCard({
             <span className="agent-role">{profile.roleCn}</span>
           </div>
           {msg.meta.durationMs && (
-            <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: 'var(--text-muted)' }}>
+            <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--ink-55)' }}>
               {(msg.meta.durationMs / 1000).toFixed(1)}s
             </span>
           )}
@@ -1366,7 +2221,6 @@ function MessageCard({
 
         <div className="agent-content">{msg.content}</div>
 
-        {/* Expandable Activity Steps (Mike's Processed N steps) */}
         {msg.meta.steps && msg.meta.steps.length > 0 && (
           <details className="activity-steps">
             <summary>Processed {msg.meta.steps.length} activity steps</summary>
@@ -1378,13 +2232,12 @@ function MessageCard({
           </details>
         )}
 
-        {/* Tool Execution Cards */}
         {msg.meta.toolCards && msg.meta.toolCards.length > 0 && (
           <div className="tool-cards-list">
             {msg.meta.toolCards.map((tc) => (
               <div key={tc.id} className="tool-card-row">
                 <div className="tool-card-left">
-                  <span style={{ color: 'var(--emerald)' }}>✓</span>
+                  <span style={{ color: 'var(--emerald)', fontWeight: 700 }}>✓</span>
                   <span>{tc.label}</span>
                 </div>
                 {tc.detail && <span className="tool-card-detail">{tc.detail}</span>}
@@ -1393,23 +2246,403 @@ function MessageCard({
           </div>
         )}
 
-        {/* Clickable Version Milestone Card */}
         {msg.meta.versionId && msg.meta.versionLabel && (
           <div
-            className="version-milestone-card"
+            className={`version-milestone-card ${isCurrentVersion ? 'current' : ''}`}
             onClick={() => onSelectVersion(msg.meta.versionId!)}
             title="点击切换到此版本"
           >
             <div>
               <div className="version-milestone-title">{msg.meta.versionLabel}</div>
               <div className="version-milestone-sub">
-                {activeVersionId === msg.meta.versionId ? '● 当前预览版本' : '点击回退/预览该里程碑'}
+                {isCurrentVersion ? '● 当前预览版本' : '点击回退 / 预览该里程碑'}
               </div>
             </div>
-            <Eye size={15} color="var(--emerald)" />
+            <Eye size={15} color="var(--brand-blue)" />
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+/* =========================================================================
+   Official Atoms Vector Logo Mark & Wordmark
+   ========================================================================= */
+function ConnectorBrandStack() {
+  return (
+    <div className="atoms-connector-stack" aria-hidden="true">
+      {/* Stripe */}
+      <span className="atoms-connector-dot-icon" title="Stripe" style={{ zIndex: 5 }}>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
+          <rect width="24" height="24" rx="5" fill="#635BFF" />
+          <path
+            d="M11.3 9.2c0-.7.6-1 1.5-1 1.3 0 2.9.4 4.2 1.1V5.6C15.6 5 14.2 4.7 12.8 4.7c-3.4 0-5.7 1.8-5.7 4.7 0 4.6 6.3 3.9 6.3 5.9 0 .8-.7 1.1-1.7 1.1-1.5 0-3.4-.6-4.9-1.5v3.8c1.6.7 3.3 1 4.9 1 3.5 0 5.9-1.7 5.9-4.7 0-5-6.3-4.1-6.3-5.8z"
+            fill="#FFFFFF"
+          />
+        </svg>
+      </span>
+      {/* Supabase */}
+      <span className="atoms-connector-dot-icon" title="Supabase" style={{ zIndex: 4 }}>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
+          <path d="M13.5 2.5L4.8 13.4h6.8l-1.1 8.1 8.7-10.9h-6.8l1.1-8.1z" fill="#3ECF8E" />
+        </svg>
+      </span>
+      {/* GitHub */}
+      <span className="atoms-connector-dot-icon" title="GitHub" style={{ zIndex: 3 }}>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="#18181B">
+          <path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.15-1.11-1.46-1.11-1.46-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.89 1.52 2.34 1.08 2.91.83.09-.65.35-1.08.63-1.33-2.22-.25-4.56-1.11-4.56-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02a9.56 9.56 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.37.2 2.39.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85v2.75c0 .27.18.58.69.48A10 10 0 0 0 12 2z" />
+        </svg>
+      </span>
+      {/* Google Ads */}
+      <span className="atoms-connector-dot-icon" title="Google Ads" style={{ zIndex: 2 }}>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
+          <path d="M4.2 17.5L11 5.5l3.6 6.2-6.8 12-3.6-6.2z" fill="#FBBC04" />
+          <path d="M19.8 17.5L13 5.5 9.4 11.7l6.8 12 3.6-6.2z" fill="#4285F4" />
+          <circle cx="6.2" cy="18.2" r="2.8" fill="#34A853" />
+        </svg>
+      </span>
+      {/* Google Analytics 4 */}
+      <span className="atoms-connector-dot-icon" title="Google Analytics 4" style={{ zIndex: 1 }}>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
+          <rect x="15.5" y="4" width="4" height="16" rx="2" fill="#F9AB00" />
+          <rect x="10" y="10" width="4" height="10" rx="2" fill="#E37400" />
+          <circle cx="6.5" cy="17.5" r="2.3" fill="#E37400" />
+        </svg>
+      </span>
+    </div>
+  );
+}
+
+function AtomsLogoMark({ size = 20 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 14.0658 13.7478"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      aria-hidden="true"
+    >
+      <path
+        d="M3.32306 12.0443C3.37943 11.2398 4.88577 10.69 6.68761 10.8164C8.48946 10.9428 9.90442 11.6974 9.84807 12.5019C9.7917 13.3064 8.28536 13.8561 6.48351 13.7298C4.68167 13.6034 3.26671 12.8488 3.32306 12.0443Z"
+        fill="currentColor"
+        fillOpacity="0.95"
+      />
+      <path
+        d="M9.98062 7.43223C10.4043 5.56328 11.63 4.24839 12.7181 4.49532C13.8063 4.74226 14.3449 6.45756 13.9212 8.32651C13.4974 10.1954 12.2718 11.5103 11.1837 11.2634C10.0955 11.0165 9.5569 9.30118 9.98062 7.43223Z"
+        fill="currentColor"
+        fillOpacity="0.95"
+      />
+      <path
+        d="M0.753489 3.69218C2.03859 1.06308 4.52097 -0.363429 6.29796 0.505986C8.07494 1.37541 8.47372 4.21151 7.18864 6.8406C5.90354 9.4697 3.42116 10.8962 1.64416 10.0268C-0.132813 9.15736 -0.531592 6.32126 0.753489 3.69218Z"
+        fill="currentColor"
+        fillOpacity="0.95"
+      />
+      <path
+        d="M8.24037 0.174442C8.5148 -0.23554 9.73672 0.101818 10.9696 0.927869C12.2025 1.7539 12.9795 2.75583 12.7052 3.16585C12.4307 3.57584 11.2087 3.2386 9.97581 2.41254C8.74292 1.58648 7.96593 0.584427 8.24037 0.174442Z"
+        fill="currentColor"
+        fillOpacity="0.95"
+      />
+    </svg>
+  );
+}
+
+function AtomsWordmark() {
+  return (
+    <svg width="53" height="24" viewBox="0 0 53 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="Atoms">
+      <path
+        d="M10.0323 17.7553L9.08704 14.769H4.90106L3.97272 17.7553H1.71094L5.66061 6.04492H8.42876L12.3447 17.7553H10.0323ZM7.02781 8.05816H6.94341L5.44118 12.8732H8.54691L7.02781 8.05816Z"
+        fill="currentColor"
+        fillOpacity="0.95"
+      />
+      <path
+        d="M16.4501 17.7553C15.7074 17.7553 15.1392 17.5651 14.7453 17.1849C14.3627 16.7934 14.1714 16.2397 14.1714 15.5239V10.7089H12.8718V8.99767H13.5469C13.8732 8.99767 14.0927 8.92497 14.2052 8.77957C14.329 8.62299 14.3909 8.3937 14.3909 8.09172V6.59856H16.3319V8.99767H18.138V10.7089H16.3319V16.044H18.0029V17.7553H16.4501Z"
+        fill="currentColor"
+        fillOpacity="0.95"
+      />
+      <path
+        d="M23.4399 17.9566C22.8098 17.9566 22.2415 17.8503 21.7352 17.6378C21.2401 17.4253 20.8125 17.1177 20.4524 16.7151C20.1035 16.3124 19.8335 15.8315 19.6422 15.2723C19.4509 14.7019 19.3552 14.0643 19.3552 13.3597C19.3552 12.6551 19.4509 12.0231 19.6422 11.4639C19.8335 10.9047 20.1035 10.4293 20.4524 10.0378C20.8125 9.6352 21.2401 9.32762 21.7352 9.11511C22.2415 8.9026 22.8098 8.79635 23.4399 8.79635C24.0701 8.79635 24.6384 8.9026 25.1447 9.11511C25.6511 9.32762 26.0787 9.6352 26.4275 10.0378C26.7876 10.4293 27.0633 10.9047 27.2546 11.4639C27.4459 12.0231 27.5415 12.6551 27.5415 13.3597C27.5415 14.0643 27.4459 14.7019 27.2546 15.2723C27.0633 15.8315 26.7876 16.3124 26.4275 16.7151C26.0787 17.1177 25.6511 17.4253 25.1447 17.6378C24.6384 17.8503 24.0701 17.9566 23.4399 17.9566ZM23.4399 16.2286C24.0138 16.2286 24.4639 16.0552 24.7903 15.7085C25.1166 15.3617 25.2798 14.8528 25.2798 14.1818V12.5544C25.2798 11.8945 25.1166 11.3912 24.7903 11.0445C24.4639 10.6977 24.0138 10.5244 23.4399 10.5244C22.8773 10.5244 22.4328 10.6977 22.1065 11.0445C21.7802 11.3912 21.617 11.8945 21.617 12.5544V14.1818C21.617 14.8528 21.7802 15.3617 22.1065 15.7085C22.4328 16.0552 22.8773 16.2286 23.4399 16.2286Z"
+        fill="currentColor"
+        fillOpacity="0.95"
+      />
+      <path
+        d="M29.4569 17.7553V8.99767H31.6174V10.4573H31.7018C31.8706 9.9987 32.1407 9.60724 32.512 9.28288C32.8833 8.95853 33.401 8.79635 34.0649 8.79635C34.6725 8.79635 35.1957 8.94175 35.6346 9.23255C36.0734 9.52335 36.3998 9.96515 36.6136 10.5579H36.6473C36.8049 10.0658 37.1143 9.65198 37.5757 9.31644C38.0483 8.96971 38.6391 8.79635 39.348 8.79635C40.2144 8.79635 40.8783 9.09274 41.3397 9.68553C41.8123 10.2783 42.0486 11.1228 42.0486 12.2189V17.7553H39.8881V12.437C39.8881 11.1843 39.4155 10.5579 38.4703 10.5579C38.2565 10.5579 38.0483 10.5915 37.8457 10.6586C37.6544 10.7145 37.48 10.804 37.3225 10.927C37.1762 11.0389 37.0581 11.1843 36.968 11.3632C36.878 11.531 36.833 11.7323 36.833 11.9672V17.7553H34.6725V12.437C34.6725 11.1843 34.1999 10.5579 33.2547 10.5579C33.0521 10.5579 32.8496 10.5915 32.647 10.6586C32.4557 10.7145 32.2813 10.804 32.1238 10.927C31.9775 11.0389 31.8537 11.1843 31.7524 11.3632C31.6624 11.531 31.6174 11.7323 31.6174 11.9672V17.7553H29.4569Z"
+        fill="currentColor"
+        fillOpacity="0.95"
+      />
+      <path
+        d="M47.3266 17.9566C46.4826 17.9566 45.7737 17.8168 45.1998 17.5372C44.6259 17.2464 44.1196 16.8493 43.6807 16.346L44.9973 15.0709C45.3236 15.44 45.6781 15.7308 46.0606 15.9434C46.4545 16.1559 46.9046 16.2621 47.411 16.2621C47.9286 16.2621 48.2999 16.1726 48.525 15.9937C48.7613 15.8147 48.8794 15.5687 48.8794 15.2555C48.8794 14.9982 48.795 14.7969 48.6263 14.6515C48.4687 14.4949 48.193 14.3887 47.7992 14.3328L46.9215 14.2153C45.965 14.0923 45.2336 13.8239 44.7272 13.41C44.2321 12.985 43.9845 12.3699 43.9845 11.5646C43.9845 11.1395 44.0633 10.7593 44.2208 10.4237C44.3784 10.077 44.6034 9.78619 44.896 9.55132C45.1886 9.30525 45.5374 9.12071 45.9425 8.99767C46.3588 8.86346 46.8202 8.79635 47.3266 8.79635C47.7542 8.79635 48.1311 8.8299 48.4575 8.89701C48.795 8.95294 49.0989 9.04241 49.3689 9.16544C49.639 9.27729 49.8865 9.42269 50.1116 9.60165C50.3367 9.76942 50.5561 9.95956 50.7699 10.1721L49.504 11.4303C49.2451 11.1619 48.9357 10.9382 48.5756 10.7593C48.2155 10.5803 47.8217 10.4908 47.3941 10.4908C46.9215 10.4908 46.5783 10.5747 46.3645 10.7425C46.1619 10.9103 46.0606 11.1284 46.0606 11.3968C46.0606 11.6876 46.1451 11.9113 46.3138 12.0679C46.4939 12.2133 46.7921 12.3195 47.2084 12.3866L48.103 12.5041C50.0047 12.7725 50.9556 13.6337 50.9556 15.0877C50.9556 15.5127 50.8655 15.9042 50.6855 16.2621C50.5167 16.6088 50.2748 16.9108 49.9597 17.1681C49.6446 17.4141 49.262 17.6099 48.8119 17.7553C48.3731 17.8895 47.8779 17.9566 47.3266 17.9566Z"
+        fill="currentColor"
+        fillOpacity="0.95"
+      />
+    </svg>
+  );
+}
+
+/* =========================================================================
+   Editorial Webpage Preview Artwork for Dashboard & Template Cards
+   ========================================================================= */
+function CardCoverArt({ theme, title }: { theme: CoverTheme; title: string }) {
+  if (theme === 'mirabelle') {
+    return (
+      <div
+        style={{
+          width: '100%',
+          height: '100%',
+          display: 'grid',
+          gridTemplateColumns: '1fr 1fr 1fr',
+          fontFamily: 'var(--font-serif)',
+        }}
+      >
+        <div style={{ background: '#C5D19B', padding: 14, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+          <span style={{ fontSize: 9, letterSpacing: '0.08em', fontFamily: 'var(--font-sans)' }}>MIRABELLE</span>
+          <div style={{ display: 'flex', gap: 4 }}>
+            <span style={{ width: 18, height: 18, borderRadius: '50%', border: '1px solid rgba(255,255,255,0.75)' }} />
+            <span style={{ width: 18, height: 18, borderRadius: '50%', border: '1px solid rgba(255,255,255,0.75)' }} />
+          </div>
+        </div>
+        <div style={{ background: '#61366B', padding: 14, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <div style={{ width: 46, height: 26, borderBottom: '1.5px solid #F6F0E6', borderRadius: '0 0 40px 40px' }} />
+        </div>
+        <div style={{ background: '#DEC353', padding: 14, color: '#241B15', display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
+          <div style={{ fontSize: 15, lineHeight: 1.12, fontWeight: 600 }}>Draw the room, then paint it</div>
+          <div style={{ fontSize: 8.5, marginTop: 8, opacity: 0.75, fontFamily: 'var(--font-sans)' }}>BOOK A COLOUR WALK</div>
+        </div>
+      </div>
+    );
+  }
+
+  if (theme === 'windfall') {
+    return (
+      <div
+        style={{
+          width: '100%',
+          height: '100%',
+          background: '#FDF1D2',
+          color: '#1A1412',
+          padding: '16px 18px',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          textAlign: 'center',
+        }}
+      >
+        <span style={{ fontSize: 10, border: '1px solid #1A1412', borderRadius: 999, padding: '1px 10px', fontWeight: 600 }}>
+          windfall.
+        </span>
+        <div style={{ fontSize: 14, fontWeight: 700, lineHeight: 1.18, letterSpacing: '-0.02em', maxWidth: 230 }}>
+          WINDFALL PLUMS ARE BECOMING SORBET IN OCTOBER.
+        </div>
+        <div style={{ display: 'flex', gap: 6, fontSize: 9 }}>
+          <span style={{ border: '1px solid rgba(26,20,18,0.35)', borderRadius: 999, padding: '2px 8px' }}>Flavours</span>
+          <span style={{ background: '#1A1412', color: '#FDF1D2', borderRadius: 999, padding: '2px 9px' }}>Order a pint</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (theme === 'ridge') {
+    return (
+      <div
+        style={{
+          width: '100%',
+          height: '100%',
+          background: 'linear-gradient(125deg, #F6E6C8 0%, #E7A963 100%)',
+          color: '#141311',
+          padding: '16px 18px',
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'space-between',
+        }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9, fontWeight: 600 }}>
+          <span>HIGHDAY TRAIL</span>
+          <span style={{ background: '#FACC15', padding: '1px 7px', borderRadius: 999 }}>50KM ULTRA</span>
+        </div>
+        <div style={{ fontSize: 19, fontWeight: 800, lineHeight: 1.02, letterSpacing: '-0.03em' }}>
+          RUN THE RIDGE
+          <br />
+          WHILE IT&apos;S LIGHT
+        </div>
+        <div style={{ display: 'flex', gap: 6, fontSize: 8.5 }}>
+          <span style={{ border: '1px solid #141311', borderRadius: 999, padding: '2px 8px' }}>04:50 First Light</span>
+          <span style={{ border: '1px solid #141311', borderRadius: 999, padding: '2px 8px' }}>See Pace Chart</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (theme === 'roastery') {
+    return (
+      <div
+        style={{
+          width: '100%',
+          height: '100%',
+          background: 'linear-gradient(135deg, #FAF3E8 0%, #EEDAC2 100%)',
+          color: '#2A1D15',
+          padding: '15px 18px',
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'space-between',
+        }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 9.5 }}>
+          <span style={{ fontWeight: 700, letterSpacing: '0.06em' }}>AMBER ROASTERY</span>
+          <span style={{ background: '#2A1D15', color: '#FAF3E8', padding: '2px 8px', borderRadius: 999 }}>D1 Live</span>
+        </div>
+        <div>
+          <div style={{ fontFamily: 'var(--font-serif)', fontSize: 17, fontWeight: 600, lineHeight: 1.2 }}>
+            单品手冲与秋日特调在线点单
+          </div>
+          <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+            <span style={{ background: '#FFFFFF', padding: '4px 8px', borderRadius: 8, fontSize: 9.5, fontWeight: 500 }}>
+              埃塞俄比亚花魁 · ¥36
+            </span>
+            <span style={{ background: '#C26D2D', color: '#FFF', padding: '4px 8px', borderRadius: 8, fontSize: 9.5 }}>
+              立即下单
+            </span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (theme === 'kanban') {
+    return (
+      <div
+        style={{
+          width: '100%',
+          height: '100%',
+          background: '#F4F5F8',
+          padding: 14,
+          display: 'grid',
+          gridTemplateColumns: '1fr 1fr 1fr',
+          gap: 8,
+        }}
+      >
+        {[
+          { col: '待规划', accent: '#64748B', item: '多模型网关路由' },
+          { col: '研发中', accent: '#4267FF', item: '可视化点选改元素' },
+          { col: '已上线', accent: '#059669', item: 'Cloudflare D1 同步' },
+        ].map((c) => (
+          <div
+            key={c.col}
+            style={{
+              background: '#FFFFFF',
+              borderRadius: 10,
+              padding: 9,
+              border: '1px solid rgba(12,12,12,0.06)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+            }}
+          >
+            <div style={{ fontSize: 9.5, fontWeight: 600, color: c.accent }}>● {c.col}</div>
+            <div style={{ background: '#F8FAFC', borderRadius: 6, padding: 6, fontSize: 9.5, color: '#0F172A', fontWeight: 500 }}>
+              {c.item}
+            </div>
+            <div style={{ height: 6, width: '65%', background: '#E2E8F0', borderRadius: 999 }} />
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  if (theme === 'pomodoro') {
+    return (
+      <div
+        style={{
+          width: '100%',
+          height: '100%',
+          background: '#17191E',
+          color: '#F6F6F6',
+          padding: 16,
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'space-between',
+        }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9.5, opacity: 0.7 }}>
+          <span>DEEP FOCUS STUDIO</span>
+          <span>SESSION #04</span>
+        </div>
+        <div style={{ textAlign: 'center' }}>
+          <div style={{ fontFamily: 'var(--font-mono)', fontSize: 28, fontWeight: 600, letterSpacing: '0.04em' }}>
+            24:59
+          </div>
+          <div style={{ fontSize: 10, color: '#94A3B8', marginTop: 2 }}>{title}</div>
+        </div>
+        <div style={{ display: 'flex', justifyContent: 'center', gap: 6, fontSize: 9 }}>
+          <span style={{ background: '#4267FF', padding: '3px 10px', borderRadius: 999 }}>开始专注</span>
+          <span style={{ background: 'rgba(255,255,255,0.1)', padding: '3px 10px', borderRadius: 999 }}>复盘归档</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (theme === 'quote') {
+    return (
+      <div
+        style={{
+          width: '100%',
+          height: '100%',
+          background: '#EFF3EE',
+          color: '#18221A',
+          padding: 16,
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'space-between',
+        }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9.5, fontWeight: 600 }}>
+          <span>ESTIMATE STUDIO</span>
+          <span style={{ color: '#059669' }}>● Cloud Saved</span>
+        </div>
+        <div style={{ background: '#FFFFFF', borderRadius: 10, padding: '10px 12px', border: '1px solid rgba(12,12,12,0.06)' }}>
+          <div style={{ fontSize: 9.5, color: '#64748B' }}>预计项目总报价</div>
+          <div style={{ fontFamily: 'var(--font-mono)', fontSize: 20, fontWeight: 700, marginTop: 2 }}>
+            ¥ 28,400
+          </div>
+        </div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9.5, color: '#475569' }}>
+          <span>✓ 品牌视觉系统</span>
+          <span>✓ 响应式全栈站点</span>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      style={{
+        width: '100%',
+        height: '100%',
+        background: '#FFFFFF',
+        padding: 16,
+        display: 'flex',
+        flexDirection: 'column',
+        justifyContent: 'space-between',
+      }}
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <span style={{ fontSize: 10, fontWeight: 600, color: '#64748B' }}>MONTHLY SUBSCRIPTIONS</span>
+        <span style={{ fontFamily: 'var(--font-mono)', fontSize: 13, fontWeight: 700, color: '#0C0C0C' }}>¥328/mo</span>
+      </div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div style={{ height: 8, borderRadius: 999, background: '#F1F5F9', overflow: 'hidden', display: 'flex' }}>
+          <span style={{ width: '48%', background: '#4267FF' }} />
+          <span style={{ width: '30%', background: '#059669' }} />
+          <span style={{ width: '22%', background: '#F59E0B' }} />
+        </div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9.5, color: '#475569' }}>
+          <span>AI 工具 48%</span>
+          <span>云服务 30%</span>
+          <span>影音 22%</span>
+        </div>
+      </div>
+      <div style={{ fontSize: 10.5, fontWeight: 500, color: '#0F172A' }}>{title}</div>
     </div>
   );
 }

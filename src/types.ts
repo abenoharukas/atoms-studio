@@ -15,7 +15,7 @@ export const AGENTS: Record<AgentId, AgentProfile> = {
     name: 'Mike',
     role: 'Team Leader',
     roleCn: '团队负责人',
-    accent: '#F59E0B',
+    accent: '#4267FF',
     badge: 'TL',
   },
   emma: {
@@ -23,7 +23,7 @@ export const AGENTS: Record<AgentId, AgentProfile> = {
     name: 'Emma',
     role: 'Product Manager',
     roleCn: '产品经理',
-    accent: '#FB7185',
+    accent: '#E11D48',
     badge: 'PM',
   },
   bob: {
@@ -31,7 +31,7 @@ export const AGENTS: Record<AgentId, AgentProfile> = {
     name: 'Bob',
     role: 'System Architect',
     roleCn: '系统架构师',
-    accent: '#38BDF8',
+    accent: '#0284C7',
     badge: 'AR',
   },
   alex: {
@@ -39,7 +39,7 @@ export const AGENTS: Record<AgentId, AgentProfile> = {
     name: 'Alex',
     role: 'Full-Stack Engineer',
     roleCn: '全栈工程师',
-    accent: '#10B981',
+    accent: '#059669',
     badge: 'FE',
   },
 };
@@ -227,7 +227,7 @@ export const CONNECTOR_SPECS: ConnectorSpec[] = [
     category: 'code',
     description: '连接 GitHub 仓库或个人令牌，支持连通性校验并将当前生成的多文件源码一键推送到 GitHub 仓库。',
     runtimeEffect: '解锁工作台「一键推送代码到 GitHub 仓库」能力',
-    accent: '#F0F6FC',
+    accent: '#0C0C0C',
     fields: [
       {
         key: 'repo',

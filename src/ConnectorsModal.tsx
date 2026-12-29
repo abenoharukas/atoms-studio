@@ -182,7 +182,7 @@ export function ConnectorsModal({
         {/* Header */}
         <div
           style={{
-            padding: '18px 22px 14px',
+            padding: '20px 24px 16px',
             borderBottom: '1px solid var(--line-subtle)',
             display: 'flex',
             justifyContent: 'space-between',
@@ -191,12 +191,12 @@ export function ConnectorsModal({
         >
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Plug size={18} color="var(--amber)" />
-              <h3 style={{ margin: 0, fontSize: 18 }}>连接器 (Connectors)</h3>
+              <Plug size={18} color="var(--brand-blue)" />
+              <h3 style={{ margin: 0, fontSize: 18, fontWeight: 600 }}>将你的工具连接到 Atoms</h3>
               <span className="brand-tag">{connMap.size} 已连接</span>
             </div>
-            <p style={{ margin: '5px 0 0', fontSize: 12.5, color: 'var(--text-secondary)' }}>
-              选择要连接的外部服务提供方。启用后会自动注入预览/发布运行时，并同步给 Mike、Bob 与 Alex 智能体协同调用。
+            <p style={{ margin: '6px 0 0', fontSize: 13, color: 'var(--text-secondary)' }}>
+              选择要连接的外部服务提供方。启用后会自动注入预览与发布运行时，并同步给 Mike、Bob 与 Alex 智能体协同调用。
             </p>
           </div>
           <button className="icon-btn" onClick={onClose}>
@@ -205,16 +205,16 @@ export function ConnectorsModal({
         </div>
 
         {/* Search Input */}
-        <div style={{ padding: '12px 22px', borderBottom: '1px solid var(--line-subtle)' }}>
+        <div style={{ padding: '12px 24px', borderBottom: '1px solid var(--line-subtle)', background: 'var(--beige-100)' }}>
           <div
             style={{
               display: 'flex',
               alignItems: 'center',
               gap: 8,
-              background: 'var(--bg-obsidian)',
+              background: 'var(--beige-50)',
               border: '1px solid var(--line-strong)',
               borderRadius: 999,
-              padding: '7px 14px',
+              padding: '8px 14px',
             }}
           >
             <Search size={14} color="var(--text-muted)" />
@@ -235,7 +235,7 @@ export function ConnectorsModal({
         </div>
 
         {/* Provider List */}
-        <div style={{ flex: 1, overflowY: 'auto', padding: '10px 22px 20px' }}>
+        <div style={{ flex: 1, overflowY: 'auto', padding: '14px 24px 22px' }}>
           {filteredSpecs.map((spec) => {
             const connected = connMap.has(spec.id);
             const isOpen = expandedId === spec.id;
@@ -246,13 +246,14 @@ export function ConnectorsModal({
                 style={{
                   border: `1px solid ${
                     isOpen
-                      ? 'rgba(245, 158, 11, 0.45)'
+                      ? 'rgba(66, 103, 255, 0.42)'
                       : connected
-                        ? 'rgba(16, 185, 129, 0.32)'
-                        : 'var(--line-subtle)'
+                        ? 'rgba(5, 150, 105, 0.35)'
+                        : 'var(--line-strong)'
                   }`,
-                  borderRadius: 12,
-                  background: isOpen ? 'var(--bg-elevated)' : 'var(--bg-obsidian)',
+                  borderRadius: 16,
+                  background: isOpen ? 'var(--beige-50)' : 'var(--beige-50)',
+                  boxShadow: isOpen ? '0 8px 24px rgba(12, 12, 12, 0.06)' : 'none',
                   marginBottom: 10,
                   overflow: 'hidden',
                   transition: 'all 0.15s',
@@ -264,7 +265,7 @@ export function ConnectorsModal({
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
-                    padding: '13px 16px',
+                    padding: '14px 16px',
                     gap: 14,
                     cursor: 'pointer',
                   }}
@@ -273,11 +274,11 @@ export function ConnectorsModal({
                   <div style={{ display: 'flex', alignItems: 'center', gap: 13, minWidth: 0 }}>
                     <div
                       style={{
-                        width: 36,
-                        height: 36,
-                        borderRadius: 9,
-                        background: 'var(--bg-surface)',
-                        border: '1px solid var(--line-strong)',
+                        width: 38,
+                        height: 38,
+                        borderRadius: 10,
+                        background: 'var(--beige-100)',
+                        border: '1px solid var(--line-subtle)',
                         display: 'grid',
                         placeItems: 'center',
                         flexShrink: 0,
@@ -287,14 +288,14 @@ export function ConnectorsModal({
                     </div>
                     <div style={{ minWidth: 0 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <span style={{ fontWeight: 700, fontSize: 14 }}>{spec.name}</span>
+                        <span style={{ fontWeight: 600, fontSize: 14, color: 'var(--text-primary)' }}>{spec.name}</span>
                         {connected && (
                           <span
                             style={{
                               fontSize: 11,
-                              padding: '1px 7px',
+                              padding: '1px 8px',
                               borderRadius: 999,
-                              background: 'rgba(16,185,129,0.16)',
+                              background: 'rgba(5, 150, 105, 0.10)',
                               color: 'var(--emerald)',
                               fontWeight: 600,
                             }}
@@ -305,7 +306,7 @@ export function ConnectorsModal({
                       </div>
                       <div
                         style={{
-                          fontSize: 12,
+                          fontSize: 12.5,
                           color: 'var(--text-secondary)',
                           marginTop: 2,
                         }}
@@ -318,6 +319,7 @@ export function ConnectorsModal({
                   <button
                     type="button"
                     className={`pill-btn ${connected ? 'active' : ''}`}
+                    style={{ borderRadius: 999 }}
                     onClick={(e) => {
                       e.stopPropagation();
                       openProvider(spec.id);
@@ -338,16 +340,16 @@ export function ConnectorsModal({
                 {isOpen && (
                   <div
                     style={{
-                      padding: '12px 16px 16px',
+                      padding: '14px 16px 16px',
                       borderTop: '1px solid var(--line-subtle)',
-                      background: 'var(--bg-surface)',
+                      background: 'var(--beige-100)',
                     }}
                   >
                     <div
                       style={{
                         fontFamily: 'var(--font-mono)',
-                        fontSize: 11,
-                        color: 'var(--amber-bright)',
+                        fontSize: 11.5,
+                        color: 'var(--brand-blue)',
                         marginBottom: 10,
                       }}
                     >
@@ -377,16 +379,16 @@ export function ConnectorsModal({
                       <div
                         style={{
                           marginTop: 12,
-                          padding: '8px 11px',
-                          borderRadius: 8,
-                          fontSize: 12,
+                          padding: '9px 12px',
+                          borderRadius: 10,
+                          fontSize: 12.5,
                           background: feedback.ok
-                            ? 'rgba(16, 185, 129, 0.12)'
-                            : 'rgba(244, 63, 94, 0.14)',
+                            ? 'rgba(5, 150, 105, 0.09)'
+                            : 'rgba(225, 29, 72, 0.08)',
                           border: `1px solid ${
-                            feedback.ok ? 'rgba(16, 185, 129, 0.35)' : 'rgba(244, 63, 94, 0.4)'
+                            feedback.ok ? 'rgba(5, 150, 105, 0.28)' : 'rgba(225, 29, 72, 0.28)'
                           }`,
-                          color: feedback.ok ? '#a7f3d0' : '#fecdd3',
+                          color: feedback.ok ? '#065f46' : '#be123c',
                           display: 'flex',
                           alignItems: 'center',
                           justifyContent: 'space-between',
@@ -400,7 +402,8 @@ export function ConnectorsModal({
                             target="_blank"
                             rel="noreferrer"
                             style={{
-                              color: 'var(--amber-bright)',
+                              color: 'var(--brand-blue)',
+                              fontWeight: 600,
                               display: 'inline-flex',
                               alignItems: 'center',
                               gap: 4,
@@ -429,7 +432,7 @@ export function ConnectorsModal({
                           <span>可直接粘贴至 Supabase SQL Editor 执行：</span>
                           <button
                             className="icon-btn"
-                            style={{ height: 24 }}
+                            style={{ height: 26 }}
                             onClick={() => {
                               navigator.clipboard.writeText(sqlPreview);
                               setCopiedSql(true);
@@ -443,13 +446,13 @@ export function ConnectorsModal({
                         <pre
                           style={{
                             margin: 0,
-                            padding: 10,
-                            borderRadius: 8,
-                            background: 'var(--bg-obsidian)',
-                            border: '1px solid var(--line-subtle)',
+                            padding: 12,
+                            borderRadius: 10,
+                            background: 'var(--beige-50)',
+                            border: '1px solid var(--line-strong)',
                             fontFamily: 'var(--font-mono)',
-                            fontSize: 11,
-                            color: '#d1fae5',
+                            fontSize: 11.5,
+                            color: 'var(--text-primary)',
                             overflowX: 'auto',
                             maxHeight: 160,
                           }}
@@ -558,22 +561,22 @@ export function ConnectorsModal({
                         </div>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 160, overflowY: 'auto' }}>
                           {webhookLogs.map((item) => (
-                            <div
-                              key={item.id}
-                              style={{
-                                padding: '8px 10px',
-                                borderRadius: 8,
-                                background: 'var(--bg-obsidian)',
-                                border: '1px solid rgba(16, 185, 129, 0.28)',
-                                fontSize: 11.5,
-                              }}
-                            >
-                              <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--amber-bright)', fontWeight: 700 }}>
-                                <span>{String(item.data.title || '🔔 飞书交互卡片')}</span>
-                                <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: 'var(--text-muted)' }}>
-                                  {new Date(item.receivedAt).toLocaleTimeString()}
-                                </span>
-                              </div>
+                              <div
+                                key={item.id}
+                                style={{
+                                  padding: '8px 10px',
+                                  borderRadius: 10,
+                                  background: 'var(--beige-50)',
+                                  border: '1px solid rgba(5, 150, 105, 0.25)',
+                                  fontSize: 11.5,
+                                }}
+                              >
+                                <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-primary)', fontWeight: 600 }}>
+                                  <span>{String(item.data.title || '🔔 飞书交互卡片')}</span>
+                                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: 'var(--text-muted)' }}>
+                                    {new Date(item.receivedAt).toLocaleTimeString()}
+                                  </span>
+                                </div>
                               <div style={{ color: 'var(--text-secondary)', marginTop: 3, whiteSpace: 'pre-wrap' }}>
                                 {String(item.data.markdown || JSON.stringify(item.data))}
                               </div>
