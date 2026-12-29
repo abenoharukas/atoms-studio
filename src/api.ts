@@ -1,0 +1,299 @@
+import type {
+  CloudRecord,
+  ConnectorId,
+  ConnectorSpec,
+  CustomLlmConfig,
+  ProjectDetail,
+  ProjectSummary,
+  ProjectVersion,
+  SelectedElementContext,
+  StreamEvent,
+  VirtualFiles,
+  WorkspaceConnector,
+} from './types.ts';
+
+const WORKSPACE_STORAGE_KEY = 'atoms_studio_workspace_id';
+const CUSTOM_LLM_STORAGE_KEY = 'atoms_studio_custom_llm';
+
+export function getWorkspaceId(): string {
+  try {
+    let id = localStorage.getItem(WORKSPACE_STORAGE_KEY);
+    if (!id) {
+      id = 'ws_' + crypto.randomUUID().replace(/-/g, '').slice(0, 16);
+      localStorage.setItem(WORKSPACE_STORAGE_KEY, id);
+    }
+    return id;
+  } catch {
+    return 'ws_default';
+  }
+}
+
+export function loadCustomLlm(): CustomLlmConfig {
+  try {
+    const raw = localStorage.getItem(CUSTOM_LLM_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as CustomLlmConfig) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveCustomLlm(cfg: CustomLlmConfig): void {
+  try {
+    localStorage.setItem(CUSTOM_LLM_STORAGE_KEY, JSON.stringify(cfg));
+  } catch {}
+}
+
+export async function fetchProjects(): Promise<ProjectSummary[]> {
+  const ws = getWorkspaceId();
+  const res = await fetch(`/api/projects?workspaceId=${encodeURIComponent(ws)}`);
+  if (!res.ok) throw new Error('加载项目列表失败');
+  const data = (await res.json()) as { projects: ProjectSummary[] };
+  return data.projects;
+}
+
+export async function createProject(title: string, modelId: string): Promise<ProjectSummary> {
+  const res = await fetch('/api/projects', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      workspaceId: getWorkspaceId(),
+      title,
+      modelId,
+    }),
+  });
+  if (!res.ok) throw new Error('创建项目失败');
+  const data = (await res.json()) as { project: ProjectSummary };
+  return data.project;
+}
+
+export async function fetchProjectDetail(projectId: string): Promise<ProjectDetail> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`);
+  if (!res.ok) throw new Error('加载项目详情失败');
+  return (await res.json()) as ProjectDetail;
+}
+
+export async function deleteProject(projectId: string): Promise<void> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error || '删除项目失败');
+  }
+}
+
+export async function activateVersion(
+  projectId: string,
+  versionId: string
+): Promise<{ project: ProjectSummary; version: ProjectVersion }> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/activate-version`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ versionId }),
+  });
+  if (!res.ok) throw new Error('切换版本失败');
+  return (await res.json()) as { project: ProjectSummary; version: ProjectVersion };
+}
+
+export async function saveManualVersion(
+  projectId: string,
+  files: VirtualFiles,
+  label?: string
+): Promise<{ project: ProjectSummary; version: ProjectVersion }> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/versions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ files, label }),
+  });
+  if (!res.ok) throw new Error('保存代码版本失败');
+  return (await res.json()) as { project: ProjectSummary; version: ProjectVersion };
+}
+
+export async function publishProject(
+  projectId: string,
+  slug?: string
+): Promise<{ project: ProjectSummary; publishedUrl: string }> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/publish`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ slug }),
+  });
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || '发布失败');
+  }
+  return (await res.json()) as { project: ProjectSummary; publishedUrl: string };
+}
+
+export async function fetchCloudRecords(projectId: string): Promise<CloudRecord[]> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/cloud`);
+  if (!res.ok) return [];
+  const data = (await res.json()) as { records: CloudRecord[] };
+  return data.records || [];
+}
+
+export async function fetchConnectors(): Promise<{
+  specs: ConnectorSpec[];
+  connectors: WorkspaceConnector[];
+}> {
+  const ws = getWorkspaceId();
+  const res = await fetch(`/api/connectors?workspaceId=${encodeURIComponent(ws)}`);
+  if (!res.ok) throw new Error('加载连接器失败');
+  return (await res.json()) as { specs: ConnectorSpec[]; connectors: WorkspaceConnector[] };
+}
+
+export async function saveConnector(
+  providerId: ConnectorId,
+  config: Record<string, string>,
+  enabled = true
+): Promise<WorkspaceConnector[]> {
+  const res = await fetch(`/api/connectors/${encodeURIComponent(providerId)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      workspaceId: getWorkspaceId(),
+      enabled,
+      config,
+    }),
+  });
+  if (!res.ok) throw new Error('保存连接器配置失败');
+  const data = (await res.json()) as { connectors: WorkspaceConnector[] };
+  return data.connectors;
+}
+
+export async function disconnectConnector(providerId: ConnectorId): Promise<WorkspaceConnector[]> {
+  const ws = getWorkspaceId();
+  const res = await fetch(
+    `/api/connectors/${encodeURIComponent(providerId)}?workspaceId=${encodeURIComponent(ws)}`,
+    { method: 'DELETE' }
+  );
+  if (!res.ok) throw new Error('断开连接器失败');
+  const data = (await res.json()) as { connectors: WorkspaceConnector[] };
+  return data.connectors;
+}
+
+export async function testConnector(
+  providerId: ConnectorId,
+  config: Record<string, string>
+): Promise<{ ok: boolean; message: string }> {
+  const res = await fetch(`/api/connectors/${encodeURIComponent(providerId)}/test`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ config }),
+  });
+  const data = (await res.json().catch(() => ({ ok: false, message: '请求异常' }))) as {
+    ok?: boolean;
+    message?: string;
+  };
+  return { ok: Boolean(data.ok && res.ok), message: data.message || '校验完成' };
+}
+
+export async function pushProjectToGithub(
+  projectId: string
+): Promise<{ ok: boolean; repoUrl?: string; pushedFiles?: string[]; error?: string }> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/connectors/github-push`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workspaceId: getWorkspaceId() }),
+  });
+  return (await res.json()) as {
+    ok: boolean;
+    repoUrl?: string;
+    pushedFiles?: string[];
+    error?: string;
+  };
+}
+
+export async function fetchSupabaseMigrationSql(projectId: string): Promise<string> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/connectors/supabase-sql`);
+  if (!res.ok) return '-- 获取 SQL 失败';
+  const data = (await res.json()) as { sql: string };
+  return data.sql;
+}
+
+export async function streamAgentRun(params: {
+  projectId: string;
+  prompt: string;
+  modelId: string;
+  selectedElement?: SelectedElementContext | null;
+  autoHealError?: string;
+  customLlm?: CustomLlmConfig;
+  onEvent: (ev: StreamEvent) => void;
+}): Promise<void> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(params.projectId)}/runs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      prompt: params.prompt,
+      modelId: params.modelId,
+      selectedElement: params.selectedElement || undefined,
+      autoHealError: params.autoHealError,
+      customLlm: params.customLlm?.apiKey ? params.customLlm : undefined,
+    }),
+  });
+
+  if (!res.ok || !res.body) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `启动构建失败 (${res.status})`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split('\n\n');
+    buffer = parts.pop() || '';
+    for (const part of parts) {
+      const line = part
+        .split('\n')
+        .find((l) => l.startsWith('data: '));
+      if (!line) continue;
+      try {
+        const parsed = JSON.parse(line.slice(6)) as StreamEvent;
+        params.onEvent(parsed);
+      } catch {}
+    }
+  }
+}
+
+export function exportStandaloneHtml(title: string, files: VirtualFiles): void {
+  const html = files['index.html'] || '';
+  const css = files['styles.css'] || '';
+  const js = files['app.js'] || '';
+
+  const localPolyfill = `<script>
+window.AtomsCloud = window.AtomsCloud || {
+  async list(c){ const m=JSON.parse(localStorage.getItem('atoms_'+c)||'{}'); return Object.keys(m).map(k=>({key:k,value:m[k]})); },
+  async get(c,k){ const m=JSON.parse(localStorage.getItem('atoms_'+c)||'{}'); return m[k]??null; },
+  async set(c,k,v){ const m=JSON.parse(localStorage.getItem('atoms_'+c)||'{}'); m[k]=v; localStorage.setItem('atoms_'+c,JSON.stringify(m)); return v; },
+  async remove(c,k){ const m=JSON.parse(localStorage.getItem('atoms_'+c)||'{}'); delete m[k]; localStorage.setItem('atoms_'+c,JSON.stringify(m)); return true; }
+};
+</script>`;
+
+  const doc = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>${title}</title>
+<style>${css}</style>
+${localPolyfill}
+</head>
+<body>
+${html}
+<script>${js}</script>
+</body>
+</html>`;
+
+  const blob = new Blob([doc], { type: 'text/html;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${title.replace(/\s+/g, '-').toLowerCase() || 'atoms-app'}.html`;
+  a.click();
+  URL.revokeObjectURL(url);
+}

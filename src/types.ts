@@ -1,0 +1,351 @@
+export type AgentId = 'mike' | 'emma' | 'bob' | 'alex';
+
+export interface AgentProfile {
+  id: AgentId;
+  name: string;
+  role: string;
+  roleCn: string;
+  accent: string;
+  badge: string;
+}
+
+export const AGENTS: Record<AgentId, AgentProfile> = {
+  mike: {
+    id: 'mike',
+    name: 'Mike',
+    role: 'Team Leader',
+    roleCn: '团队负责人',
+    accent: '#F59E0B',
+    badge: 'TL',
+  },
+  emma: {
+    id: 'emma',
+    name: 'Emma',
+    role: 'Product Manager',
+    roleCn: '产品经理',
+    accent: '#FB7185',
+    badge: 'PM',
+  },
+  bob: {
+    id: 'bob',
+    name: 'Bob',
+    role: 'System Architect',
+    roleCn: '系统架构师',
+    accent: '#38BDF8',
+    badge: 'AR',
+  },
+  alex: {
+    id: 'alex',
+    name: 'Alex',
+    role: 'Full-Stack Engineer',
+    roleCn: '全栈工程师',
+    accent: '#10B981',
+    badge: 'FE',
+  },
+};
+
+export interface SelectedElementContext {
+  selector: string;
+  tagName: string;
+  textSnippet: string;
+  outerHTMLSnippet: string;
+}
+
+export interface ToolCard {
+  id: string;
+  tool: 'read_file' | 'write_file' | 'plan_prd' | 'design_schema' | 'verify_dom' | 'cloud_bind';
+  label: string;
+  target?: string;
+  detail?: string;
+  status: 'running' | 'done' | 'warn';
+}
+
+export interface ProjectBlueprint {
+  productGoal: string;
+  targetAudience: string;
+  coreFeatures: string[];
+  interactionNotes: string[];
+  cloudCollections: Array<{
+    name: string;
+    purpose: string;
+    sampleFields: string[];
+  }>;
+  filePlan: Array<{
+    path: string;
+    responsibility: string;
+  }>;
+  designDirection: string;
+}
+
+export interface MessageMeta {
+  steps?: string[];
+  toolCards?: ToolCard[];
+  briefTo?: AgentId[];
+  selectedElement?: SelectedElementContext;
+  autoHealError?: string;
+  versionId?: string;
+  versionNum?: number;
+  versionLabel?: string;
+  blueprint?: ProjectBlueprint;
+  modelUsed?: string;
+  durationMs?: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  projectId: string;
+  seq: number;
+  role: 'user' | 'agent';
+  agentId?: AgentId;
+  content: string;
+  meta: MessageMeta;
+  createdAt: string;
+}
+
+export type VirtualFiles = Record<string, string>;
+
+export interface ProjectVersion {
+  id: string;
+  projectId: string;
+  versionNum: number;
+  label: string;
+  summary: string;
+  blueprint: ProjectBlueprint;
+  files: VirtualFiles;
+  createdAt: string;
+}
+
+export interface ProjectSummary {
+  id: string;
+  workspaceId: string;
+  title: string;
+  tagline: string;
+  status: 'building' | 'ready' | 'error';
+  activeVersionId: string | null;
+  publishedSlug: string | null;
+  publishedVersionId: string | null;
+  modelId: string;
+  isFeatured: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectDetail {
+  project: ProjectSummary;
+  versions: ProjectVersion[];
+  messages: ChatMessage[];
+  cloudRecordCount: number;
+}
+
+export interface CloudRecord {
+  collection: string;
+  key: string;
+  value: unknown;
+  updatedAt: string;
+}
+
+export interface CustomLlmConfig {
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
+}
+
+export type StreamEvent =
+  | { type: 'run_started'; runId: string; userMessage: ChatMessage }
+  | { type: 'agent_stage'; agentId: AgentId; statusText: string; steps?: string[]; toolCard?: ToolCard }
+  | { type: 'message_committed'; message: ChatMessage }
+  | { type: 'file_progress'; path: string; bytes: number }
+  | { type: 'version_created'; version: ProjectVersion; project: ProjectSummary }
+  | { type: 'run_completed'; projectId: string; versionId: string }
+  | { type: 'run_error'; error: string };
+
+export const AVAILABLE_MODELS = [
+  {
+    id: '@cf/qwen/qwen2.5-coder-32b-instruct',
+    label: 'Qwen 2.5 Coder 32B',
+    badge: '默认主力 · 代码专精',
+    provider: 'Atoms Cloud Router (Workers AI)',
+  },
+  {
+    id: '@cf/deepseek-ai/deepseek-v4.1-flash-1214',
+    label: 'DeepSeek V4.1 Flash',
+    badge: '高速推理 · 552B MoE',
+    provider: 'Atoms Cloud Router (Workers AI)',
+  },
+  {
+    id: '@cf/zai-org/glm-5.3',
+    label: 'GLM-5.3 Agentic',
+    badge: '旗舰智能体 · 深度生成',
+    provider: 'Atoms Cloud Router (Workers AI)',
+  },
+  {
+    id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+    label: 'Llama 3.3 70B FP8',
+    badge: '高稳态通用',
+    provider: 'Atoms Cloud Router (Workers AI)',
+  },
+] as const;
+
+export type ConnectorId =
+  | 'github'
+  | 'supabase'
+  | 'stripe'
+  | 'ga4'
+  | 'gsc'
+  | 'google_ads'
+  | 'webhook';
+
+export interface ConnectorFieldSpec {
+  key: string;
+  label: string;
+  placeholder: string;
+  secret?: boolean;
+  helper?: string;
+}
+
+export interface ConnectorSpec {
+  id: ConnectorId;
+  name: string;
+  category: 'code' | 'backend' | 'payments' | 'growth' | 'workflow';
+  description: string;
+  runtimeEffect: string;
+  accent: string;
+  fields: ConnectorFieldSpec[];
+}
+
+export interface WorkspaceConnector {
+  providerId: ConnectorId;
+  enabled: boolean;
+  config: Record<string, string>;
+  updatedAt: string;
+}
+
+export const CONNECTOR_SPECS: ConnectorSpec[] = [
+  {
+    id: 'github',
+    name: 'GitHub',
+    category: 'code',
+    description: '连接 GitHub 仓库或个人令牌，支持连通性校验并将当前生成的多文件源码一键推送到 GitHub 仓库。',
+    runtimeEffect: '解锁工作台「一键推送代码到 GitHub 仓库」能力',
+    accent: '#F0F6FC',
+    fields: [
+      {
+        key: 'repo',
+        label: '目标仓库 (owner/repo)',
+        placeholder: '例如：abenoharukas/my-atoms-app',
+      },
+      {
+        key: 'token',
+        label: 'GitHub Personal Access Token (可选，用于写入推送)',
+        placeholder: 'ghp_... 或 github_pat_...',
+        secret: true,
+        helper: '仅用于向指定仓库提交 index.html / styles.css / app.js',
+      },
+    ],
+  },
+  {
+    id: 'supabase',
+    name: 'Supabase',
+    category: 'backend',
+    description: '连接外部 Supabase 数据库与后端服务，在生成应用中注入 window.AtomsSupabase 客户端并支持一键生成 Postgres 建表 SQL。',
+    runtimeEffect: '沙盒注入 window.AtomsSupabase & 自动告知架构师 Bob',
+    accent: '#3ECF8E',
+    fields: [
+      {
+        key: 'projectUrl',
+        label: 'Supabase Project URL',
+        placeholder: 'https://xyzcompany.supabase.co',
+      },
+      {
+        key: 'anonKey',
+        label: 'Anon Public Key',
+        placeholder: 'eyJhbGciOiJIUzI1NiIsInR5cCI6...',
+      },
+    ],
+  },
+  {
+    id: 'stripe',
+    name: 'Stripe',
+    category: 'payments',
+    description: '连接 Stripe 以在生成的应用中处理支付结账（支持真实 Payment Link 跳转或内置沙盒收银台弹窗）。',
+    runtimeEffect: '注入 window.AtomsStripe.checkout()，Alex 自动为商品/服务接入收款按钮',
+    accent: '#635BFF',
+    fields: [
+      {
+        key: 'paymentLink',
+        label: 'Stripe Payment Link URL（留空则启用交互式沙盒收银台）',
+        placeholder: 'https://buy.stripe.com/test_...',
+      },
+      {
+        key: 'merchantName',
+        label: '收款商户显示名称',
+        placeholder: '例如：Amber Roastery 琥珀咖啡',
+      },
+    ],
+  },
+  {
+    id: 'ga4',
+    name: 'Google Analytics 4',
+    category: 'growth',
+    description: '连接 GA4 分析网站流量与用户行为，自动向发布页面注入 gtag.js 与事件上报桥接。',
+    runtimeEffect: '发布页自动注入 GA4 Measurement 脚本与 window.AtomsAnalytics.track()',
+    accent: '#F9AB00',
+    fields: [
+      {
+        key: 'measurementId',
+        label: 'GA4 Measurement ID',
+        placeholder: 'G-XXXXXXXXXX',
+      },
+    ],
+  },
+  {
+    id: 'gsc',
+    name: 'Google Search Console',
+    category: 'growth',
+    description: '连接 GSC 监控搜索表现与索引情况，自动注入站点所有权验证 Meta 标签与 OpenGraph 结构化信息。',
+    runtimeEffect: '自动注入 <meta name="google-site-verification"> 与 SEO 元数据',
+    accent: '#4285F4',
+    fields: [
+      {
+        key: 'verificationCode',
+        label: 'Google Site Verification Meta Content',
+        placeholder: '输入 content 属性值，例如：dBw5CvburAxi537...',
+      },
+    ],
+  },
+  {
+    id: 'google_ads',
+    name: 'Google Ads',
+    category: 'growth',
+    description: '连接 Google Ads 转化跟踪链路，在表单提交或下单完成时回传转化事件并支持联调校验。',
+    runtimeEffect: '注入 window.AtomsAds.trackConversion()，支持预览态实时回传校验提示',
+    accent: '#34A853',
+    fields: [
+      {
+        key: 'conversionId',
+        label: 'Google Ads Conversion ID',
+        placeholder: 'AW-123456789',
+      },
+      {
+        key: 'conversionLabel',
+        label: 'Conversion Label (可选)',
+        placeholder: 'AbC-D_efG-h12_34-567',
+      },
+    ],
+  },
+  {
+    id: 'webhook',
+    name: '飞书 / Asana / Webhook 自动化',
+    category: 'workflow',
+    description: '连接飞书群机器人、Asana 或自定义 Webhook，在应用发布上线或触发关键业务动作时自动推送通知。',
+    runtimeEffect: '项目发布时自动推送实时消息卡片，并向子应用注入 window.AtomsWebhook.notify()',
+    accent: '#F06A6A',
+    fields: [
+      {
+        key: 'webhookUrl',
+        label: 'Webhook 地址（支持飞书机器人 open.feishu.cn 或任意 JSON Webhook）',
+        placeholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...',
+      },
+    ],
+  },
+];
