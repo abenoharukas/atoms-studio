@@ -1,0 +1,8 @@
+# Optional Server-Side Fallback LLM Gateway (used automatically when Cloudflare Workers AI daily free neurons run out)
+# Copy this file to .dev.vars for local development, or upload to production via:
+#   pnpm exec wrangler secret bulk .dev.vars
+
+FALLBACK_LLM_API_KEY=your_api_key_here
+FALLBACK_LLM_BASE_URL=https://api.deepseek.com/v1
+FALLBACK_LLM_MODEL=deepseek-chat
+FALLBACK_LLM_RACE_MODEL=deepseek-chat
