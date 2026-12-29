@@ -4,6 +4,10 @@
 interface __BaseEnv_Env {
 	DB: D1Database;
 	AI: Ai;
+	FALLBACK_LLM_API_KEY?: string;
+	FALLBACK_LLM_BASE_URL?: string;
+	FALLBACK_LLM_MODEL?: string;
+	FALLBACK_LLM_RACE_MODEL?: string;
 }
 declare namespace Cloudflare {
 	interface Env extends __BaseEnv_Env {}

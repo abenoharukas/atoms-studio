@@ -7,9 +7,9 @@
   - 现场从零生成并发布的独立子应用示例（VALEN STUDIO 海外跨境服装独立站 · 含尺码加购、Stripe 支付、飞书订单卡片与 D1 云存储）：https://atoms-studio.lumixraku.workers.dev/app/valen-studio
 - **（必含）GitHub 代码链接**：
   - https://github.com/abenoharukas/atoms-studio
-- **全流程实测演示视频（从零生成跨境服装独立站并跑通下单支付与飞书卡片）**：
+- **全流程实测演示视频（从零生成跨境服装独立站 → 下单支付推送飞书 → 切换到网页版飞书群聊现场核验订单卡片）**：
   - 在线播放页：https://github.com/abenoharukas/atoms-studio/issues/1
-  - 视频直链：https://github.com/user-attachments/assets/72fb8696-3ea9-45f8-baa8-253476d7f0d4
+  - 视频直链：https://github.com/user-attachments/assets/a0054c8a-e9e7-4c8f-91af-b26b8ec3bddb
 
 ---
 

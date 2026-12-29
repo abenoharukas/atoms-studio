@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { describe, it } from 'node:test';
+import * as acorn from 'acorn';
 import {
   buildDirectPlan,
   buildMikeDispatchBrief,
@@ -80,9 +81,9 @@ describe('Feishu Bot Webhook Signature & Runtime Sandbox Injection', () => {
   it('injects AtomsCloud, Studio inspect bridge, and active connectors into runnable HTML', () => {
     const html = assembleRunnableHtml(
       {
-        'index.html': '<main id="root">Ready</main>',
+        'index.html': '<!DOCTYPE html><html><head><title>Store</title></head><body><main id="root">Ready</main></body>\n</html>',
         'styles.css': '#root { padding: 12px; }',
-        'app.js': 'console.log("booted");',
+        'app.js': "const money = (n) => '$' + n; console.log(money(59));",
       },
       {
         projectId: 'proj_test_1',
@@ -111,6 +112,15 @@ describe('Feishu Bot Webhook Signature & Runtime Sandbox Injection', () => {
     assert.ok(html.includes('ATOMS_INSPECT_TOGGLE'));
     assert.ok(html.includes('window.AtomsStripe'));
     assert.ok(html.includes('window.AtomsWebhook'));
+
+    const scriptBlocks = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)];
+    assert.ok(scriptBlocks.length >= 3, 'Expected injected runtime bridge script blocks');
+    for (const [, code] of scriptBlocks) {
+      if (!code.trim()) continue;
+      assert.doesNotThrow(() => {
+        acorn.parse(code, { ecmaVersion: 'latest', sourceType: 'script' });
+      }, 'Every injected runtime bridge <script> block must parse cleanly as valid JS');
+    }
   });
 
   it('exports full HTML documents cleanly without nesting DOCTYPE and includes offline connector polyfills', () => {

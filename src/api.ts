@@ -387,12 +387,12 @@ window.AtomsCloud = window.AtomsCloud || {
   if (/<html[\s>]/i.test(cleanedHtml)) {
     let out = cleanedHtml;
     if (/<\/head>/i.test(out)) {
-      out = out.replace(/<\/head>/i, `${styleBlock}\n${localPolyfill}\n</head>`);
+      out = out.replace(/<\/head>/i, () => `${styleBlock}\n${localPolyfill}\n</head>`);
     } else {
       out = `${styleBlock}\n${localPolyfill}\n${out}`;
     }
     if (/<\/body>/i.test(out)) {
-      out = out.replace(/<\/body>/i, `${scriptBlock}\n</body>`);
+      out = out.replace(/<\/body>/i, () => `${scriptBlock}\n</body>`);
     } else {
       out = `${out}\n${scriptBlock}`;
     }

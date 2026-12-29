@@ -26,6 +26,36 @@ export interface LlmResult {
   modelUsed: string;
 }
 
+function resolveServerFallbackLlm(
+  env: Env,
+  isRaceSlotB = false
+): { apiKey: string; baseUrl: string; model: string } | null {
+  const apiKey = (env.FALLBACK_LLM_API_KEY || '').trim();
+  if (apiKey.length <= 8 || apiKey.startsWith('在这里填')) return null;
+
+  let defaultBase = 'https://api.deepseek.com/v1';
+  let defaultModel = 'deepseek-flash';
+  let defaultRaceModel = 'deepseek-v4-pro';
+  if (apiKey.startsWith('sk-or-')) {
+    defaultBase = 'https://openrouter.ai/api/v1';
+    defaultModel = 'deepseek/deepseek-chat';
+    defaultRaceModel = 'qwen/qwen-2.5-coder-32b-instruct';
+  } else if (apiKey.startsWith('AIza')) {
+    defaultBase = 'https://generativelanguage.googleapis.com/v1beta/openai';
+    defaultModel = 'gemini-2.5-flash';
+    defaultRaceModel = 'gemini-2.5-pro';
+  }
+
+  const baseUrl = ((env.FALLBACK_LLM_BASE_URL || '').trim() || defaultBase).replace(/\/+$/, '');
+  const primaryModel = (env.FALLBACK_LLM_MODEL || '').trim() || defaultModel;
+  const raceModel = (env.FALLBACK_LLM_RACE_MODEL || '').trim() || defaultRaceModel;
+  return {
+    apiKey,
+    baseUrl,
+    model: isRaceSlotB ? raceModel : primaryModel,
+  };
+}
+
 function extractResponseText(raw: unknown): string {
   if (!raw || typeof raw !== 'object') return String(raw ?? '');
   const obj = raw as Record<string, unknown>;
@@ -198,7 +228,45 @@ export async function invokeLlmStream(
       }
       const msg = err instanceof Error ? err.message : String(err);
       errors.push(`${modelId}: ${msg}`);
+      if (msg.includes('4006') || msg.includes('10,000 neurons')) {
+        break;
+      }
     }
+  }
+
+  const serverFb = resolveServerFallbackLlm(env, Boolean(opts?.excludeModel));
+  if (serverFb) {
+    const isSlotB = Boolean(opts?.excludeModel);
+    const sameRaceModel = isSlotB && serverFb.model === ((env.FALLBACK_LLM_MODEL || '').trim() || 'deepseek-chat');
+    const effectiveTemp = sameRaceModel ? Math.min(0.85, temperature + 0.35) : temperature;
+    const modelLabel = sameRaceModel && serverFb.model === 'deepseek-chat' ? 'deepseek-chat#creative' : serverFb.model;
+    const resp = await fetch(`${serverFb.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${serverFb.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: serverFb.model,
+        messages,
+        max_tokens: maxTokens,
+        temperature: effectiveTemp,
+        stream: true,
+      }),
+      signal: opts?.signal,
+    });
+    if (!resp.ok) {
+      const errBody = await resp.text();
+      throw new Error(`服务端备用模型请求失败 (${resp.status}): ${errBody.slice(0, 180)}`);
+    }
+    if (resp.body && (resp.headers.get('content-type') || '').includes('text/event-stream')) {
+      const text = (await consumeSseStream(resp.body, opts)).trim();
+      return { text, modelUsed: modelLabel };
+    }
+    const json = (await resp.json()) as unknown;
+    const text = extractResponseText(json).trim();
+    if (opts?.onProgress) await opts.onProgress(text);
+    return { text, modelUsed: modelLabel };
   }
 
   throw new Error(`所有模型节点均不可用: ${errors.join(' | ')}`);
@@ -259,7 +327,33 @@ export async function invokeLlm(
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       errors.push(`${modelId}: ${msg}`);
+      if (msg.includes('4006') || msg.includes('10,000 neurons')) {
+        break;
+      }
     }
+  }
+
+  const serverFb = resolveServerFallbackLlm(env, false);
+  if (serverFb) {
+    const resp = await fetch(`${serverFb.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${serverFb.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: serverFb.model,
+        messages,
+        max_tokens: maxTokens,
+        temperature,
+      }),
+    });
+    if (!resp.ok) {
+      const errBody = await resp.text();
+      throw new Error(`服务端备用模型请求失败 (${resp.status}): ${errBody.slice(0, 180)}`);
+    }
+    const json = (await resp.json()) as unknown;
+    return { text: extractResponseText(json).trim(), modelUsed: serverFb.model };
   }
 
   throw new Error(`所有模型节点均不可用: ${errors.join(' | ')}`);
@@ -660,16 +754,16 @@ export async function runAlexEngineer(opts: {
   const systemPrompt = `你是 Atoms 团队的全栈工程师 Alex。请编写一个【100% 真实可交互、视觉惊艳、自带云端数据持久化】的现代 Web 应用。
 
 ### 严格工程规范：
-1. 必须输出完整的 3 个文件，使用以下精确 XML 标签包裹（不要省略任何代码，严禁写 "// ... 其余代码省略"）：
-<file path="index.html">
-...仅写纯净语义化 HTML 骨架（可引用 Google Fonts 或内联 SVG 图标；不需要手动写 <script src="app.js">，运行容器会自动注入 styles.css 和 app.js）...
-</file>
-<file path="styles.css">
-...完整的现代 CSS（使用 CSS 变量、精致卡片阴影、微交互过渡、桌面与手机响应式布局；严禁丑陋的白底紫渐变）...
-</file>
-<file path="app.js">
-...完整的原生 JavaScript 交互逻辑（严禁未定义变量或空函数）...
-</file>
+1. **必须在同一个回答中依次完整输出以下 3 个独立代码块 + 1 段总结**（绝不能只输出 HTML/CSS 而截断漏掉 JavaScript！不要省略任何代码，严禁写 "// ... 其余代码省略"；为确保 3 个文件完整输出，index.html 控制在 100 行以内、内联 SVG 保持精简路径，styles.css 合并同类规则严格控制在 120~170 行以内，留足空间完整写出 app.js 的全部事件与连接器调用）：
+\`\`\`html
+...index.html：仅写纯净语义化 HTML 骨架（不需要手动写 <link href="styles.css"> 或 <script src="app.js">，运行容器会自动把下面两段 CSS 和 JS 注入运行）...
+\`\`\`
+\`\`\`css
+...styles.css：精炼高质感现代 CSS（120~170 行以内，使用 CSS 变量、精致卡片阴影、桌面与手机响应式布局；严禁丑陋的白底紫渐变）...
+\`\`\`
+\`\`\`javascript
+...app.js：完整的原生 JavaScript 交互逻辑（严禁 import/export，严禁未定义变量或空函数，确保所有按钮点击、购物车/表单、AtomsStripe、AtomsCloud、AtomsAds、AtomsWebhook 完整闭合）...
+\`\`\`
 <summary>
 用 2-3 句简明中文总结本次实现或修改的核心功能与验证情况。
 </summary>
@@ -679,7 +773,7 @@ export async function runAlexEngineer(opts: {
 - \`const items = await window.AtomsCloud.list('collectionName')\` -> 返回 \`Array<{ key: string, value: any }>\`
 - \`await window.AtomsCloud.set('collectionName', keyString, valueObject)\` -> 新增或更新一条记录
 - \`await window.AtomsCloud.remove('collectionName', keyString)\` -> 删除一条记录
-**重要体验准则**：页面初始化加载 \`AtomsCloud.list(...)\` 时，如果返回为空数组（首次打开），请自动写入 3~4 条高质量的真实感初始示例数据到 \`AtomsCloud\` 并立即渲染，确保用户第一眼打开就饱满可用、无需注册即可直接增删改查！
+**重要体验准则**：页面初始化加载 \`AtomsCloud.list(...)\` 时，如果返回为空数组（首次打开），请自动写入 2~3 条与该集合 Schema 完全一致的真实感初始示例数据到 \`AtomsCloud\` 并立即渲染（严禁把商品 catalog 与订单 orders 等不同实体混写进同一个 collectionName！）；渲染 \`AtomsCloud.list(...)\` 返回的数据时，对所有嵌套数组和数值字段必须做防御性判空（例如 \`(Array.isArray(row.value?.items) ? row.value.items : [])\`、\`Number(row.value?.total ?? row.value?.amount ?? 0)\`），严禁对可能为 \`undefined\` 的字段直接调用 \`.reduce\` / \`.map\` / \`.toFixed\`！
 
 3. **稳定性、视觉质感与零裂图要求**：
 - 所有商品图、封面图或装饰图形必须使用精致的内联 \`<svg>\` 矢量图形（如服装版型廓形画、徽章、几何插画）或高级 CSS 色块，**严禁使用任何外部图片链接（如 unsplash.com / picsum.photos / via.placeholder.com，会导致裂图）**！
@@ -763,7 +857,7 @@ ${(opts.existingFiles['app.js'] || '').slice(0, 12000)}
       { role: 'user', content: userPrompt },
     ],
     opts.preferredModel,
-    6500,
+    8192,
     0.25,
     opts.customLlm,
     {
@@ -804,7 +898,7 @@ ${verifyReport.sanitizedFiles['styles.css'] || ''}
 ${verifyReport.sanitizedFiles['app.js'] || ''}
 </current_file>
 
-请逐项修复上述所有问题（严禁使用 import/export，严禁省略代码，确保所有 getElementById / querySelector 引用的 id 在 index.html 中真实存在并使用 ?. 防护），输出修复后的完整 3 个 <file path="..."> 标签与 <summary>。`;
+请逐项修复上述所有问题（严禁使用 import/export，严禁省略代码，确保所有 getElementById / querySelector 引用的 id 在 index.html 中真实存在并使用 ?. 防护），依次完整输出修复后的 \`\`\`html、\`\`\`css、\`\`\`javascript 三个代码块与 <summary>。`;
 
     const repairRes = await invokeLlmStream(
       opts.env,
@@ -813,7 +907,7 @@ ${verifyReport.sanitizedFiles['app.js'] || ''}
         { role: 'user', content: repairPrompt },
       ],
       opts.preferredModel,
-      6500,
+      8192,
       0.15,
       opts.customLlm,
       {
@@ -990,27 +1084,24 @@ export function parseGeneratedFiles(
 
   const fileRegex = /<file\s+path=["']([^"']+)["']\s*>([\s\S]*?)<\/file>/gi;
   let match: RegExpExecArray | null;
+  let matchedXml = false;
   while ((match = fileRegex.exec(cleaned)) !== null) {
+    matchedXml = true;
     const path = match[1].trim().replace(/^\.?\//, '');
     let code = match[2].trim();
-    // Strip accidental markdown fence inside <file> tag
     const innerFence = code.match(/^```[a-zA-Z]*\n([\s\S]*?)\n```$/);
     if (innerFence) code = innerFence[1].trim();
     files[path] = code;
   }
 
-  // Fallback extraction if model used markdown code blocks instead of <file> tags
-  if (!files['index.html']) {
+  // Extraction when model outputs standard ```html / ```css / ```javascript code blocks
+  if (!matchedXml) {
     const htmlFence = cleaned.match(/```html\s*([\s\S]*?)```/i);
-    if (htmlFence) files['index.html'] = htmlFence[1].trim();
-  }
-  if (!files['styles.css']) {
+    if (htmlFence && htmlFence[1].trim()) files['index.html'] = htmlFence[1].trim();
     const cssFence = cleaned.match(/```css\s*([\s\S]*?)```/i);
-    if (cssFence) files['styles.css'] = cssFence[1].trim();
-  }
-  if (!files['app.js']) {
+    if (cssFence && cssFence[1].trim()) files['styles.css'] = cssFence[1].trim();
     const jsFence = cleaned.match(/```(?:javascript|js)\s*([\s\S]*?)```/i);
-    if (jsFence) files['app.js'] = jsFence[1].trim();
+    if (jsFence && jsFence[1].trim()) files['app.js'] = jsFence[1].trim();
   }
 
   // If model returned a single monolithic HTML document containing <style> or <script>, split cleanly

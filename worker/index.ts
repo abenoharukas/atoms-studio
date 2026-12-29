@@ -1863,7 +1863,7 @@ app.post('/api/projects/:id/webhook-relay', async (c) => {
     .bind(projectId)
     .first<{ workspace_id: string; title: string }>();
   if (!projectRow) return c.json({ ok: false }, 404);
-  const body = await c.req.json<{ message?: string; payload?: unknown }>();
+  const body = await c.req.json<{ message?: unknown; payload?: unknown }>();
   const targetWs = workspaceId || projectRow.workspace_id;
   const origin = new URL(c.req.url).origin;
   await ensureDefaultConnectors(c.env.DB, targetWs, origin);
@@ -1872,6 +1872,15 @@ app.post('/api/projects/:id/webhook-relay', async (c) => {
   const wh = conns.find((x) => x.providerId === 'webhook' && x.enabled && x.config.webhookUrl);
   if (!wh) return c.json({ ok: false });
 
+  const normalizedMessage =
+    typeof body.message === 'string' && body.message.trim()
+      ? body.message.trim()
+      : body.message && typeof body.message === 'object'
+        ? Object.entries(body.message as Record<string, unknown>)
+            .map(([k, v]) => `**${k}**：${typeof v === 'object' ? JSON.stringify(v) : String(v)}`)
+            .join('\n')
+        : '收到子应用业务事件';
+
   const res = await deliverWebhookWithAuditLog({
     db: c.env.DB,
     workspaceId: targetWs,
@@ -1879,7 +1888,7 @@ app.post('/api/projects/:id/webhook-relay', async (c) => {
     secret: wh.config.secret,
     event: 'feishu.card.subapp_event',
     title: `🔔 [${projectRow.title}] 实时业务通知`,
-    markdownText: body.message || '收到子应用业务事件',
+    markdownText: normalizedMessage,
     template: 'orange',
     projectId,
     projectTitle: projectRow.title,

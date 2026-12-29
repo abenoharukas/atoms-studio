@@ -7,13 +7,17 @@
 
 ## 演示视频与界面截图
 
-https://github.com/user-attachments/assets/72fb8696-3ea9-45f8-baa8-253476d7f0d4
+https://github.com/user-attachments/assets/a0054c8a-e9e7-4c8f-91af-b26b8ec3bddb
 
-从零现场生成「VALEN STUDIO 海外跨境服装独立站」全流程实测录屏（含尺码加购、Stripe 支付、Google Ads 转化、飞书订单通知卡片与 D1 落盘）：[视频播放页 Issue #1](https://github.com/abenoharukas/atoms-studio/issues/1)
+从零现场生成「VALEN STUDIO 海外跨境服装独立站」全流程一镜到底录屏（含尺码加购、Stripe 收银台支付、Google Ads 转化、**推送真实飞书群并切换到网页版飞书群聊现场核验新订单卡片**、Cloudflare D1 落盘与一键发布）：[视频播放页 Issue #1](https://github.com/abenoharukas/atoms-studio/issues/1)
 
-| 工作台首页 | 边编码边渐进渲染 + 实时代码流 | 双模型盲测竞赛与采纳 |
-| --- | --- | --- |
-| ![工作台首页](docs/screenshots/01-dashboard.png) | ![边编码边渐进渲染](docs/screenshots/02-streaming-preview.png) | ![双模型盲测竞赛](docs/screenshots/03-race-mode.png) |
+| 干净工作台首页 (`项目 0`) | 边编码边渐进渲染 + 实时代码流 |
+| --- | --- |
+| ![工作台首页](docs/screenshots/01-dashboard.png) | ![边编码边渐进渲染](docs/screenshots/02-streaming-preview.png) |
+
+| 双模型盲测竞赛与 AST/DOM 校验 | 切换到网页版飞书群聊现场收到新订单卡片 |
+| --- | --- |
+| ![双模型盲测竞赛](docs/screenshots/03-race-mode.png) | ![网页版飞书真实收到新订单卡片](docs/screenshots/04-feishu-live-card.png) |
 
 ---
 

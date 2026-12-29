@@ -111,6 +111,11 @@ interface LiveCodeStreamState {
 function formatModelShort(modelId?: string): string {
   if (!modelId) return 'Atoms Router';
   if (modelId.startsWith('custom:')) return modelId.slice(7);
+  if (modelId === 'deepseek-flash') return 'DeepSeek Flash';
+  if (modelId === 'deepseek-v4-pro') return 'DeepSeek V4 Pro';
+  if (modelId === 'deepseek-chat') return 'DeepSeek Flash';
+  if (modelId === 'deepseek-chat#creative') return 'DeepSeek V4 Pro';
+  if (modelId === 'deepseek-reasoner') return 'DeepSeek R1';
   const found = AVAILABLE_MODELS.find((m) => m.id === modelId);
   return found ? found.label : modelId.split('/').pop() || modelId;
 }
@@ -134,7 +139,7 @@ function buildProgressivePreviewHtml(files: VirtualFiles): string {
 
   if (/<html[\s>]/i.test(safeHtml)) {
     if (/<\/head>/i.test(safeHtml)) {
-      return safeHtml.replace(/<\/head>/i, `${styleTag}\n</head>`);
+      return safeHtml.replace(/<\/head>/i, () => `${styleTag}\n</head>`);
     }
     return `${styleTag}\n${safeHtml}`;
   }

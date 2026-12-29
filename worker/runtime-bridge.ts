@@ -175,17 +175,39 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
   window.AtomsWebhook = {
     async notify(message, payload) {
       if (!HAS_WEBHOOK) return false;
+      let normMsg = '';
+      let normPayload = payload;
+      if (typeof message === 'string') {
+        normMsg = message;
+      } else if (message && typeof message === 'object') {
+        normPayload = payload !== undefined ? payload : message;
+        const m = message;
+        const head = m.message || m.text || m.summary || m.title || m.event || '';
+        const pairs = Object.entries(m)
+          .filter(([k, v]) => !['message', 'text', 'summary', 'title', 'event'].includes(k) && v !== undefined && v !== null)
+          .map(([k, v]) => '**' + k + '**：' + (typeof v === 'object' ? JSON.stringify(v) : String(v)));
+        normMsg = [head, ...pairs].filter(Boolean).join('\\n') || JSON.stringify(m);
+      } else {
+        normMsg = String(message || '收到新业务事件');
+      }
+      if (normPayload && typeof normPayload === 'object' && !normMsg.includes('\\n')) {
+        const extra = Object.entries(normPayload)
+          .filter(([, v]) => v !== undefined && v !== null && typeof v !== 'function')
+          .slice(0, 5)
+          .map(([k, v]) => '**' + k + '**：' + (Array.isArray(v) ? v.map((x) => (x && typeof x === 'object' ? (x.name || x.title || JSON.stringify(x)) : String(x))).join('、') : typeof v === 'object' ? JSON.stringify(v) : String(v)));
+        if (extra.length > 0) normMsg = normMsg + '\\n' + extra.join('\\n');
+      }
       try {
         const res = await fetch(API_ORIGIN + '/api/projects/' + encodeURIComponent(PROJECT_ID) + '/webhook-relay?workspaceId=' + encodeURIComponent(${JSON.stringify(opts.workspaceId || '')}), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message, payload })
+          body: JSON.stringify({ message: normMsg, payload: normPayload })
         });
         const data = await res.json().catch(() => ({ ok: res.ok }));
         if (data && data.ok) {
           showConnectorToast('✓ 已推送飞书 / Webhook 通知卡片', '#00D6B9');
           if (window.parent && window.parent !== window) {
-            window.parent.postMessage({ type: 'ATOMS_CONNECTOR_EVENT', provider: 'webhook', message }, '*');
+            window.parent.postMessage({ type: 'ATOMS_CONNECTOR_EVENT', provider: 'webhook', message: normMsg }, '*');
           }
           return true;
         }
@@ -502,7 +524,7 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
   }
 
   if (/<\/head>/i.test(cleanedHtml)) {
-    cleanedHtml = cleanedHtml.replace(/<\/head>/i, `${headExtras}\n</head>`);
+    cleanedHtml = cleanedHtml.replace(/<\/head>/i, () => `${headExtras}\n</head>`);
   } else {
     cleanedHtml = `${headExtras}\n${cleanedHtml}`;
   }
@@ -510,7 +532,7 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
   if (/<\/body>/i.test(cleanedHtml)) {
     cleanedHtml = cleanedHtml.replace(
       /<\/body>/i,
-      `${opts.mode === 'published' ? studioBridgeScript : ''}\n${appScriptBlock}\n</body>`
+      () => `${opts.mode === 'published' ? studioBridgeScript : ''}\n${appScriptBlock}\n</body>`
     );
   } else {
     cleanedHtml = `${cleanedHtml}\n${appScriptBlock}`;
