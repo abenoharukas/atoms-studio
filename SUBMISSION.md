@@ -6,10 +6,7 @@
   - 工作台主页（免登录直接可用，初始 0 预置项目）：https://atoms-studio.lumixraku.workers.dev/zh/dashboard
   - 现场从零生成并发布的跨境服装独立站（VALEN STUDIO · 含尺码加购、Stripe 收银台支付、飞书群订单卡片与 D1 数据库存储）：https://atoms-studio.lumixraku.workers.dev/app/valen-studio
 - **（必含）GitHub 代码链接**：
-  - https://github.com/abenoharukas/atoms-studio （含 11 项单元测试与 GitHub Actions CI）
-- **全流程实测录屏（从零生成跨境服装独立站 → 下单支付发飞书 → 切到网页版飞书群聊查看新订单卡片）**：
-  - 在线播放页：https://github.com/abenoharukas/atoms-studio/issues/1
-  - 视频直链：https://github.com/user-attachments/assets/a0054c8a-e9e7-4c8f-91af-b26b8ec3bddb
+  - https://github.com/abenoharukas/atoms-studio （仓库首页 README 内嵌全流程演示视频、界面截图、11 项单元测试与 GitHub Actions CI）
 
 ---
 

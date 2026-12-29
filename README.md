@@ -8,7 +8,7 @@
 
 https://github.com/user-attachments/assets/a0054c8a-e9e7-4c8f-91af-b26b8ec3bddb
 
-从零生成「VALEN STUDIO 跨境服装独立站」完整录屏（包含选尺码加购、Stripe 沙盒支付、Google Ads 转化记录、发消息到真实飞书群并切到网页版飞书查看订单卡片、D1 数据保存与一键发布）：[视频播放页 Issue #1](https://github.com/abenoharukas/atoms-studio/issues/1)
+上方视频为从零生成「VALEN STUDIO 跨境服装独立站」的完整录屏（包含选尺码加购、Stripe 沙盒支付、Google Ads 转化记录、发消息到真实飞书群并切到网页版飞书查看订单卡片、D1 数据保存与一键发布）。
 
 | 初始工作台首页（0 预置项目） | 边写代码边渲染画面 + 右下角实时源码 |
 | --- | --- |
