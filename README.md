@@ -31,9 +31,9 @@
 | --- | --- |
 | [![Vue 3 + Python 球鞋店](docs/screenshots/demo-01-v1-vue-python.png)](docs/demos/atoms-studio-full-e2e.mp4) | [![React + Go 黑金主题](docs/screenshots/demo-02-v2-react-go.png)](docs/demos/atoms-studio-full-e2e.mp4) |
 
-| 新增闪购与筛选功能 · 一键回退至最初版 | 一键部署发布 · 独立访问并下单 |
-| --- | --- |
-| [![新增功能与回退最初版](docs/screenshots/demo-03-v3-feature-iteration.png)](docs/demos/atoms-studio-full-e2e.mp4) | [![独立部署发布页面](docs/screenshots/demo-05-published-deploy.png)](docs/demos/atoms-studio-full-e2e.mp4) |
+| 新增闪购与筛选功能 · V3 迭代 | 一键回退最初版 · V1 恢复且订单数据保留 | 一键部署发布 · 独立访问并下单 |
+| --- | --- | --- |
+| [![新增闪购与筛选功能](docs/screenshots/demo-03-v3-feature-iteration.png)](docs/demos/atoms-studio-full-e2e.mp4) | [![一键回退至 Version 1](docs/screenshots/demo-04-rollback-v1.png)](docs/demos/atoms-studio-full-e2e.mp4) | [![独立部署发布页面](docs/screenshots/demo-05-published-deploy.png)](docs/demos/atoms-studio-full-e2e.mp4) |
 
 ---
 
@@ -64,7 +64,10 @@
 3. **运行报错提示与一键修复**：自动捕获预览沙盒里的 JS 运行报错，在顶部弹出提示条，点一下就能把报错堆栈交给 Alex 修复。
 4. **7 个工作区连接器与执行日志**：支持 GitHub（校验 Token 并把代码推到仓库）、Supabase（测试连接并导出建表与 RLS SQL）、Stripe（沙盒收银台或支付链接）、GA4、Google Search Console、Google Ads，以及飞书群机器人（支持官方 `HmacSHA256` 签名橙色交互卡片推送，也内置了免配置的本地卡片弹窗预览）。仅在业务确实需要外部服务时接入，不会给纯游戏/待办塞多余的付费或推送按钮。
 5. **生成期间发消息自动排队**：模型还在写代码时继续发新要求不会打断当前任务，新消息会进队列，等当前这轮成功产出后再按顺序执行（失败或无改动时自动暂停队列避免误覆盖）。
-6. **历史版本回退、多文件在线编辑、单文件 HTML 导出与 `/app/:slug` 独立链接发布**（支持桌面、平板、手机三种宽度预览）。
+6. **代码版本回滚与多标签防覆盖**：
+   - **安全回退历史版本**：在左侧对话里程碑卡片或顶部版本选择器中可一键回退到任意历史版本（直接引用历史版本，不重复复制源码）。需要沙箱运行的版本会先在独立实例中构建并校验通过，再通过单次 D1 事务原子切换代码版本与运行记录；如果启动失败（`422`）、沙箱服务离线（`503`）或发生并发切换冲突（`409`），原生效版本与运行实例保持不变。回退只切换代码，保留已写入的业务数据，也不改动已发布的正式版本。
+   - **预览与正式发布数据隔离**：首次发布时正式数据库为空，不混入预览期测试数据；再次发布保留正式库已有业务数据；发布失败不影响线上正式版本与数据，也不发发布通知。
+   - **多标签编辑防覆盖与未保存保护**：在线多文件代码编辑器会记住载入时的基准版本 ID，保存时校验 `expectedBaseVersionId`；若其他标签页已先保存新版本，收到 `409` 后保留当前草稿和未保存标记，支持对照查看最新版本、复制草稿、手动合并后再提交，不会自动覆盖。带着未保存修改切换或回退版本时，提供「先保存再切换 / 放弃修改并切换 / 取消」保护，且支持单文件 HTML 导出、`/app/:slug` 独立链接发布与桌面/平板/手机宽度预览。
 
 ---
 
@@ -74,25 +77,26 @@
 - **为什么用服务端 Sucrase 编译替代浏览器端 WebContainer**：WebContainer 第一次打开要在浏览器里拉几十 MB 依赖，不仅慢，还经常因为包版本冲突跑不起来。我们在 Cloudflare Worker 服务端直接集成 `sucrase` + `acorn` 多文件编译器与自托管 React 19 / Lucide 运行时，既能完整支持现代 React 19 函数组件、Hooks、TypeScript/JSX 和 ES6 `import/export` 多模块工程，又能做到毫秒级编译和零冷启动秒开。
 - **多语言隔离沙箱与受控预览网关（本地已验证）**：
   - 统一运行配置单一数据源 [shared/runtime-config.ts](shared/runtime-config.ts)（Worker 与本地守护进程共用），支持 `atoms.runtime.json`、`workdir`、Vue / React / 原生前端、Node / Python / Go（含多文件包）后端与自定义命令。
-  - macOS Seatbelt 进程隔离（[sandbox/local-runner.mjs](sandbox/local-runner.mjs)）+ 安装期本地受控依赖代理（[sandbox/registry-proxy.mjs](sandbox/registry-proxy.mjs)，移除宽泛外网放行）+ 独立预览网关（[sandbox/preview-gateway.mjs](sandbox/preview-gateway.mjs)，按实例隔离 Cookie、一次性 ticket、WS 同源校验）+ 零中断原子切版与后台自动续期短时 D1 Token（[migrations/0003_sandbox_runs_and_tokens.sql](migrations/0003_sandbox_runs_and_tokens.sql)）。详细架构见 [`sandbox/ARCHITECTURE.md`](sandbox/ARCHITECTURE.md)。
+  - macOS Seatbelt 进程隔离（[sandbox/local-runner.mjs](sandbox/local-runner.mjs)）+ 安装期本地受控依赖代理（[sandbox/registry-proxy.mjs](sandbox/registry-proxy.mjs)，移除宽泛外网放行）+ 独立预览网关（[sandbox/preview-gateway.mjs](sandbox/preview-gateway.mjs)，按实例隔离 Cookie、一次性 ticket、WS 同源校验）+ 基于条件提交标记的单批次原子切版/回滚与后台自动续期短时 D1 Token（[migrations/0003_sandbox_runs_and_tokens.sql](migrations/0003_sandbox_runs_and_tokens.sql)、[migrations/0004_atomic_commits_and_cleanup.sql](migrations/0004_atomic_commits_and_cleanup.sql)）。详细架构见 [`sandbox/ARCHITECTURE.md`](sandbox/ARCHITECTURE.md)。
 
 | 模块 | 状态 | 说明 |
 | --- | --- | --- |
 | 多智能体分工 / Alex 直出模式 / 独立取消与草稿保护 | ✅ 已完成 | 支持 `@` 指定角色、断流恢复、草稿隔离与防空改动 |
 | 边写代码边渲染画面 + 右下角实时源码浮窗 | ✅ 已完成 | SSE 增量推送代码片段，支持多文件切换查看 |
 | 竞赛模式（双模型盲测对比 + 独立数据作用域） | ✅ 已完成 | 同时生成 A/B 两版网页，试用后选定并揭晓模型 |
-| 工作台 + 子应用 `AtomsCloud` 双层 D1 存储与严格错误感知 | ✅ 已完成 | 刷新页面或跨设备打开 `/app/:slug` 数据持续保留 |
+| 工作台 + 子应用 `AtomsCloud` 双层 D1 存储与严格错误感知 | ✅ 已完成 | 刷新页面或跨设备打开 `/app/:slug` 数据持续保留；首次发布正式库为空、再次发布保留正式数据 |
+| 代码版本回滚 + 原子切换 + 多标签 409 防覆盖 | ✅ 已完成 | 先验后切、回退只切代码保留业务数据、按 `(project_id, request_id)` 幂等与响应丢失恢复、未保存切换拦截 |
 | 7 个工作区连接器 + 飞书机器人签名卡片 + 需求边界克制 | ✅ 已完成 | 已在真实飞书群实测收到下单通知卡片 |
 | 点选元素局部修改 / 运行报错一键修复 / 队列保护 | ✅ 已完成 | 均可在工作台直接操作 |
 | React 19 TSX/ESM 多模块编译 + `acorn` 校验 + 自动重修 + 隔离沙盒 | ✅ 已完成 | 支持多文件 `import/export`、按预览模式设置 iframe 权限、带加载自检 |
-| 单元测试 + 真实无头 Chrome 回归 + 多语言隔离沙箱 E2E 验证 | ✅ 已完成 | 31 项单测 + 5 项浏览器 E2E + 10 项沙箱断言 + 9 项沙箱全栈 E2E + 11 项多语言/Cookie 隔离/续期/代理 E2E 全部实测通过 |
+| 单元测试 + 真实无头 Chrome 回归 + 多语言隔离沙箱 E2E 验证 | ✅ 已完成 | 50 项离线单测与故障测试 + 6 项浏览器 E2E + 10 项沙箱断言 + 9 项沙箱全栈 E2E + 11 项多语言/Cookie 隔离/续期/代理 E2E 全部实测通过 |
 | 云端自动无头浏览器修复闭环 / 泛域名云端后端容器 | ⏳ 待上线 | 云端浏览器校验与 Cloudflare Containers 泛域名预览留待接入自定义域名后启用 |
 
 ---
 
 ## 四、如果继续投入时间
 
-1. **P0 — 云端接入无头浏览器自动巡检闭环**：把当前本地已跑通的 5 项无头 Chrome 交互检查（开局误弹窗、死按钮、数据持久化）接入云端生成后置校验，发现交互失败自动把复现步骤交回 Alex 修复。
+1. **P0 — 云端接入无头浏览器自动巡检闭环**：把当前本地已跑通的无头 Chrome 交互检查（开局误弹窗、死按钮、数据持久化）接入云端生成后置校验，发现交互失败自动把复现步骤交回 Alex 修复。
 2. **P1 — 接入自定义泛域名与 Cloudflare Containers 后端沙盒**：为每个带真实后端服务的项目分配独立容器与子域名预览，把当前本地已验证的 `sandbox/` 隔离运行器升级到云端生产环境。
 3. **P1 — 竞赛模式模型胜率榜**：根据盲测选择结果计算各模型在不同应用类型上的胜率与 Elo 排位，用来动态优化默认路由。
 
@@ -104,12 +108,12 @@
 # 1. 安装依赖
 pnpm install
 
-# 2. 跑单元测试（31 项）、代码检查与构建
+# 2. 跑离线单测与故障测试（50 项，含版本回滚/并发冲突/AI 正式预览失败）、代码检查与构建
 pnpm run test
 pnpm run lint
 pnpm run build
 
-# 3. 跑浏览器回归（5 项）、本地沙箱校验（10 项）、沙箱全栈 E2E（9 项）与多语言/隔离/续期 E2E（11 项）
+# 3. 跑浏览器回归（6 项，含双标签页 409 冲突合并）、本地沙箱校验（10 项）、沙箱全栈 E2E（9 项）与多语言/隔离/续期 E2E（11 项）
 pnpm run test:browser
 pnpm run test:sandbox
 pnpm run test:sandbox-e2e
