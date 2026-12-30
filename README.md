@@ -17,22 +17,23 @@
 
 ## 功能演示
 
-> **[▶ 观看完整产品演练录屏（MP4 · 1440×900 · 6 分 51 秒 · 11.3 MB）](docs/demos/atoms-studio-full-e2e.mp4)**
+> **[▶ 观看完整产品演练录屏（MP4 · 1440×900 · 4 分 53 秒 · 8.1 MB）](docs/demos/atoms-studio-full-e2e.mp4)**
 
-这段一镜到底的演示完整走了一遍从零创建应用到发布上线的全过程：
+这段一镜到底的演示围绕同一款应用，完整走了一遍从生成、改版、迭代、回退到部署上线的全过程：
 
-- **对话生成全栈应用**：在工作台开启团队模式与后端沙箱，用自然语言生成一个浅薄荷风格的限定球鞋店（Vue 3 前端 + Python 后端），直接在右侧预览里选款、下单并实时扣减库存。
-- **跨技术栈改版且保留数据**：继续在对话框提出改版需求，把整个应用重构为黑金风格的 React + Go 版本并加上优惠码功能，此前已产生的订单和库存自动承接。
-- **在线改源码与版本回退**：直接在内置代码编辑器里修改页面并刷新预览，并可在历史版本下拉列表里随时切回旧版或恢复最新版。
-- **一键发布与多应用并行**：点击发布生成免登录的独立访问链接并直接下单体验；随后在同一浏览器里再建第二个 Node.js 团队任务看板，在多个不同语言栈的应用间自由切换，数据与会话互不干扰。
+- **从零生成全栈应用**：在工作台输入需求，生成一个浅薄荷风格的限定球鞋店（Vue 3 前端 + Python 后端），直接在预览页选款下单并保存库存与订单。
+- **跨技术栈重构改版**：继续在对话框提出改版需求，把整个项目切换为黑金风格的 React + Go 架构并新增优惠码功能，此前已产生的订单和库存自动承接。
+- **继续迭代新功能**：在 React + Go 版本上继续新增限时闪购横幅、倒计时以及订单搜索与折扣筛选，现场体验新交互。
+- **不满意一键回退最初版本**：觉得新加的功能过于花哨，通过顶部历史版本下拉框直接回退到最初清爽的 Vue 3 + Python 版本，此前所有订单数据完好保留。
+- **一键部署发布**：点击发布生成免登录的独立访问链接，脱离工作台全宽打开并再次真实下单。
 
-| 首版生成 · Vue 3 + Python 限定球鞋店 | 跨栈改版与在线改码 · React + Go 黑金主题 |
+| 首版生成 · Vue 3 + Python 浅薄荷球鞋店 | 跨栈改版 · React + Go 黑金主题与优惠码 |
 | --- | --- |
-| [![Vue 3 + Python 球鞋店](docs/screenshots/demo-01-v1-vue-python.png)](docs/demos/atoms-studio-full-e2e.mp4) | [![React + Go 黑金主题](docs/screenshots/demo-03-v3-manual-edit.png)](docs/demos/atoms-studio-full-e2e.mp4) |
+| [![Vue 3 + Python 球鞋店](docs/screenshots/demo-01-v1-vue-python.png)](docs/demos/atoms-studio-full-e2e.mp4) | [![React + Go 黑金主题](docs/screenshots/demo-02-v2-react-go.png)](docs/demos/atoms-studio-full-e2e.mp4) |
 
-| 一键发布 · 独立线上访问与优惠码下单 | 多应用并行 · Node.js 团队任务看板 |
+| 新增闪购与筛选功能 · 一键回退至最初版 | 一键部署发布 · 独立访问并下单 |
 | --- | --- |
-| [![独立发布页面](docs/screenshots/demo-04-published-app.png)](docs/demos/atoms-studio-full-e2e.mp4) | [![多应用独立运行](docs/screenshots/demo-05-multi-app-isolation.png)](docs/demos/atoms-studio-full-e2e.mp4) |
+| [![新增功能与回退最初版](docs/screenshots/demo-03-v3-feature-iteration.png)](docs/demos/atoms-studio-full-e2e.mp4) | [![独立部署发布页面](docs/screenshots/demo-05-published-deploy.png)](docs/demos/atoms-studio-full-e2e.mp4) |
 
 ---
 
