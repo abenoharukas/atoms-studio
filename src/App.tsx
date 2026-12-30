@@ -351,6 +351,9 @@ export function App() {
   const [showConnectorsModal, setShowConnectorsModal] = useState<boolean>(false);
   const [connectors, setConnectors] = useState<WorkspaceConnector[]>([]);
   const [showPublishModal, setShowPublishModal] = useState<boolean>(false);
+  const [publishTargetVersionId, setPublishTargetVersionId] = useState<string | null>(null);
+  const [publishTargetVersionLabel, setPublishTargetVersionLabel] = useState<string>('');
+  const [publishStaleNotice, setPublishStaleNotice] = useState<string | null>(null);
   const [publishSlugInput, setPublishSlugInput] = useState<string>('');
   const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
 
@@ -486,6 +489,7 @@ export function App() {
   const homeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const discoverRef = useRef<HTMLElement | null>(null);
   const runAbortRef = useRef<AbortController | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
   const lastPreviewPaintRef = useRef<number>(0);
   const queuedPromptsRef = useRef<string[]>([]);
 
@@ -822,9 +826,11 @@ export function App() {
   };
 
   const handleStopBuild = useCallback(async () => {
-    if (activeProjectId) {
-      void stopProjectRun(activeProjectId);
-    }
+    const targetRunId = activeRunIdRef.current;
+    activeRunIdRef.current = null;
+    const stopPromise = activeProjectId
+      ? stopProjectRun(activeProjectId, targetRunId)
+      : Promise.resolve(null);
     runAbortRef.current?.abort();
     runAbortRef.current = null;
     setQueuedPrompts([]);
@@ -833,6 +839,10 @@ export function App() {
     setStreamingSrcDoc(null);
     setIsBuilding(false);
     setLiveStage(null);
+    const stopRes = await stopPromise;
+    if (stopRes?.alreadyCompleted) {
+      setToastError('该次生成在停止前已完成，已为你保留最新生效版本。');
+    }
     if (activeProjectId) {
       await new Promise((r) => setTimeout(r, 380));
       try {
@@ -946,6 +956,7 @@ export function App() {
             onEvent: (ev) => {
               if (ev.type === 'run_started') {
                 activeRunId = ev.runId;
+                activeRunIdRef.current = ev.runId;
                 setDetail((prev) =>
                   prev && prev.project.id === targetProjectId
                     ? { ...prev, messages: [...prev.messages, ev.userMessage] }
@@ -1160,6 +1171,7 @@ export function App() {
 
         if (runAbortRef.current === abortCtrl) {
           runAbortRef.current = null;
+          activeRunIdRef.current = null;
         }
         setLiveStream(null);
         setStreamingSrcDoc(null);
@@ -1438,13 +1450,36 @@ export function App() {
 
   const handlePublish = async () => {
     if (!activeProjectId) return;
+    if (!publishTargetVersionId) {
+      setToastError('缺少待发布版本信息，请先刷新并预览后再发布');
+      return;
+    }
     try {
-      const res = await publishProject(activeProjectId, publishSlugInput.trim() || undefined);
+      const res = await publishProject(
+        activeProjectId,
+        publishSlugInput.trim() || undefined,
+        publishTargetVersionId
+      );
+      setPublishStaleNotice(null);
       setDetail((prev) => (prev ? { ...prev, project: res.project } : prev));
       setProjects((prev) => prev.map((p) => (p.id === res.project.id ? res.project : p)));
       setPublishSlugInput(res.project.publishedSlug || '');
       void refreshConnectorLogs();
     } catch (err) {
+      if (
+        err instanceof ApiError &&
+        err.status === 409 &&
+        err.data?.code === 'PUBLISH_VERSION_MISMATCH'
+      ) {
+        setPublishStaleNotice(
+          '当前预览版本已更新，请先关闭弹窗重新预览最新版本，确认后再发布。'
+        );
+        try {
+          const refreshed = await fetchProjectDetail(activeProjectId);
+          setDetail(refreshed);
+          setPreviewNonce((n) => n + 1);
+        } catch {}
+      }
       setToastError(err instanceof Error ? err.message : '发布失败');
     }
   };
@@ -2218,6 +2253,15 @@ export function App() {
                     type="button"
                     className="pill-btn primary"
                     onClick={() => {
+                      const activeVerId = detail.project.activeVersionId || null;
+                      const activeVerObj =
+                        detail.versions.find((v) => v.id === activeVerId) || null;
+                      setPublishTargetVersionId(activeVerId);
+                      setPublishTargetVersionLabel(
+                        activeVerObj?.label ||
+                          (activeVerObj ? `Version ${activeVerObj.versionNum}` : '')
+                      );
+                      setPublishStaleNotice(null);
                       setPublishSlugInput(
                         detail.project.publishedSlug ||
                           `app-${detail.project.id.replace(/^proj_/, '').slice(0, 8)}`
@@ -3589,9 +3633,66 @@ export function App() {
                 <X size={14} />
               </button>
             </div>
-            <p style={{ fontSize: 13, color: 'var(--ink-55)', margin: '6px 0 14px' }}>
+            <p style={{ fontSize: 13, color: 'var(--ink-55)', margin: '6px 0 12px' }}>
               发布后将生成免登录独立访问地址，访客可直接体验完整交互与 AtomsCloud 云端持久化。
             </p>
+
+            <div
+              style={{
+                marginBottom: 12,
+                padding: '8px 12px',
+                borderRadius: 10,
+                background: 'rgba(15, 23, 42, 0.04)',
+                border: '1px solid var(--line-subtle)',
+                fontSize: 12.5,
+                color: 'var(--ink-75)',
+              }}
+            >
+              待发布版本：<strong>{publishTargetVersionLabel || '当前预览版本'}</strong>
+            </div>
+
+            {isCodeDirty && (
+              <div
+                style={{
+                  marginBottom: 12,
+                  padding: '9px 12px',
+                  borderRadius: 10,
+                  background: 'rgba(217, 119, 6, 0.1)',
+                  border: '1px solid rgba(217, 119, 6, 0.35)',
+                  fontSize: 12.5,
+                  color: '#92400e',
+                }}
+              >
+                代码编辑器存在未保存修改：本次发布仍会使用已保存的预览版本。如需发布最新改动，请先关闭弹窗并保存代码。
+              </div>
+            )}
+
+            {publishStaleNotice && (
+              <div
+                style={{
+                  marginBottom: 12,
+                  padding: '9px 12px',
+                  borderRadius: 10,
+                  background: 'rgba(220, 38, 38, 0.08)',
+                  border: '1px solid rgba(220, 38, 38, 0.3)',
+                  fontSize: 12.5,
+                  color: '#991b1b',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 8,
+                }}
+              >
+                <span>{publishStaleNotice}</span>
+                <button
+                  className="pill-btn"
+                  style={{ height: 28, fontSize: 12, flexShrink: 0 }}
+                  onClick={() => setShowPublishModal(false)}
+                >
+                  去重新预览
+                </button>
+              </div>
+            )}
 
             <div className="modal-field">
               <label>自定义短路径 Slug（小写字母、数字与连字符）</label>
@@ -3601,7 +3702,12 @@ export function App() {
                   onChange={(e) => setPublishSlugInput(e.target.value)}
                   placeholder="例如：amber-roastery"
                 />
-                <button className="pill-btn primary" style={{ height: 38 }} onClick={handlePublish}>
+                <button
+                  className="pill-btn primary"
+                  style={{ height: 38 }}
+                  disabled={Boolean(publishStaleNotice) || !publishTargetVersionId}
+                  onClick={handlePublish}
+                >
                   <Globe size={14} />
                   <span>{detail.project.publishedSlug ? '更新线上版本' : '立即发布'}</span>
                 </button>

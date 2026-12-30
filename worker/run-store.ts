@@ -221,6 +221,7 @@ export async function updateBuildRun(
     resultVersionId?: string | null;
     draftFiles?: VirtualFiles | null;
     diagnostics?: string[] | null;
+    allowFromStopped?: boolean;
   }
 ): Promise<void> {
   const sets: string[] = [];
@@ -255,10 +256,103 @@ export async function updateBuildRun(
   binds.push(new Date().toISOString());
   binds.push(runId);
 
+  const whereClause = patch.allowFromStopped
+    ? 'WHERE id = ?'
+    : "WHERE id = ? AND status != 'stopped'";
+
   await db
-    .prepare(`UPDATE build_runs SET ${sets.join(', ')} WHERE id = ?`)
+    .prepare(`UPDATE build_runs SET ${sets.join(', ')} ${whereClause}`)
     .bind(...binds)
     .run();
+}
+
+export interface StopBuildRunResult {
+  found: boolean;
+  stopped: boolean;
+  alreadyCompleted: boolean;
+  alreadyStopped: boolean;
+  runId: string | null;
+  status: BuildRunStatus | null;
+  resultVersionId: string | null;
+}
+
+export async function stopBuildRunAtomically(
+  db: D1Database,
+  projectId: string,
+  requestedRunId?: string | null
+): Promise<StopBuildRunResult> {
+  let targetRunId = requestedRunId?.trim() || null;
+  if (!targetRunId) {
+    const latestRunning = await db
+      .prepare(
+        "SELECT id FROM build_runs WHERE project_id = ? AND status = 'running' ORDER BY created_at DESC LIMIT 1"
+      )
+      .bind(projectId)
+      .first<{ id: string }>();
+    if (!latestRunning) {
+      return {
+        found: false,
+        stopped: false,
+        alreadyCompleted: false,
+        alreadyStopped: false,
+        runId: null,
+        status: null,
+        resultVersionId: null,
+      };
+    }
+    targetRunId = latestRunning.id;
+  }
+
+  const now = new Date().toISOString();
+  const upd = await db
+    .prepare(
+      `UPDATE build_runs
+       SET status = 'stopped', stage = 'stopped', error_message = 'Stopped by user', updated_at = ?
+       WHERE id = ? AND project_id = ? AND status = 'running'`
+    )
+    .bind(now, targetRunId, projectId)
+    .run();
+
+  if (Number(upd.meta?.changes ?? 0) === 1) {
+    return {
+      found: true,
+      stopped: true,
+      alreadyCompleted: false,
+      alreadyStopped: false,
+      runId: targetRunId,
+      status: 'stopped',
+      resultVersionId: null,
+    };
+  }
+
+  const existing = await db
+    .prepare(
+      'SELECT id, status, result_version_id FROM build_runs WHERE id = ? AND project_id = ? LIMIT 1'
+    )
+    .bind(targetRunId, projectId)
+    .first<{ id: string; status: BuildRunStatus; result_version_id: string | null }>();
+
+  if (!existing) {
+    return {
+      found: false,
+      stopped: false,
+      alreadyCompleted: false,
+      alreadyStopped: false,
+      runId: targetRunId,
+      status: null,
+      resultVersionId: null,
+    };
+  }
+
+  return {
+    found: true,
+    stopped: existing.status === 'stopped',
+    alreadyCompleted: existing.status === 'completed',
+    alreadyStopped: existing.status === 'stopped',
+    runId: existing.id,
+    status: existing.status,
+    resultVersionId: existing.result_version_id,
+  };
 }
 
 export async function getBuildRun(
@@ -288,10 +382,22 @@ export async function listProjectRuns(
   return (res.results || []).map(mapBuildRunRow);
 }
 
+export type VersionSwitchCommitOperation =
+  | 'save_version'
+  | 'activate_version'
+  | 'publish'
+  | 'race_adopt'
+  | 'sandbox_sync'
+  | 'build_commit'
+  | 'race_commit'
+  | 'race_survivor';
+
 export interface VersionSwitchCommitRow {
   request_id: string;
   project_id: string;
   environment: 'preview' | 'published';
+  operation: string;
+  payload_hash: string;
   commit_token: string;
   target_version_id: string;
   prev_version_id: string | null;
@@ -301,6 +407,49 @@ export interface VersionSwitchCommitRow {
   published_slug: string | null;
   status: string;
   created_at: string;
+}
+
+export interface VersionSwitchCommitScope {
+  projectId: string;
+  environment: 'preview' | 'published';
+  operation: VersionSwitchCommitOperation;
+  requestId: string;
+  payloadHash: string;
+}
+
+export type VersionSwitchCommitLookup =
+  | { status: 'none' }
+  | { status: 'matched'; row: VersionSwitchCommitRow }
+  | {
+      status: 'conflict';
+      row: VersionSwitchCommitRow;
+      reason: 'legacy_unverifiable' | 'payload_mismatch';
+    };
+
+function canonicalizeJson(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeJson);
+  }
+  if (value && typeof value === 'object') {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) {
+        sorted[key] = canonicalizeJson(v);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+export async function computeCommitPayloadHash(payload: unknown): Promise<string> {
+  const text = JSON.stringify(canonicalizeJson(payload));
+  const data = new TextEncoder().encode(text);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 export interface SandboxCleanupQueueRow {
@@ -339,8 +488,10 @@ export async function ensureAtomicCommitTables(db: D1Database): Promise<void> {
     .prepare(
       `CREATE TABLE IF NOT EXISTS version_switch_commits (
         project_id TEXT NOT NULL,
-        request_id TEXT NOT NULL,
         environment TEXT NOT NULL,
+        operation TEXT NOT NULL DEFAULT '',
+        request_id TEXT NOT NULL,
+        payload_hash TEXT NOT NULL DEFAULT '',
         commit_token TEXT NOT NULL UNIQUE,
         target_version_id TEXT NOT NULL,
         prev_version_id TEXT,
@@ -350,14 +501,65 @@ export async function ensureAtomicCommitTables(db: D1Database): Promise<void> {
         published_slug TEXT,
         status TEXT NOT NULL DEFAULT 'committed',
         created_at TEXT NOT NULL,
-        PRIMARY KEY (project_id, request_id)
+        PRIMARY KEY (project_id, environment, operation, request_id)
       )`
     )
     .run();
+  const tableInfo = await db
+    .prepare('PRAGMA table_info(version_switch_commits)')
+    .all<{ name: string }>();
+  const cols = new Set((tableInfo.results || []).map((r) => r.name));
+  if (!cols.has('operation') || !cols.has('payload_hash')) {
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS version_switch_commits_v2 (
+          project_id TEXT NOT NULL,
+          environment TEXT NOT NULL,
+          operation TEXT NOT NULL DEFAULT '',
+          request_id TEXT NOT NULL,
+          payload_hash TEXT NOT NULL DEFAULT '',
+          commit_token TEXT NOT NULL UNIQUE,
+          target_version_id TEXT NOT NULL,
+          prev_version_id TEXT,
+          target_run_id TEXT,
+          target_instance_id TEXT,
+          prev_instance_id TEXT,
+          published_slug TEXT,
+          status TEXT NOT NULL DEFAULT 'committed',
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (project_id, environment, operation, request_id)
+        )`
+      )
+      .run();
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO version_switch_commits_v2 (
+          project_id, environment, operation, request_id, payload_hash,
+          commit_token, target_version_id, prev_version_id, target_run_id,
+          target_instance_id, prev_instance_id, published_slug, status, created_at
+        )
+        SELECT
+          project_id, environment, '', request_id, '',
+          commit_token, target_version_id, prev_version_id, target_run_id,
+          target_instance_id, prev_instance_id, published_slug, status, created_at
+        FROM version_switch_commits`
+      )
+      .run();
+    await db.prepare('DROP TABLE IF EXISTS version_switch_commits').run();
+    await db
+      .prepare('ALTER TABLE version_switch_commits_v2 RENAME TO version_switch_commits')
+      .run();
+  }
   await db
     .prepare(
       `CREATE INDEX IF NOT EXISTS idx_vsc_project_env
        ON version_switch_commits(project_id, environment, created_at DESC)`
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_vsc_project_env_req
+       ON version_switch_commits(project_id, environment, request_id)`
     )
     .run();
   await db
@@ -387,18 +589,38 @@ export async function ensureAtomicCommitTables(db: D1Database): Promise<void> {
   initializedCommitDbs.add(db as unknown as object);
 }
 
-export async function getVersionSwitchCommitByRequestId(
+export async function lookupVersionSwitchCommit(
   db: D1Database,
-  projectId: string,
-  requestId: string
-): Promise<VersionSwitchCommitRow | null> {
+  scope: VersionSwitchCommitScope
+): Promise<VersionSwitchCommitLookup> {
   await ensureAtomicCommitTables(db);
-  return await db
+  const row = await db
     .prepare(
-      'SELECT * FROM version_switch_commits WHERE project_id = ? AND request_id = ? LIMIT 1'
+      `SELECT * FROM version_switch_commits
+       WHERE project_id = ? AND environment = ? AND request_id = ?
+         AND (operation = ? OR operation = '')
+       ORDER BY CASE WHEN operation = ? THEN 0 ELSE 1 END
+       LIMIT 1`
     )
-    .bind(projectId, requestId)
+    .bind(
+      scope.projectId,
+      scope.environment,
+      scope.requestId,
+      scope.operation,
+      scope.operation
+    )
     .first<VersionSwitchCommitRow>();
+
+  if (!row) {
+    return { status: 'none' };
+  }
+  if (!row.operation || !row.payload_hash || row.operation !== scope.operation) {
+    return { status: 'conflict', row, reason: 'legacy_unverifiable' };
+  }
+  if (!scope.payloadHash || row.payload_hash !== scope.payloadHash) {
+    return { status: 'conflict', row, reason: 'payload_mismatch' };
+  }
+  return { status: 'matched', row };
 }
 
 export async function isInstanceActiveInAnyEnv(
@@ -514,6 +736,8 @@ export async function recordSandboxCleanupFailure(
 
 export interface AtomicVersionCommitParams {
   requestId?: string;
+  operation?: VersionSwitchCommitOperation;
+  payloadHash?: string;
   runId?: string;
   projectId: string;
   environment?: 'preview' | 'published';
@@ -544,6 +768,9 @@ export interface AtomicVersionCommitResult {
   committed: boolean;
   deduplicated: boolean;
   conflict: boolean;
+  payloadConflict?: boolean;
+  stopped?: boolean;
+  conflictReason?: string;
   requestId: string;
   commitToken: string | null;
   versionId: string;
@@ -656,9 +883,9 @@ export async function commitVersionAtomically(
             .prepare(
               `UPDATE build_runs
                SET status = 'draft_saved', stage = 'draft_saved', result_version_id = ?, updated_at = ?
-               WHERE id = ?`
+               WHERE id = ? AND project_id = ? AND status = 'running'`
             )
-            .bind(versionId, now, params.runId)
+            .bind(versionId, now, params.runId, params.projectId)
         );
       }
 
@@ -687,6 +914,29 @@ export async function commitVersionAtomically(
       ? lastError
       : new Error('Draft version save failed after retries');
   }
+
+  const operation: VersionSwitchCommitOperation =
+    params.operation ?? (environment === 'published' ? 'publish' : 'save_version');
+  const payloadHash =
+    params.payloadHash?.trim() ||
+    (await computeCommitPayloadHash({
+      operation,
+      environment,
+      existingVersionId: params.existingVersionId ?? null,
+      promoteDraftVersionId: params.promoteDraftVersionId ?? null,
+      expectedBaseVersionId: params.expectedBaseVersionId ?? null,
+      expectedActiveVersionId: params.expectedActiveVersionId ?? null,
+      publishedSlug: params.publishedSlug ?? null,
+      label: params.label ?? null,
+      files: params.files ?? null,
+    }));
+  const commitScope: VersionSwitchCommitScope = {
+    projectId: params.projectId,
+    environment,
+    operation,
+    requestId,
+    payloadHash,
+  };
 
   // Atomic Switch / Commit path: single D1 batch gated by conditional commit_token claim
   const buildIdempotentResult = async (
@@ -720,13 +970,24 @@ export async function commitVersionAtomically(
   };
 
   // Fast-path idempotency check before attempting commit
-  const preExisting = await getVersionSwitchCommitByRequestId(
-    db,
-    params.projectId,
-    requestId
-  );
-  if (preExisting) {
-    return await buildIdempotentResult(preExisting);
+  const preLookup = await lookupVersionSwitchCommit(db, commitScope);
+  if (preLookup.status === 'matched') {
+    return await buildIdempotentResult(preLookup.row);
+  }
+  if (preLookup.status === 'conflict') {
+    return {
+      committed: false,
+      deduplicated: false,
+      conflict: true,
+      payloadConflict: true,
+      conflictReason: preLookup.reason,
+      requestId,
+      commitToken: null,
+      versionId: params.existingVersionId || params.promoteDraftVersionId || '',
+      versionNum: 0,
+      label: '',
+      conflictDetected: true,
+    };
   }
 
   const shouldSwitchActive = params.switchActive !== false && environment === 'preview';
@@ -838,12 +1099,14 @@ export async function commitVersionAtomically(
     // Statement 0: Conditional Claim Insert (single atomic precondition gatekeeper)
     const whereClauses: string[] = [
       'p.id = ?',
-      'NOT EXISTS (SELECT 1 FROM version_switch_commits c WHERE c.project_id = p.id AND c.request_id = ?)',
+      "NOT EXISTS (SELECT 1 FROM version_switch_commits c WHERE c.project_id = p.id AND c.environment = ? AND c.request_id = ? AND (c.operation = ? OR c.operation = ''))",
     ];
     const claimBinds: unknown[] = [
       requestId,
       params.projectId,
       environment,
+      operation,
+      payloadHash,
       commitToken,
       versionId,
       prevVersionId,
@@ -853,8 +1116,17 @@ export async function commitVersionAtomically(
       targetSlug,
       now,
       params.projectId,
+      environment,
       requestId,
+      operation,
     ];
+
+    if (params.runId) {
+      whereClauses.push(
+        "EXISTS (SELECT 1 FROM build_runs br WHERE br.id = ? AND br.project_id = p.id AND br.status = 'running')"
+      );
+      claimBinds.push(params.runId);
+    }
 
     if (environment === 'preview') {
       if (params.expectedBaseVersionId !== undefined) {
@@ -903,11 +1175,11 @@ export async function commitVersionAtomically(
       db
         .prepare(
           `INSERT INTO version_switch_commits (
-            request_id, project_id, environment, commit_token,
+            request_id, project_id, environment, operation, payload_hash, commit_token,
             target_version_id, prev_version_id, target_run_id, target_instance_id,
             prev_instance_id, published_slug, status, created_at
           )
-          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'committed', ?
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'committed', ?
           FROM projects p
           WHERE ${whereClauses.join(' AND ')}`
         )
@@ -1078,7 +1350,7 @@ export async function commitVersionAtomically(
           .prepare(
             `UPDATE build_runs
              SET status = 'completed', stage = 'completed', result_version_id = ?, error_message = NULL, updated_at = ?
-             WHERE id = ? AND project_id = ?
+             WHERE id = ? AND project_id = ? AND status = 'running'
                AND EXISTS (SELECT 1 FROM version_switch_commits WHERE commit_token = ?)`
           )
           .bind(versionId, now, params.runId, params.projectId, commitToken)
@@ -1125,14 +1397,55 @@ export async function commitVersionAtomically(
         };
       }
 
-      // 0 rows claimed: check if duplicate request_id or genuine 409 conflict
-      const existing = await getVersionSwitchCommitByRequestId(
-        db,
-        params.projectId,
-        requestId
-      );
-      if (existing) {
-        return await buildIdempotentResult(existing);
+      // 0 rows claimed: check if duplicate request_id, payload conflict, stopped run, or genuine 409 conflict
+      const lookup = await lookupVersionSwitchCommit(db, commitScope);
+      if (lookup.status === 'matched') {
+        return await buildIdempotentResult(lookup.row);
+      }
+      if (lookup.status === 'conflict') {
+        return {
+          committed: false,
+          deduplicated: false,
+          conflict: true,
+          payloadConflict: true,
+          conflictReason: lookup.reason,
+          requestId,
+          commitToken: null,
+          versionId,
+          versionNum,
+          label: finalLabel,
+          publishedSlug: targetSlug,
+          runRevision: null,
+          targetInstanceId: params.nextRun ? params.nextRun.instanceId : null,
+          prevInstanceId: params.prevInstanceId ?? null,
+          conflictDetected: true,
+        };
+      }
+
+      if (params.runId) {
+        const runRow = await db
+          .prepare('SELECT status FROM build_runs WHERE id = ? AND project_id = ? LIMIT 1')
+          .bind(params.runId, params.projectId)
+          .first<{ status: BuildRunStatus }>();
+        if (runRow?.status === 'stopped') {
+          return {
+            committed: false,
+            deduplicated: false,
+            conflict: true,
+            stopped: true,
+            conflictReason: 'run_stopped',
+            requestId,
+            commitToken: null,
+            versionId,
+            versionNum,
+            label: finalLabel,
+            publishedSlug: targetSlug,
+            runRevision: null,
+            targetInstanceId: params.nextRun ? params.nextRun.instanceId : null,
+            prevInstanceId: params.prevInstanceId ?? null,
+            conflictDetected: true,
+          };
+        }
       }
 
       return {
@@ -1153,19 +1466,36 @@ export async function commitVersionAtomically(
     } catch (err) {
       lastError = err;
       // Check if response was lost AFTER D1 actually committed this request_id
-      const committedAfterErr = await getVersionSwitchCommitByRequestId(
-        db,
-        params.projectId,
-        requestId
-      ).catch(() => null);
-      if (committedAfterErr) {
-        const res = await buildIdempotentResult(committedAfterErr);
+      const committedAfterErr = await lookupVersionSwitchCommit(db, commitScope).catch(
+        () => ({ status: 'none' } as const)
+      );
+      if (committedAfterErr.status === 'matched') {
+        const res = await buildIdempotentResult(committedAfterErr.row);
         // If our exact commitToken landed, this attempt won (not a duplicate replay),
         // so caller should still retire prevInstanceId and NEVER destroy targetInstanceId.
-        if (committedAfterErr.commit_token === commitToken) {
+        if (committedAfterErr.row.commit_token === commitToken) {
           res.deduplicated = false;
         }
         return res;
+      }
+      if (committedAfterErr.status === 'conflict') {
+        return {
+          committed: false,
+          deduplicated: false,
+          conflict: true,
+          payloadConflict: true,
+          conflictReason: committedAfterErr.reason,
+          requestId,
+          commitToken: null,
+          versionId,
+          versionNum,
+          label: finalLabel,
+          publishedSlug: targetSlug,
+          runRevision: null,
+          targetInstanceId: params.nextRun ? params.nextRun.instanceId : null,
+          prevInstanceId: params.prevInstanceId ?? null,
+          conflictDetected: true,
+        };
       }
       if (creatingNewVersion && isUniqueConstraintError(err) && attempt < MAX_RETRIES - 1) {
         continue;

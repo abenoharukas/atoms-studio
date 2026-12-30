@@ -27,17 +27,19 @@ import {
 } from './agents.ts';
 import {
   commitVersionAtomically,
+  computeCommitPayloadHash,
   createOrGetBuildRun,
   enqueueSandboxCleanup,
   ensureAtomicCommitTables,
   getBuildRun,
-  getVersionSwitchCommitByRequestId,
   isInstanceActiveInAnyEnv,
   listDueSandboxCleanups,
   listProjectRuns,
+  lookupVersionSwitchCommit,
   markSandboxCleanupDone,
   recordSandboxCleanupFailure,
   redactForLog,
+  stopBuildRunAtomically,
   updateBuildRun,
 } from './run-store.ts';
 import {
@@ -1178,8 +1180,8 @@ app.get('/api/projects/:id/runs/:runId', async (c) => {
   const run = await getBuildRun(c.env.DB, projectId, runId);
   if (!run) return c.json({ error: '构建任务不存在' }, 404);
   const verRow = run.resultVersionId
-    ? await c.env.DB.prepare('SELECT * FROM versions WHERE id = ?')
-        .bind(run.resultVersionId)
+    ? await c.env.DB.prepare('SELECT * FROM versions WHERE id = ? AND project_id = ?')
+        .bind(run.resultVersionId, projectId)
         .first<VersionRow>()
     : null;
   return c.json({
@@ -1191,26 +1193,74 @@ app.get('/api/projects/:id/runs/:runId', async (c) => {
 
 app.post('/api/projects/:id/stop', async (c) => {
   const projectId = c.req.param('id');
+  const body = await c.req
+    .json<{ runId?: string; workspaceId?: string }>()
+    .catch(() => ({ runId: undefined, workspaceId: undefined }));
   const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?')
     .bind(projectId)
     .first<ProjectRow>();
   if (!projectRow) return c.json({ error: '项目不存在' }, 404);
   const reqWs = getRequestWorkspaceId(
     c.req.header('x-atoms-workspace'),
-    undefined,
+    body.workspaceId,
     c.req.query('workspaceId')
   );
   if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
     return c.json({ error: '无权操作其他工作区的项目' }, 403);
   }
-  const ctrl = activeRunControllers.get(projectId);
-  if (ctrl) {
-    ctrl.abort(new Error('生成已由用户手动停止'));
-    activeRunControllers.delete(projectId);
+
+  const requestedRunId =
+    (typeof body.runId === 'string' && body.runId.trim()) ||
+    c.req.query('runId')?.trim() ||
+    null;
+
+  const stopRes = await stopBuildRunAtomically(c.env.DB, projectId, requestedRunId);
+  if (requestedRunId && !stopRes.found) {
+    return c.json(
+      {
+        ok: false,
+        stopped: false,
+        error: '构建任务不存在或不属于当前项目',
+        runId: requestedRunId,
+      },
+      404
+    );
   }
-  await revokeSandboxDataTokens(c.env.DB, `${projectId}__test`);
-  await destroyProjectSandbox(c.env, new URL(c.req.url).origin, `${projectId}__test`);
-  return c.json({ ok: true, stopped: Boolean(ctrl) });
+
+  if (stopRes.runId) {
+    const ctrl = activeRunControllers.get(stopRes.runId);
+    if (ctrl) {
+      ctrl.abort(new Error('生成已由用户手动停止'));
+      activeRunControllers.delete(stopRes.runId);
+    }
+    if (stopRes.stopped) {
+      const origin = new URL(c.req.url).origin;
+      const candInstanceId = `${projectId}__cand_${stopRes.runId.slice(-10)}`;
+      await revokeSandboxDataTokens(c.env.DB, candInstanceId);
+      await destroyProjectSandbox(c.env, origin, candInstanceId);
+
+      // Only clean shared __test sandbox if no other run is still running for this project
+      const otherRunning = await c.env.DB.prepare(
+        "SELECT 1 AS ok FROM build_runs WHERE project_id = ? AND status = 'running' LIMIT 1"
+      )
+        .bind(projectId)
+        .first<{ ok: number }>();
+      if (!otherRunning) {
+        await revokeSandboxDataTokens(c.env.DB, `${projectId}__test`);
+        await destroyProjectSandbox(c.env, origin, `${projectId}__test`);
+      }
+    }
+  }
+
+  return c.json({
+    ok: true,
+    stopped: stopRes.stopped,
+    alreadyCompleted: stopRes.alreadyCompleted,
+    alreadyStopped: stopRes.alreadyStopped,
+    runId: stopRes.runId,
+    status: stopRes.status,
+    resultVersionId: stopRes.resultVersionId,
+  });
 });
 
 // Streaming Multi-Agent Build Endpoint (SSE)
@@ -1355,7 +1405,12 @@ app.post('/api/projects/:id/runs', async (c) => {
 
   const abortController = new AbortController();
   const requestOrigin = new URL(c.req.url).origin;
-  activeRunControllers.set(projectId, abortController);
+  activeRunControllers.set(buildRun.id, abortController);
+  const isRunStopped = async (): Promise<boolean> => {
+    if (abortController.signal.aborted) return true;
+    const latestRun = await getBuildRun(c.env.DB, projectId, buildRun.id);
+    return latestRun?.status === 'stopped';
+  };
 
   let sseClosed = false;
   let pendingCodeStream = false;
@@ -1715,8 +1770,30 @@ app.post('/api/projects/:id/runs', async (c) => {
               statusAfter: 'building',
             });
 
+            if (await isRunStopped()) {
+              if (needsSbxA) {
+                await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
+                  projectId,
+                  environment: 'preview',
+                  instanceId: nextInstA,
+                  reason: 'race_stopped_before_commit',
+                });
+              }
+              await c.env.DB.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?')
+                .bind('ready', new Date().toISOString(), projectId)
+                .run();
+              return;
+            }
+
+            const raceCommitPayloadHash = await computeCommitPayloadHash({
+              operation: 'race_commit',
+              runId: buildRun.id,
+              promoteDraftVersionId: draftA.versionId,
+            });
             const committedA = await commitVersionAtomically(c.env.DB, {
               requestId: `race_commit_${buildRun.id}`,
+              operation: 'race_commit',
+              payloadHash: raceCommitPayloadHash,
               runId: buildRun.id,
               projectId,
               environment: 'preview',
@@ -1740,13 +1817,18 @@ app.post('/api/projects/:id/runs', async (c) => {
                   projectId,
                   environment: 'preview',
                   instanceId: nextInstA,
-                  reason: 'race_commit_conflict',
+                  reason: committedA.stopped
+                    ? 'race_stopped_before_commit'
+                    : 'race_commit_conflict',
                 });
               }
-              const reason = '竞赛构建期间项目版本或运行状态已变更，已保存草稿并保留当前生效版本。';
               await c.env.DB.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?')
                 .bind('ready', new Date().toISOString(), projectId)
                 .run();
+              if (committedA.stopped) {
+                return;
+              }
+              const reason = '竞赛构建期间项目版本或运行状态已变更，已保存草稿并保留当前生效版本。';
               await updateBuildRun(c.env.DB, buildRun.id, {
                 stage: 'failed',
                 status: 'draft_saved',
@@ -1946,8 +2028,29 @@ app.post('/api/projects/:id/runs', async (c) => {
               return;
             }
           }
+          if (await isRunStopped()) {
+            if (needsSbxSurv) {
+              await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
+                projectId,
+                environment: 'preview',
+                instanceId: survInstId,
+                reason: 'race_survivor_stopped',
+              });
+            }
+            await c.env.DB.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?')
+              .bind('ready', new Date().toISOString(), projectId)
+              .run();
+            return;
+          }
+          const raceSurvPayloadHash = await computeCommitPayloadHash({
+            operation: 'race_survivor',
+            runId: buildRun.id,
+            promoteDraftVersionId: survDraft.versionId,
+          });
           const committedSurvivor = await commitVersionAtomically(c.env.DB, {
             requestId: `race_surv_${buildRun.id}`,
+            operation: 'race_survivor',
+            payloadHash: raceSurvPayloadHash,
             runId: buildRun.id,
             projectId,
             environment: 'preview',
@@ -1968,13 +2071,18 @@ app.post('/api/projects/:id/runs', async (c) => {
                 projectId,
                 environment: 'preview',
                 instanceId: survInstId,
-                reason: 'race_survivor_conflict',
+                reason: committedSurvivor.stopped
+                  ? 'race_survivor_stopped'
+                  : 'race_survivor_conflict',
               });
             }
-            const reason = '并发切换冲突，已保留草稿与当前生效版本。';
             await c.env.DB.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?')
               .bind('ready', new Date().toISOString(), projectId)
               .run();
+            if (committedSurvivor.stopped) {
+              return;
+            }
+            const reason = '并发切换冲突，已保留草稿与当前生效版本。';
             await updateBuildRun(c.env.DB, buildRun.id, {
               stage: 'failed',
               status: 'draft_saved',
@@ -2428,11 +2536,42 @@ app.post('/api/projects/:id/runs', async (c) => {
           }
         }
 
+        if (await isRunStopped()) {
+          if (needsSbx) {
+            await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
+              projectId,
+              environment: 'preview',
+              instanceId: nextInstanceId,
+              reason: 'ai_stopped_before_commit',
+            });
+          }
+          await c.env.DB.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?')
+            .bind('ready', new Date().toISOString(), projectId)
+            .run();
+          return;
+        }
+
+        const buildCommitReqId = `build_commit_${buildRun.id}`;
+        const buildCommitPayloadHash = await computeCommitPayloadHash({
+          operation: 'build_commit',
+          runId: buildRun.id,
+          promoteDraftVersionId: candidateDraft.versionId,
+        });
+        const buildCommitScope = {
+          projectId,
+          environment: 'preview' as const,
+          operation: 'build_commit' as const,
+          requestId: buildCommitReqId,
+          payloadHash: buildCommitPayloadHash,
+        };
+
         // Single atomic D1 batch: promote draft + switch active_version_id + update/unbind preview run + mark build_run completed
         let committed;
         try {
           committed = await commitVersionAtomically(c.env.DB, {
-            requestId: `build_commit_${buildRun.id}`,
+            requestId: buildCommitReqId,
+            operation: 'build_commit',
+            payloadHash: buildCommitPayloadHash,
             runId: buildRun.id,
             projectId,
             environment: 'preview',
@@ -2452,12 +2591,10 @@ app.post('/api/projects/:id/runs', async (c) => {
             statusAfter: 'ready',
           });
         } catch (commitErr) {
-          const verified = await getVersionSwitchCommitByRequestId(
-            c.env.DB,
-            projectId,
-            `build_commit_${buildRun.id}`
-          ).catch(() => null);
-          if (!verified && needsSbx) {
+          const verified = await lookupVersionSwitchCommit(c.env.DB, buildCommitScope).catch(
+            () => ({ status: 'none' } as const)
+          );
+          if (verified.status !== 'matched' && needsSbx) {
             await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
               projectId,
               environment: 'preview',
@@ -2474,14 +2611,17 @@ app.post('/api/projects/:id/runs', async (c) => {
               projectId,
               environment: 'preview',
               instanceId: nextInstanceId,
-              reason: 'ai_commit_conflict',
+              reason: committed.stopped ? 'ai_stopped_before_commit' : 'ai_commit_conflict',
             });
           }
-          const reason =
-            '检测到并发版本或运行实例变更，本次修改已保留为草稿，未覆盖当前生效版本。';
           await c.env.DB.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?')
             .bind('ready', new Date().toISOString(), projectId)
             .run();
+          if (committed.stopped) {
+            return;
+          }
+          const reason =
+            '检测到并发版本或运行实例变更，本次修改已保留为草稿，未覆盖当前生效版本。';
           await updateBuildRun(c.env.DB, buildRun.id, {
             stage: 'failed',
             status: 'draft_saved',
@@ -2598,6 +2738,7 @@ app.post('/api/projects/:id/runs', async (c) => {
               status: 'stopped',
               resultVersionId: draftCommitted.versionId,
               draftFiles: safeFiles,
+              allowFromStopped: true,
             });
             await insertMessage(c.env.DB, {
               projectId,
@@ -2620,6 +2761,7 @@ app.post('/api/projects/:id/runs', async (c) => {
             await updateBuildRun(c.env.DB, buildRun.id, {
               stage: 'stopped',
               status: 'stopped',
+              allowFromStopped: true,
             });
             await insertMessage(c.env.DB, {
               projectId,
@@ -2652,8 +2794,8 @@ app.post('/api/projects/:id/runs', async (c) => {
           await sendEvent({ type: 'run_error', runId: buildRun.id, error: errMsg });
         }
       } finally {
-        if (activeRunControllers.get(projectId) === abortController) {
-          activeRunControllers.delete(projectId);
+        if (activeRunControllers.get(buildRun.id) === abortController) {
+          activeRunControllers.delete(buildRun.id);
         }
         await writeChain.catch(() => {});
         await writer.close().catch(() => {});
@@ -2702,11 +2844,34 @@ app.post('/api/projects/:id/race-adopt', async (c) => {
     c.req.header('idempotency-key'),
     body.requestId
   );
-  const existingCommit = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId);
-  if (existingCommit) {
+  const raceAdoptPayloadHash = await computeCommitPayloadHash({
+    operation: 'race_adopt',
+    versionId: body.versionId,
+    winnerSlot: body.winnerSlot ?? null,
+    messageId: body.messageId ?? null,
+  });
+  const raceAdoptCommitScope = {
+    projectId,
+    environment: 'preview' as const,
+    operation: 'race_adopt' as const,
+    requestId,
+    payloadHash: raceAdoptPayloadHash,
+  };
+  const existingRaceLookup = await lookupVersionSwitchCommit(c.env.DB, raceAdoptCommitScope);
+  if (existingRaceLookup.status === 'conflict') {
+    return c.json(
+      {
+        error: '重复请求 ID 对应的采纳参数不一致或旧记录不可复用，请使用新的请求 ID 重试',
+        code: 'IDEMPOTENCY_PAYLOAD_CONFLICT',
+        reason: existingRaceLookup.reason,
+      },
+      409
+    );
+  }
+  if (existingRaceLookup.status === 'matched') {
     const [uProj, uVer, uMsg] = await Promise.all([
       c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>(),
-      c.env.DB.prepare('SELECT * FROM versions WHERE id = ? AND project_id = ?').bind(existingCommit.target_version_id, projectId).first<VersionRow>(),
+      c.env.DB.prepare('SELECT * FROM versions WHERE id = ? AND project_id = ?').bind(existingRaceLookup.row.target_version_id, projectId).first<VersionRow>(),
       body.messageId
         ? c.env.DB.prepare('SELECT * FROM messages WHERE id = ? AND project_id = ?').bind(body.messageId, projectId).first<MessageRow>()
         : Promise.resolve(null),
@@ -2791,6 +2956,8 @@ app.post('/api/projects/:id/race-adopt', async (c) => {
   try {
     committed = await commitVersionAtomically(c.env.DB, {
       requestId,
+      operation: 'race_adopt',
+      payloadHash: raceAdoptPayloadHash,
       projectId,
       environment: 'preview',
       existingVersionId: adoptedVer.id,
@@ -2802,8 +2969,10 @@ app.post('/api/projects/:id/race-adopt', async (c) => {
       raceAdoptMessage,
     });
   } catch (err) {
-    const verified = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId).catch(() => null);
-    if (!verified && needsSandbox) {
+    const verified = await lookupVersionSwitchCommit(c.env.DB, raceAdoptCommitScope).catch(
+      () => ({ status: 'none' } as const)
+    );
+    if (verified.status !== 'matched' && needsSandbox) {
       await retireSandboxInstanceSafely(c.env.DB, c.env, reqOrigin, {
         projectId,
         environment: 'preview',
@@ -2823,7 +2992,15 @@ app.post('/api/projects/:id/race-adopt', async (c) => {
         reason: 'race_adopt_conflict',
       });
     }
-    return c.json({ error: '检测到并发版本或运行切换冲突，已保留当前生效版本' }, 409);
+    return c.json(
+      {
+        error: committed.payloadConflict
+          ? '重复请求 ID 对应的采纳参数不一致或旧记录不可复用，请使用新的请求 ID 重试'
+          : '检测到并发版本或运行切换冲突，已保留当前生效版本',
+        ...(committed.payloadConflict ? { code: 'IDEMPOTENCY_PAYLOAD_CONFLICT' } : {}),
+      },
+      409
+    );
   }
 
   if (committed.deduplicated) {
@@ -2887,10 +3064,33 @@ app.post('/api/projects/:id/versions', async (c) => {
     c.req.header('idempotency-key'),
     body.requestId
   );
-  const existingCommit = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId);
-  if (existingCommit) {
+  const savePayloadHash = await computeCommitPayloadHash({
+    operation: 'save_version',
+    label: body.label || '代码编辑器手动保存',
+    files: body.files,
+    expectedBaseVersionId: body.expectedBaseVersionId ?? null,
+  });
+  const saveCommitScope = {
+    projectId,
+    environment: 'preview' as const,
+    operation: 'save_version' as const,
+    requestId,
+    payloadHash: savePayloadHash,
+  };
+  const existingSaveLookup = await lookupVersionSwitchCommit(c.env.DB, saveCommitScope);
+  if (existingSaveLookup.status === 'conflict') {
+    return c.json(
+      {
+        error: '重复请求 ID 对应的保存内容不一致或旧记录不可复用，请使用新的请求 ID 重试',
+        code: 'IDEMPOTENCY_PAYLOAD_CONFLICT',
+        reason: existingSaveLookup.reason,
+      },
+      409
+    );
+  }
+  if (existingSaveLookup.status === 'matched') {
     const [verRow, updatedProj] = await Promise.all([
-      c.env.DB.prepare('SELECT * FROM versions WHERE id = ? AND project_id = ?').bind(existingCommit.target_version_id, projectId).first<VersionRow>(),
+      c.env.DB.prepare('SELECT * FROM versions WHERE id = ? AND project_id = ?').bind(existingSaveLookup.row.target_version_id, projectId).first<VersionRow>(),
       c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>(),
     ]);
     return c.json({
@@ -3008,6 +3208,8 @@ app.post('/api/projects/:id/versions', async (c) => {
   try {
     committed = await commitVersionAtomically(c.env.DB, {
       requestId,
+      operation: 'save_version',
+      payloadHash: savePayloadHash,
       projectId,
       environment: 'preview',
       expectedBaseVersionId: expectedBase,
@@ -3033,8 +3235,10 @@ app.post('/api/projects/:id/versions', async (c) => {
       statusAfter: 'ready',
     });
   } catch (err) {
-    const verified = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId).catch(() => null);
-    if (!verified && needsSandbox) {
+    const verified = await lookupVersionSwitchCommit(c.env.DB, saveCommitScope).catch(
+      () => ({ status: 'none' } as const)
+    );
+    if (verified.status !== 'matched' && needsSandbox) {
       await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
         projectId,
         environment: 'preview',
@@ -3059,7 +3263,10 @@ app.post('/api/projects/:id/versions', async (c) => {
       .first<{ active_version_id: string | null }>();
     return c.json(
       {
-        error: '检测到并发版本或运行切换冲突：已回收本次候选并保留当前生效版本',
+        error: committed.payloadConflict
+          ? '重复请求 ID 对应的保存内容不一致或旧记录不可复用，请使用新的请求 ID 重试'
+          : '检测到并发版本或运行切换冲突：已回收本次候选并保留当前生效版本',
+        ...(committed.payloadConflict ? { code: 'IDEMPOTENCY_PAYLOAD_CONFLICT' } : {}),
         currentActiveVersionId: latestProj?.active_version_id ?? null,
       },
       409
@@ -3090,7 +3297,7 @@ app.post('/api/projects/:id/versions', async (c) => {
   void drainPendingSandboxCleanups(c.env.DB, c.env, requestOrigin);
 
   const [verRow, updatedProj] = await Promise.all([
-    c.env.DB.prepare('SELECT * FROM versions WHERE id = ?').bind(committed.versionId).first<VersionRow>(),
+    c.env.DB.prepare('SELECT * FROM versions WHERE id = ? AND project_id = ?').bind(committed.versionId, projectId).first<VersionRow>(),
     c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>(),
   ]);
 
@@ -3130,11 +3337,32 @@ app.post('/api/projects/:id/activate-version', async (c) => {
     c.req.header('idempotency-key'),
     bodyReqId
   );
-  const existingCommit = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId);
-  if (existingCommit) {
+  const activatePayloadHash = await computeCommitPayloadHash({
+    operation: 'activate_version',
+    versionId,
+  });
+  const activateCommitScope = {
+    projectId,
+    environment: 'preview' as const,
+    operation: 'activate_version' as const,
+    requestId,
+    payloadHash: activatePayloadHash,
+  };
+  const existingLookup = await lookupVersionSwitchCommit(c.env.DB, activateCommitScope);
+  if (existingLookup.status === 'conflict') {
+    return c.json(
+      {
+        error: '重复请求 ID 对应的版本切换参数不一致或旧记录不可复用，请使用新的请求 ID 重试',
+        code: 'IDEMPOTENCY_PAYLOAD_CONFLICT',
+        reason: existingLookup.reason,
+      },
+      409
+    );
+  }
+  if (existingLookup.status === 'matched') {
     const [uProj, uVer] = await Promise.all([
       c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>(),
-      c.env.DB.prepare('SELECT * FROM versions WHERE id = ? AND project_id = ?').bind(existingCommit.target_version_id, projectId).first<VersionRow>(),
+      c.env.DB.prepare('SELECT * FROM versions WHERE id = ? AND project_id = ?').bind(existingLookup.row.target_version_id, projectId).first<VersionRow>(),
     ]);
     return c.json({
       project: mapProject(uProj!),
@@ -3206,6 +3434,8 @@ app.post('/api/projects/:id/activate-version', async (c) => {
   try {
     committed = await commitVersionAtomically(c.env.DB, {
       requestId,
+      operation: 'activate_version',
+      payloadHash: activatePayloadHash,
       projectId,
       environment: 'preview',
       existingVersionId: activatedVer.id,
@@ -3216,8 +3446,10 @@ app.post('/api/projects/:id/activate-version', async (c) => {
       switchActive: true,
     });
   } catch (err) {
-    const verified = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId).catch(() => null);
-    if (!verified && needsSandbox) {
+    const verified = await lookupVersionSwitchCommit(c.env.DB, activateCommitScope).catch(
+      () => ({ status: 'none' } as const)
+    );
+    if (verified.status !== 'matched' && needsSandbox) {
       await retireSandboxInstanceSafely(c.env.DB, c.env, reqOrigin, {
         projectId,
         environment: 'preview',
@@ -3238,7 +3470,12 @@ app.post('/api/projects/:id/activate-version', async (c) => {
       });
     }
     return c.json(
-      { error: '检测到并发版本或运行实例切换冲突，已保留当前生效版本' },
+      {
+        error: committed.payloadConflict
+          ? '重复请求 ID 对应的版本切换参数不一致或旧记录不可复用，请使用新的请求 ID 重试'
+          : '检测到并发版本或运行实例切换冲突，已保留当前生效版本',
+        ...(committed.payloadConflict ? { code: 'IDEMPOTENCY_PAYLOAD_CONFLICT' } : {}),
+      },
       409
     );
   }
@@ -3274,8 +3511,18 @@ app.post('/api/projects/:id/activate-version', async (c) => {
 app.post('/api/projects/:id/publish', async (c) => {
   const projectId = c.req.param('id');
   const body = await c.req
-    .json<{ slug?: string; workspaceId?: string; requestId?: string }>()
-    .catch(() => ({ slug: undefined, workspaceId: undefined, requestId: undefined }));
+    .json<{
+      slug?: string;
+      workspaceId?: string;
+      requestId?: string;
+      expectedVersionId?: string;
+    }>()
+    .catch(() => ({
+      slug: undefined,
+      workspaceId: undefined,
+      requestId: undefined,
+      expectedVersionId: undefined,
+    }));
 
   const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
   if (!projectRow || !projectRow.active_version_id) {
@@ -3290,15 +3537,49 @@ app.post('/api/projects/:id/publish', async (c) => {
     return c.json({ error: '无权发布其他工作区的项目' }, 403);
   }
 
+  const expectedVersionId =
+    typeof body.expectedVersionId === 'string' ? body.expectedVersionId.trim() : '';
+  if (!expectedVersionId) {
+    return c.json(
+      {
+        error: '缺少待发布版本确认（expectedVersionId），请刷新并确认预览版本后重试',
+        code: 'EXPECTED_VERSION_REQUIRED',
+      },
+      400
+    );
+  }
+
   const requestId = resolveRequestId(
     c.req.header('x-request-id'),
     c.req.header('idempotency-key'),
     body.requestId
   );
-  const existingCommit = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId);
-  if (existingCommit) {
+  const publishPayloadHash = await computeCommitPayloadHash({
+    operation: 'publish',
+    expectedVersionId,
+    slug: body.slug?.trim() || null,
+  });
+  const publishCommitScope = {
+    projectId,
+    environment: 'published' as const,
+    operation: 'publish' as const,
+    requestId,
+    payloadHash: publishPayloadHash,
+  };
+  const existingLookup = await lookupVersionSwitchCommit(c.env.DB, publishCommitScope);
+  if (existingLookup.status === 'conflict') {
+    return c.json(
+      {
+        error: '重复请求 ID 对应的发布参数不一致或旧记录不可复用，请使用新的请求 ID 重试',
+        code: 'IDEMPOTENCY_PAYLOAD_CONFLICT',
+        reason: existingLookup.reason,
+      },
+      409
+    );
+  }
+  if (existingLookup.status === 'matched') {
     const updated = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
-    const existingSlug = existingCommit.published_slug || updated?.published_slug || '';
+    const existingSlug = existingLookup.row.published_slug || updated?.published_slug || '';
     return c.json({
       project: mapProject(updated!),
       publishedUrl: `/app/${existingSlug}`,
@@ -3306,10 +3587,22 @@ app.post('/api/projects/:id/publish', async (c) => {
     });
   }
 
+  if (projectRow.active_version_id !== expectedVersionId) {
+    return c.json(
+      {
+        error: '当前预览版本已更新，请重新预览确认后再发布',
+        code: 'PUBLISH_VERSION_MISMATCH',
+        expectedVersionId,
+        currentActiveVersionId: projectRow.active_version_id,
+      },
+      409
+    );
+  }
+
   // Published data scope is strictly isolated from preview: first publish starts empty,
   // re-publish preserves existing published data, and failed publish never mutates published data.
   const activeVerRow = await c.env.DB.prepare('SELECT * FROM versions WHERE id = ? AND project_id = ?')
-    .bind(projectRow.active_version_id, projectId)
+    .bind(expectedVersionId, projectId)
     .first<VersionRow>();
   if (!activeVerRow) {
     return c.json({ error: '当前生效版本不存在' }, 404);
@@ -3401,19 +3694,23 @@ app.post('/api/projects/:id/publish', async (c) => {
   try {
     committed = await commitVersionAtomically(c.env.DB, {
       requestId,
+      operation: 'publish',
+      payloadHash: publishPayloadHash,
       projectId,
       environment: 'published',
       existingVersionId: activeVer.id,
       expectedBaseVersionId: projectRow.published_version_id,
-      expectedActiveVersionId: projectRow.active_version_id,
+      expectedActiveVersionId: expectedVersionId,
       expectedRunRevision: prevPubRun ? prevPubRun.revision : null,
       nextRun: needsSandbox ? { runId: nextPubRunId, instanceId: nextPubInstanceId } : null,
       prevInstanceId: prevPubRun?.instance_id ?? null,
       publishedSlug: slug,
     });
   } catch (err) {
-    const verified = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId).catch(() => null);
-    if (!verified && needsSandbox) {
+    const verified = await lookupVersionSwitchCommit(c.env.DB, publishCommitScope).catch(
+      () => ({ status: 'none' } as const)
+    );
+    if (verified.status !== 'matched' && needsSandbox) {
       await retireSandboxInstanceSafely(c.env.DB, c.env, origin, {
         projectId,
         environment: 'published',
@@ -3433,8 +3730,24 @@ app.post('/api/projects/:id/publish', async (c) => {
         reason: 'publish_conflict',
       });
     }
+    const latestProj = await c.env.DB.prepare('SELECT active_version_id FROM projects WHERE id = ?')
+      .bind(projectId)
+      .first<{ active_version_id: string | null }>();
     return c.json(
-      { error: '检测到并发发布、版本或链接冲突，已保留上一个发布版本与链接' },
+      {
+        error: committed.payloadConflict
+          ? '重复请求 ID 对应的发布参数不一致或旧记录不可复用，请使用新的请求 ID 重试'
+          : '检测到并发发布、版本或链接冲突，已保留上一个发布版本与链接',
+        ...(committed.payloadConflict
+          ? { code: 'IDEMPOTENCY_PAYLOAD_CONFLICT' }
+          : latestProj?.active_version_id !== expectedVersionId
+            ? {
+                code: 'PUBLISH_VERSION_MISMATCH',
+                expectedVersionId,
+                currentActiveVersionId: latestProj?.active_version_id ?? null,
+              }
+            : {}),
+      },
       409
     );
   }
@@ -4325,7 +4638,36 @@ app.post('/api/projects/:id/sandbox/sync', async (c) => {
     c.req.header('idempotency-key'),
     undefined
   );
+  const syncPayloadHash = await computeCommitPayloadHash({
+    operation: 'sandbox_sync',
+    versionId: version.id,
+  });
+  const syncCommitScope = {
+    projectId,
+    environment: 'preview' as const,
+    operation: 'sandbox_sync' as const,
+    requestId,
+    payloadHash: syncPayloadHash,
+  };
   const origin = new URL(c.req.url).origin;
+  const existingSyncLookup = await lookupVersionSwitchCommit(c.env.DB, syncCommitScope);
+  if (existingSyncLookup.status === 'conflict') {
+    return c.json(
+      {
+        ok: false,
+        error: '重复请求 ID 对应的同步参数不一致或旧记录不可复用，请使用新的请求 ID 重试',
+        code: 'IDEMPOTENCY_PAYLOAD_CONFLICT',
+        reason: existingSyncLookup.reason,
+      },
+      409
+    );
+  }
+  if (existingSyncLookup.status === 'matched') {
+    const activeInstance = await resolveLiveInstanceId(c.env.DB, projectId, 'preview');
+    const status = await getProjectSandboxStatus(c.env, origin, activeInstance, version.files);
+    return c.json({ ok: true, deduplicated: true, sandbox: status });
+  }
+
   const prevRun = await getActiveRunRecord(c.env.DB, projectId, 'preview');
   const nextRunId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
   const nextInstanceId = `${projectId}__run_${nextRunId}`;
@@ -4376,6 +4718,8 @@ app.post('/api/projects/:id/sandbox/sync', async (c) => {
   try {
     committed = await commitVersionAtomically(c.env.DB, {
       requestId,
+      operation: 'sandbox_sync',
+      payloadHash: syncPayloadHash,
       projectId,
       environment: 'preview',
       existingVersionId: version.id,
@@ -4386,8 +4730,10 @@ app.post('/api/projects/:id/sandbox/sync', async (c) => {
       switchActive: version.id !== projectRow.active_version_id,
     });
   } catch (err) {
-    const verified = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId).catch(() => null);
-    if (!verified) {
+    const verified = await lookupVersionSwitchCommit(c.env.DB, syncCommitScope).catch(
+      () => ({ status: 'none' } as const)
+    );
+    if (verified.status !== 'matched') {
       await retireSandboxInstanceSafely(c.env.DB, c.env, origin, {
         projectId,
         environment: 'preview',
@@ -4411,7 +4757,10 @@ app.post('/api/projects/:id/sandbox/sync', async (c) => {
       {
         ...syncRes,
         ok: false,
-        error: '检测到并发版本或运行实例切换冲突，已回收本次候选并保留当前运行实例',
+        error: committed.payloadConflict
+          ? '重复请求 ID 对应的同步参数不一致或旧记录不可复用，请使用新的请求 ID 重试'
+          : '检测到并发版本或运行实例切换冲突，已回收本次候选并保留当前运行实例',
+        ...(committed.payloadConflict ? { code: 'IDEMPOTENCY_PAYLOAD_CONFLICT' } : {}),
         sandbox: status,
       },
       409

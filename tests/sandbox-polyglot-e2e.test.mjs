@@ -826,7 +826,10 @@ async function main() {
       const pubRes = await fetch(`${workerUrl}/api/projects/${projVue.id}/publish`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Atoms-Workspace': WORKSPACE_A },
-        body: JSON.stringify({ slug: `vue-pub-${Date.now().toString(36)}` }),
+        body: JSON.stringify({
+          slug: `vue-pub-${Date.now().toString(36)}`,
+          expectedVersionId: v1Data.version.id,
+        }),
       });
       assert.equal(pubRes.status, 200, `Publish Vue V1 failed: ${await pubRes.clone().text()}`);
       const pubData = await pubRes.json();
@@ -1315,7 +1318,10 @@ http.createServer((req, res) => {
       const wdPub = await fetch(`${workerUrl}/api/projects/${projWorkdir.id}/publish`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Atoms-Workspace': WORKSPACE_A },
-        body: JSON.stringify({ slug: `app-wd-${Date.now().toString(36)}` }),
+        body: JSON.stringify({
+          slug: `app-wd-${Date.now().toString(36)}`,
+          expectedVersionId: wdData.version.id,
+        }),
       });
       assert.equal(wdPub.status, 200, `workdir=app publish failed: ${await wdPub.clone().text()}`);
       const wdPubData = await wdPub.json();

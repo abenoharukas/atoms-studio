@@ -185,16 +185,25 @@ export async function saveManualVersion(
 
 export async function publishProject(
   projectId: string,
-  slug?: string
+  slug?: string,
+  expectedVersionId?: string | null
 ): Promise<{ project: ProjectSummary; publishedUrl: string }> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/publish`, {
     method: 'POST',
     headers: wsHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ slug, workspaceId: getWorkspaceId() }),
+    body: JSON.stringify({
+      slug,
+      expectedVersionId: expectedVersionId || undefined,
+      workspaceId: getWorkspaceId(),
+    }),
   });
   if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || '发布失败');
+    const err = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    throw new ApiError(
+      typeof err.error === 'string' ? err.error : '发布失败',
+      res.status,
+      err
+    );
   }
   return (await res.json()) as { project: ProjectSummary; publishedUrl: string };
 }
@@ -453,13 +462,34 @@ export async function adoptRaceWinner(
   };
 }
 
-export async function stopProjectRun(projectId: string): Promise<void> {
+export interface StopProjectRunResponse {
+  ok: boolean;
+  stopped: boolean;
+  alreadyCompleted?: boolean;
+  alreadyStopped?: boolean;
+  runId?: string | null;
+  status?: string | null;
+  resultVersionId?: string | null;
+}
+
+export async function stopProjectRun(
+  projectId: string,
+  runId?: string | null
+): Promise<StopProjectRunResponse | null> {
   try {
-    await fetch(`/api/projects/${encodeURIComponent(projectId)}/stop`, {
+    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/stop`, {
       method: 'POST',
-      headers: wsHeaders(),
+      headers: wsHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        runId: runId || undefined,
+        workspaceId: getWorkspaceId(),
+      }),
     });
-  } catch {}
+    if (!res.ok) return null;
+    return (await res.json()) as StopProjectRunResponse;
+  } catch {
+    return null;
+  }
 }
 
 export interface StreamRunSummary {
