@@ -1,5 +1,12 @@
+import { parse as parseJsAst } from 'acorn';
 import type { DomContractItem, VerificationTierStatus, VirtualFiles } from '../src/types.ts';
 import { compileVirtualProject, normalizeVirtualPath } from './compiler.ts';
+import {
+  detectBackendEntryFile,
+  hasCompiledFrontendFiles,
+  isBackendFilePath,
+  stripBackendFiles,
+} from './sandbox-client.ts';
 
 export interface VerificationMetrics {
   jsSyntaxOk: boolean;
@@ -330,7 +337,248 @@ export function verifyGeneratedApp(
     const normPath = normalizeVirtualPath(rawPath);
     if (!normPath) continue;
     sanitizedFiles[normPath] =
-      normPath === 'index.html' ? sanitizeHtmlAttributes(content || '') : (content ?? '');
+      normPath === 'index.html' || normPath === 'public/index.html'
+        ? sanitizeHtmlAttributes(content || '')
+        : (content ?? '');
+  }
+
+  const backendEntry = detectBackendEntryFile(sanitizedFiles);
+  if (backendEntry) {
+    const blockingErrors: string[] = [];
+    const warnings: string[] = [];
+    const serverCode = sanitizedFiles[backendEntry] || '';
+    const rawHtml = sanitizedFiles['public/index.html'] || sanitizedFiles['index.html'] || '';
+
+    for (const [name, content] of Object.entries(sanitizedFiles)) {
+      for (const pat of TRUNCATION_PATTERNS) {
+        if (pat.test(content)) {
+          blockingErrors.push(`${name} 检测到未完成的省略占位符注释，禁止省略任何代码片段。`);
+          break;
+        }
+      }
+    }
+
+    let jsSyntaxOk = true;
+    try {
+      parseJsAst(serverCode, { ecmaVersion: 'latest', sourceType: 'module' });
+    } catch (err) {
+      jsSyntaxOk = false;
+      blockingErrors.push(
+        `后端入口 ${backendEntry} 语法错误: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+
+    if (!/\bPORT\b/.test(serverCode)) {
+      blockingErrors.push(`${backendEntry} 必须读取 process.env.PORT 启动 HTTP 服务监听。`);
+    }
+    if (!/\/health/.test(serverCode)) {
+      blockingErrors.push(`${backendEntry} 必须提供 GET /health 健康检查接口返回 HTTP 200。`);
+    }
+
+    // Syntax check any additional server/*.mjs files
+    for (const [name, content] of Object.entries(sanitizedFiles)) {
+      if (name === backendEntry) continue;
+      if (isBackendFilePath(name) && /\.(?:mjs|cjs|js)$/i.test(name)) {
+        try {
+          parseJsAst(content, { ecmaVersion: 'latest', sourceType: 'module' });
+        } catch (err) {
+          jsSyntaxOk = false;
+          blockingErrors.push(
+            `后端模块 ${name} 语法错误: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+    }
+
+    // Split compile: when frontend uses React/TSX or root index.html, reuse compileVirtualProject on frontend-only files!
+    if (hasCompiledFrontendFiles(sanitizedFiles)) {
+      const frontendOnly = stripBackendFiles(sanitizedFiles);
+      const feCompile = compileVirtualProject(frontendOnly);
+      if (!feCompile.ok) {
+        jsSyntaxOk = false;
+        for (const err of feCompile.errors) {
+          blockingErrors.push(err);
+        }
+      }
+      for (const w of feCompile.warnings) {
+        warnings.push(w);
+      }
+
+      let allCssBalanced = true;
+      for (const [name, content] of Object.entries(frontendOnly)) {
+        if (!name.toLowerCase().endsWith('.css')) continue;
+        const cssCheck = checkCssBalance(content);
+        if (!cssCheck.ok) {
+          allCssBalanced = false;
+          blockingErrors.push(`${name} 花括号未闭合 (差值 ${cssCheck.delta})。`);
+        }
+      }
+
+      const feHtml = frontendOnly['index.html'] || '';
+      const feCodeSources = Object.entries(frontendOnly)
+        .filter(([n]) => /\.(?:tsx|ts|jsx|mjs|js)$/i.test(n) && !n.endsWith('.d.ts'))
+        .map(([, c]) => c);
+      const combinedFe = feCodeSources.join('\n');
+      const interactiveControls = countInteractiveControls(feHtml, combinedFe);
+      const hasEventBinding =
+        /addEventListener\s*\(|\.onclick\s*=|\.onsubmit\s*=|onclick=["']|\bon(?:Click|Change|Submit|Input|KeyDown|KeyUp)\s*=\s*\{/i.test(
+          combinedFe + '\n' + feHtml
+        );
+      if (interactiveControls === 0 || !hasEventBinding) {
+        blockingErrors.push('全栈前端页面缺少可交互控件或事件绑定逻辑。');
+      }
+
+      const passed = blockingErrors.length === 0;
+      const compilePassed = jsSyntaxOk && feCompile.ok && allCssBalanced;
+      const tiers: VerificationTierStatus = {
+        compile: compilePassed ? 'pass' : 'fail',
+        boot: 'unverified',
+        interactive: 'unverified',
+        backend: 'unverified',
+        details: [
+          `compile: ${compilePassed ? 'pass' : 'fail'} (${feCompile.usesReact ? 'React/TSX frontend' : feCompile.mode} + Node backend ${backendEntry})`,
+          'backend: pending sandbox node --check + /health boot check',
+          'boot: unverified',
+          'interactive: unverified',
+        ],
+      };
+
+      return {
+        passed,
+        blockingErrors,
+        warnings,
+        summaryBadges: [
+          feCompile.usesReact ? 'React + Node Backend' : 'Frontend + Node Backend',
+          jsSyntaxOk ? 'AST OK' : 'SYNTAX FAIL',
+          allCssBalanced ? 'CSS OK' : 'CSS FAIL',
+          `${interactiveControls} controls`,
+        ],
+        sanitizedFiles,
+        metrics: {
+          jsSyntaxOk: jsSyntaxOk && feCompile.ok,
+          cssBalanced: allCssBalanced,
+          interactiveControls,
+          declaredDomIds: extractDeclaredIds([feHtml, ...feCodeSources]).size,
+          matchedDomIds: 0,
+          totalQueriedDomIds: 0,
+          unguardedMissingIds: [],
+          missingContractIds: [],
+          unwiredButtons: [],
+          atomsCloudBound: false,
+          usesReact: feCompile.usesReact,
+          moduleCount: Object.keys(sanitizedFiles).length,
+        },
+        tiers,
+      };
+    }
+
+    if (rawHtml.trim().length < 45) {
+      blockingErrors.push('全栈项目缺少有效前端页面（public/index.html 或 index.html）。');
+    }
+
+    let allCssBalanced = true;
+    for (const [name, content] of Object.entries(sanitizedFiles)) {
+      if (!name.toLowerCase().endsWith('.css')) continue;
+      const cssCheck = checkCssBalance(content);
+      if (!cssCheck.ok) {
+        allCssBalanced = false;
+        blockingErrors.push(`${name} 花括号未闭合 (差值 ${cssCheck.delta})。`);
+      }
+    }
+
+    // Syntax check any public/*.js frontend scripts too
+    const frontendScripts: string[] = [];
+    for (const [name, content] of Object.entries(sanitizedFiles)) {
+      if (name === backendEntry) continue;
+      if (/^public\/.*\.(?:mjs|js)$/i.test(name) || name === 'app.js') {
+        frontendScripts.push(content);
+        try {
+          parseJsAst(content, {
+            ecmaVersion: 'latest',
+            sourceType: /\b(?:import|export)\b/.test(content) ? 'module' : 'script',
+          });
+        } catch (err) {
+          jsSyntaxOk = false;
+          blockingErrors.push(
+            `前端脚本 ${name} 语法错误: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+    }
+
+    // Also parse inline <script> inside public/index.html if present
+    const inlineScriptMatches = Array.from(
+      rawHtml.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi)
+    );
+    for (const m of inlineScriptMatches) {
+      const code = (m[1] || '').trim();
+      if (!code) continue;
+      frontendScripts.push(code);
+      try {
+        parseJsAst(code, {
+          ecmaVersion: 'latest',
+          sourceType: /\b(?:import|export)\b/.test(code) ? 'module' : 'script',
+        });
+      } catch (err) {
+        jsSyntaxOk = false;
+        blockingErrors.push(
+          `前端内联脚本语法错误: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
+    const combinedFrontend = frontendScripts.join('\n');
+    const interactiveControls = countInteractiveControls(rawHtml, combinedFrontend);
+    const hasEventBinding =
+      /addEventListener\s*\(|\.onclick\s*=|\.onsubmit\s*=|onclick=["']|onsubmit=["']/i.test(
+        combinedFrontend + '\n' + rawHtml
+      );
+    if (interactiveControls === 0 || !hasEventBinding) {
+      blockingErrors.push('全栈前端页面缺少可交互控件或事件绑定逻辑。');
+    }
+
+    const passed = blockingErrors.length === 0;
+    const compilePassed = jsSyntaxOk && allCssBalanced;
+    const tiers: VerificationTierStatus = {
+      compile: compilePassed ? 'pass' : 'fail',
+      boot: 'unverified',
+      interactive: 'unverified',
+      backend: 'unverified',
+      details: [
+        `compile: ${compilePassed ? 'pass' : 'fail'} (Node ESM backend: ${backendEntry})`,
+        'backend: pending sandbox node --check + /health boot check',
+        'boot: unverified',
+        'interactive: unverified',
+      ],
+    };
+
+    return {
+      passed,
+      blockingErrors,
+      warnings,
+      summaryBadges: [
+        jsSyntaxOk ? 'Node Backend OK' : 'BACKEND FAIL',
+        allCssBalanced ? 'CSS OK' : 'CSS FAIL',
+        `${interactiveControls} controls`,
+        'Sandbox API',
+      ],
+      sanitizedFiles,
+      metrics: {
+        jsSyntaxOk,
+        cssBalanced: allCssBalanced,
+        interactiveControls,
+        declaredDomIds: extractDeclaredIds([rawHtml]).size,
+        matchedDomIds: 0,
+        totalQueriedDomIds: 0,
+        unguardedMissingIds: [],
+        missingContractIds: [],
+        unwiredButtons: [],
+        atomsCloudBound: false,
+        usesReact: false,
+        moduleCount: Object.keys(sanitizedFiles).length,
+      },
+      tiers,
+    };
   }
 
   const compileRes = compileVirtualProject(sanitizedFiles);

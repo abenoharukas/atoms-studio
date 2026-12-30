@@ -5,7 +5,11 @@ import fsp from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const NET_GUARD_PATH = path.resolve(__dirname, 'net-guard.mjs');
+const MACOS_SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 const DEFAULT_BASE_DIR = '/tmp/atoms-sandboxes';
 const DEFAULT_MAX_LOG_BYTES = 64 * 1024;
 const DEFAULT_MEMORY_LIMIT_MB = 128;
@@ -22,14 +26,104 @@ function sanitizeProjectId(projectId) {
   return cleaned || 'project';
 }
 
-function buildSanitizedEnv(sandbox, port = 0) {
-  return {
+function extractPortFromUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') return null;
+    const p = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+    return Number.isInteger(p) && p > 0 ? p : null;
+  } catch {
+    return null;
+  }
+}
+
+function escapeSeatbeltString(val) {
+  return String(val).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function buildMacOsSeatbeltProfile({
+  sandboxRootDir,
+  sandboxDataDir,
+  baseDir,
+  listenPort,
+  allowedOutboundPorts = [],
+  nodeExecPath = process.execPath,
+  netGuardPath = NET_GUARD_PATH,
+}) {
+  const realBaseDir = fs.existsSync(baseDir) ? fs.realpathSync(baseDir) : baseDir;
+  const realNodeExec = fs.existsSync(nodeExecPath) ? fs.realpathSync(nodeExecPath) : nodeExecPath;
+  const nodeInstallDir = path.dirname(path.dirname(realNodeExec));
+  const realNetGuard = fs.existsSync(netGuardPath) ? fs.realpathSync(netGuardPath) : netGuardPath;
+
+  const lines = [
+    '(version 1)',
+    '(allow default)',
+    // Deny all writes globally, then allow only this project's dataDir and /dev/null
+    '(deny file-write*)',
+    '(allow file-write* (literal "/dev/null"))',
+    `(allow file-write* (subpath "${escapeSeatbeltString(sandboxDataDir)}"))`,
+    // Deny reading host user directories (secrets, .dev.vars, ssh keys, workbench config)
+    '(deny file-read* (subpath "/Users"))',
+    `(allow file-read* (subpath "${escapeSeatbeltString(nodeInstallDir)}"))`,
+    `(allow file-read* (literal "${escapeSeatbeltString(realNetGuard)}"))`,
+    // Allow metadata traversal only so realpath/stat on parent dirs of node/guard works without exposing file contents
+    '(allow file-read-metadata (subpath "/Users"))',
+    // Deny reading other projects' sandboxes; allow only metadata lstat on baseDir and full read inside this project's rootDir
+    `(deny file-read* (subpath "${escapeSeatbeltString(realBaseDir)}"))`,
+    `(allow file-read-metadata (literal "${escapeSeatbeltString(realBaseDir)}"))`,
+    `(allow file-read* (subpath "${escapeSeatbeltString(sandboxRootDir)}"))`,
+    // Deny all outbound network by default (blocks internet, host LAN, and sandbox daemon port)
+    '(deny network-outbound)',
+    '(allow network-outbound (remote unix-socket))',
+    // Allow inbound/bind only on assigned localhost port
+    '(deny network-inbound)',
+    '(deny network-bind)',
+    `(allow network-bind (local ip "localhost:${Number(listenPort)}"))`,
+    `(allow network-inbound (local ip "localhost:${Number(listenPort)}"))`,
+  ];
+
+  for (const outPort of allowedOutboundPorts) {
+    if (Number.isInteger(outPort) && outPort > 0 && outPort <= 65535) {
+      lines.push(`(allow network-outbound (remote ip "localhost:${outPort}"))`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+function buildSanitizedEnv(sandbox, port = 0, extraEnv = {}) {
+  const env = {
     PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
     HOME: sandbox.rootDir,
     NODE_ENV: 'production',
     SANDBOX_DATA_DIR: sandbox.dataDir,
     PORT: String(port ?? 0),
   };
+
+  // Strict allowlist for scoped workbench data API credentials (never host secrets!)
+  const allowedPorts = [];
+  if (extraEnv && typeof extraEnv === 'object') {
+    if (typeof extraEnv.ATOMS_DATA_API_URL === 'string' && extraEnv.ATOMS_DATA_API_URL.trim()) {
+      env.ATOMS_DATA_API_URL = extraEnv.ATOMS_DATA_API_URL.trim();
+      const apiPort = extractPortFromUrl(env.ATOMS_DATA_API_URL);
+      if (apiPort) allowedPorts.push(apiPort);
+    }
+    if (typeof extraEnv.ATOMS_DATA_API_TOKEN === 'string' && extraEnv.ATOMS_DATA_API_TOKEN.trim()) {
+      env.ATOMS_DATA_API_TOKEN = extraEnv.ATOMS_DATA_API_TOKEN.trim();
+    }
+    if (typeof extraEnv.ATOMS_PROJECT_ID === 'string' && extraEnv.ATOMS_PROJECT_ID.trim()) {
+      env.ATOMS_PROJECT_ID = extraEnv.ATOMS_PROJECT_ID.trim();
+    }
+    if (typeof extraEnv.ATOMS_DATA_SCOPE === 'string' && extraEnv.ATOMS_DATA_SCOPE.trim()) {
+      env.ATOMS_DATA_SCOPE = extraEnv.ATOMS_DATA_SCOPE.trim();
+    }
+  }
+
+  if (allowedPorts.length > 0) {
+    env.ATOMS_ALLOWED_OUTBOUND_PORTS = allowedPorts.join(',');
+  }
+  return env;
 }
 
 function appendLog(sandbox, stream, chunk) {
@@ -180,6 +274,7 @@ export async function createSandbox(projectId, opts = {}) {
   return {
     id,
     projectId: String(projectId || 'project'),
+    baseDir,
     rootDir: realRootDir,
     srcDir: realSrcDir,
     dataDir: realDataDir,
@@ -189,6 +284,7 @@ export async function createSandbox(projectId, opts = {}) {
     pid: null,
     lastPid: null,
     entryFile: null,
+    extraEnv: {},
     memoryLimitMb,
     _child: null,
     _logs: {
@@ -339,6 +435,8 @@ export async function startBackendServer(
     timeoutMs = DEFAULT_BOOT_TIMEOUT_MS,
     healthPath = '/health',
     memoryLimitMb = sandbox?.memoryLimitMb ?? DEFAULT_MEMORY_LIMIT_MB,
+    extraEnv,
+    enforcePermissions = true,
   } = {}
 ) {
   assertNotDestroyed(sandbox);
@@ -351,21 +449,55 @@ export async function startBackendServer(
     throw new Error(`Backend entry file does not exist inside sandbox: ${entryFile}`);
   }
 
+  const effectiveExtraEnv = extraEnv !== undefined ? { ...extraEnv } : { ...(sandbox.extraEnv || {}) };
+  sandbox.extraEnv = effectiveExtraEnv;
+
   const startedAt = performance.now();
   const port = await allocateFreePort('127.0.0.1');
   const url = `http://127.0.0.1:${port}`;
-  const env = buildSanitizedEnv(sandbox, port);
+  const env = buildSanitizedEnv(sandbox, port, effectiveExtraEnv);
 
-  const child = spawn(
-    process.execPath,
-    [`--max-old-space-size=${memoryLimitMb}`, resolvedEntry],
-    {
-      cwd: sandbox.rootDir,
-      env,
-      detached: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }
-  );
+  const nodeArgs = [`--max-old-space-size=${memoryLimitMb}`];
+  if (enforcePermissions) {
+    nodeArgs.push(
+      '--permission',
+      `--allow-fs-read=${sandbox.rootDir}`,
+      `--allow-fs-read=${NET_GUARD_PATH}`,
+      `--allow-fs-write=${sandbox.dataDir}`,
+      '--allow-net',
+      `--import=${pathToFileURL(NET_GUARD_PATH).href}`
+    );
+  }
+  nodeArgs.push(resolvedEntry);
+
+  const allowedOutboundPorts = String(env.ATOMS_ALLOWED_OUTBOUND_PORTS || '')
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isInteger(n) && n > 0 && n <= 65535);
+
+  const useMacOsSeatbelt =
+    enforcePermissions && process.platform === 'darwin' && fs.existsSync(MACOS_SANDBOX_EXEC);
+
+  let spawnCmd = process.execPath;
+  let spawnArgs = nodeArgs;
+  if (useMacOsSeatbelt) {
+    const profile = buildMacOsSeatbeltProfile({
+      sandboxRootDir: sandbox.rootDir,
+      sandboxDataDir: sandbox.dataDir,
+      baseDir: sandbox.baseDir || DEFAULT_BASE_DIR,
+      listenPort: port,
+      allowedOutboundPorts,
+    });
+    spawnCmd = MACOS_SANDBOX_EXEC;
+    spawnArgs = ['-p', profile, process.execPath, ...nodeArgs];
+  }
+
+  const child = spawn(spawnCmd, spawnArgs, {
+    cwd: sandbox.rootDir,
+    env,
+    detached: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
 
   let exitedEarly = false;
   let earlyExitDetail = '';

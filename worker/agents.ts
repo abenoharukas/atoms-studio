@@ -16,6 +16,7 @@ import {
   type ParsedModelOutput,
   type SelectedContextFile,
 } from './file-diff.ts';
+import { detectBackendEntryFile, isSandboxBackendPrompt } from './sandbox-client.ts';
 import { verifyGeneratedApp } from './verifier.ts';
 
 export {
@@ -31,7 +32,7 @@ interface ChatTurn {
   content: string;
 }
 
-export type TargetStack = 'react' | 'vanilla';
+export type TargetStack = 'react' | 'vanilla' | 'fullstack';
 
 const FALLBACK_MODELS = [
   '@cf/qwen/qwen2.5-coder-32b-instruct',
@@ -73,8 +74,18 @@ export function detectTargetStack(opts: {
   prompt: string;
   isIteration: boolean;
   existingFiles?: VirtualFiles;
+  sandboxMode?: boolean;
 }): TargetStack {
   const p = opts.prompt || '';
+  if (opts.sandboxMode) {
+    return 'fullstack';
+  }
+  if (opts.isIteration && opts.existingFiles && detectBackendEntryFile(opts.existingFiles)) {
+    return 'fullstack';
+  }
+  if (isSandboxBackendPrompt(p)) {
+    return 'fullstack';
+  }
   if (
     /(?:不要\s*React|不使用\s*React|不用\s*React|不用框架|不使用框架|纯原生|原生\s*(?:HTML|JS|JavaScript)|vanilla\s*js)/i.test(
       p
@@ -1003,13 +1014,89 @@ export interface EngineerOutput {
 }
 
 function buildAlexSystemPrompt(targetStack: TargetStack, isIteration: boolean): string {
+  if (targetStack === 'fullstack') {
+    const iterHint = isIteration
+      ? '**增量修改与局部补丁准则**：未修改的文件和 D1 数据库中的已有数据会自动保留！你可以：\n- 对小改动使用局部补丁 `<edit_file path="文件路径">`（内含 `<<<<<<< SEARCH\\n原代码\\n=======\\n新代码\\n>>>>>>> REPLACE`），或\n- 直接输出修改后的完整 `<file path="文件路径">...</file>`。\n如需删除废弃文件，请输出 `<delete_file path="..." />`。严禁写 `// ... 其余代码省略`！'
+      : '首版必须拆分输出：\n- 后端入口：`server/index.mjs`（独立 Node ESM 后端）\n- 前端工程：`package.json`、`index.html`、`src/main.tsx`、`src/App.tsx`、`src/styles.css`（现代 React 19 + TypeScript/JSX 前端，严禁把后端代码写进前端文件！）';
+
+    return `你是 Atoms 团队的全栈工程师 Alex。请编写一个【前后端分离、后端运行在独立 Node 沙箱 + 本地 D1 持久化】的真实全栈 Web 应用。
+
+### 严格工程规范（全栈独立后端沙箱模式）：
+1. **输出格式**：必须使用标准 \`<file path="...">...</file>\`（或局部修改时用 \`<edit_file path="...">\`）输出源码，最后附一段 \`<summary>...</summary>\`：
+- ${iterHint}
+
+2. **独立 Node 后端规范（\`server/index.mjs\`）**：
+- **仅使用 Node 内置模块**（\`node:http\`、\`node:crypto\`、\`node:fs/promises\`、\`node:path\`），**严禁 import 任何第三方 npm 包**（如 express/koa/sqlite3），确保零依赖秒启动！
+- 监听 \`Number(process.env.PORT || 3000)\`，绑定 \`'127.0.0.1'\`。
+- **必须提供 \`GET /health\`**，返回 HTTP 200 JSON \`{ ok: true, pid: process.pid }\`。
+- **复用工作台 D1 持久化接口（必用！）**：沙箱运行时会自动注入 \`process.env.ATOMS_DATA_API_URL\` 与 \`process.env.ATOMS_DATA_API_TOKEN\`（仅后端可访问，浏览器不可直连）。请封装如下极简读写函数将业务数据存入 D1（并保留 \`SANDBOX_DATA_DIR\` 文件兜底）：
+\`\`\`js
+const DATA_API = process.env.ATOMS_DATA_API_URL || '';
+const DATA_TOKEN = process.env.ATOMS_DATA_API_TOKEN || '';
+const DATA_DIR = process.env.SANDBOX_DATA_DIR || './data';
+
+async function loadCollection(col) {
+  if (DATA_API) {
+    const r = await fetch(\`\${DATA_API}/\${encodeURIComponent(col)}\`, {
+      headers: { 'x-sandbox-data-token': DATA_TOKEN }
+    });
+    if (!r.ok) throw new Error('D1 list failed: ' + r.status);
+    const d = await r.json();
+    return Array.isArray(d.items) ? d.items.map((x) => x.value) : [];
+  }
+  try {
+    return JSON.parse(await fsp.readFile(path.join(DATA_DIR, col + '.json'), 'utf8'));
+  } catch { return []; }
+}
+
+async function saveRecord(col, key, value) {
+  if (DATA_API) {
+    const r = await fetch(\`\${DATA_API}/\${encodeURIComponent(col)}/\${encodeURIComponent(key)}\`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'x-sandbox-data-token': DATA_TOKEN },
+      body: JSON.stringify({ value })
+    });
+    if (!r.ok) throw new Error('D1 put failed: ' + r.status);
+    return value;
+  }
+  const list = await loadCollection(col);
+  const idx = list.findIndex((x) => x.id === key);
+  if (idx >= 0) list[idx] = value; else list.push(value);
+  await fsp.mkdir(DATA_DIR, { recursive: true });
+  await fsp.writeFile(path.join(DATA_DIR, col + '.json'), JSON.stringify(list, null, 2), 'utf8');
+  return value;
+}
+
+async function deleteRecord(col, key) {
+  if (DATA_API) {
+    const r = await fetch(\`\${DATA_API}/\${encodeURIComponent(col)}/\${encodeURIComponent(key)}\`, {
+      method: 'DELETE',
+      headers: { 'x-sandbox-data-token': DATA_TOKEN }
+    });
+    if (!r.ok) throw new Error('D1 delete failed: ' + r.status);
+    return;
+  }
+  const list = (await loadCollection(col)).filter((x) => x.id !== key);
+  await fsp.mkdir(DATA_DIR, { recursive: true });
+  await fsp.writeFile(path.join(DATA_DIR, col + '.json'), JSON.stringify(list, null, 2), 'utf8');
+}
+\`\`\`
+- **真实服务端校验**：对写入/更新接口做明确校验（严格按用户要求的长度/字段/状态规则校验），不合法时返回 **HTTP 400** 及清晰的 JSON \`{ error: '具体原因' }\`；合法创建返回 **HTTP 201**。
+- **增量改版时必须保留已有集合名与字段兼容**，确保重启、改版或回退后原有数据不丢失！
+
+3. **前端工程规范（\`index.html\` + \`src/main.tsx\` + \`src/App.tsx\` + \`src/styles.css\`）**：
+- 使用标准 React 19 + TypeScript/JSX + \`lucide-react\`；所有数据读写**一律通过相对路径调用后端路由**（如 \`fetch('/api/todos')\`、\`fetch('/api/todos', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(...) })\`），**严禁写死 localhost/端口号，严禁调用 \`window.AtomsCloud\` 绕过后端直接写库**！
+- 严格检查 \`res.ok\`：当后端返回 400/500 时，把后端返回的 \`data.error\` 清晰展示在页面错误提示栏中，绝不假装操作成功！
+- 视觉精致现代、响应式布局、零外部裂图；严禁画蛇添足添加未要求的付费按钮或外部通知。`;
+  }
+
   const formatInstruction =
     targetStack === 'react'
       ? `1. **必须使用标准 \`<file path="...">...</file>\` 标签输出现代 React 19 + TypeScript/JSX + ES6 Modules 多文件工程，最后附一段 \`<summary>...</summary>\`**：
 - **严禁把代码塞进单个 \`index.html\`，严禁手写 \`<script type="importmap">\` 或内联 \`<style>\` / \`<script>\`！**运行平台会自动编译并注入 \`react\`、\`react-dom/client\`、\`lucide-react\`，你只需输出清晰拆分的多文件工程。
 - ${
           isIteration
-            ? '**增量修改提速准则**：未发生修改的配套文件（如 `package.json`、`index.html`、`src/main.tsx` 或未改动组件）平台会自动保留，你**只需输出本次被修改或新增的 `<file path="...">`**！如需删除废弃文件，请输出 `<delete_file path="要删除的文件路径" />`。但你输出的每一个 `<file>` 内部必须是该文件的完整源码，严禁写 `// ... 其余代码省略`。'
+            ? '**增量修改与局部补丁准则**：未发生修改的配套文件平台会自动保留！你**只需输出本次被修改或新增的文件**——大改用完整 `<file path="...">...</file>`，小范围精确修改也可用 `<edit_file path="...">` 配合 `<<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE` 补丁块；如需删除废弃文件请输出 `<delete_file path="..." />`。严禁写 `// ... 其余代码省略`。'
             : '首版必须分别输出以下独立 `<file>` 模块（可按需额外拆分 `src/components/*.tsx`、`src/hooks/*.ts`）：'
         }
 <file path="package.json">
@@ -1173,12 +1260,39 @@ createRoot(document.getElementById('root')!).render(<App />);
   return out;
 }
 
+export interface SandboxVerifyFeedback {
+  daemonAvailable: boolean;
+  ok: boolean;
+  stage: string;
+  error?: string;
+  pid?: number | null;
+  port?: number | null;
+  buildDurationMs?: number | null;
+  bootDurationMs?: number | null;
+  stderr?: string;
+}
+
+export interface BrowserVerifyFeedback {
+  daemonAvailable: boolean;
+  ok: boolean;
+  executed: boolean;
+  reason?: string;
+  failedStep?: string;
+  expected?: string;
+  actual?: string;
+  consoleErrors?: string[];
+  pageErrors?: string[];
+  apiErrors?: string[];
+  interactiveCount?: number;
+}
+
 export async function runAlexEngineer(opts: {
   env: Env;
   prompt: string;
   plan: PlanOutput;
   isIteration: boolean;
   existingFiles?: VirtualFiles;
+  sandboxMode?: boolean;
   selectedElement?: SelectedElementContext;
   autoHealError?: string;
   preferredModel: string;
@@ -1190,6 +1304,14 @@ export async function runAlexEngineer(opts: {
     charsGenerated: number;
   }) => void | Promise<void>;
   onRepairNotice?: (errors: string[]) => void | Promise<void>;
+  onSandboxVerify?: (
+    files: VirtualFiles,
+    entryFile: string
+  ) => Promise<SandboxVerifyFeedback>;
+  onBrowserVerify?: (
+    files: VirtualFiles,
+    entryFile: string | null
+  ) => Promise<BrowserVerifyFeedback>;
   signal?: AbortSignal;
   excludeModel?: string;
 }): Promise<EngineerOutput> {
@@ -1197,11 +1319,21 @@ export async function runAlexEngineer(opts: {
     prompt: opts.prompt,
     isIteration: opts.isIteration,
     existingFiles: opts.existingFiles,
+    sandboxMode: opts.sandboxMode,
   });
   const wasReactBefore = Boolean(opts.existingFiles && isReactOrModuleFiles(opts.existingFiles));
-  const switchedToReact = targetStack === 'react' && opts.isIteration && !wasReactBefore;
+  const wasFullstackBefore = Boolean(
+    opts.existingFiles && detectBackendEntryFile(opts.existingFiles)
+  );
+  const switchedToReact =
+    targetStack === 'react' && opts.isIteration && !wasReactBefore && !wasFullstackBefore;
+  const switchedToFullstack =
+    targetStack === 'fullstack' && opts.isIteration && !wasFullstackBefore;
 
-  const systemPrompt = buildAlexSystemPrompt(targetStack, opts.isIteration && !switchedToReact);
+  const systemPrompt = buildAlexSystemPrompt(
+    targetStack,
+    opts.isIteration && !switchedToReact && !switchedToFullstack
+  );
 
   let existingContext = '';
   if (opts.isIteration && opts.existingFiles && Object.keys(opts.existingFiles).length > 0) {
@@ -1285,14 +1417,20 @@ export async function runAlexEngineer(opts: {
       : '';
 
   const userPrompt = `用户需求：${opts.prompt}
-目标技术栈：${targetStack === 'react' ? 'React 19 + TypeScript/JSX + ES6 Modules' : '原生 HTML5 + CSS3 + ES6+ JavaScript'}
+目标技术栈：${
+    targetStack === 'fullstack'
+      ? '独立 Node ESM 后端沙箱 (src/server.mjs) + 前端页面 (public/index.html)'
+      : targetStack === 'react'
+        ? 'React 19 + TypeScript/JSX + ES6 Modules'
+        : '原生 HTML5 + CSS3 + ES6+ JavaScript'
+  }
 产品目标：${opts.plan.blueprint.productGoal}
 核心特性清单：${opts.plan.blueprint.coreFeatures.join('；')}
 交互验收要求：${opts.plan.blueprint.interactionNotes.join('；')}
 视觉设计方向：${opts.plan.blueprint.designDirection}
 云端持久化集合规划：${JSON.stringify(opts.plan.blueprint.cloudCollections)}${filePlanHint}${domContractHint}${targetedInstruction}${existingContext}`;
 
-  const baseFilesForRun = switchedToReact ? undefined : opts.existingFiles;
+  const baseFilesForRun = switchedToReact || switchedToFullstack ? undefined : opts.existingFiles;
 
   let lastEmitTs = 0;
   const emitSnapshot = async (accText: string, baseFiles?: VirtualFiles, force = false) => {
@@ -1336,6 +1474,11 @@ export async function runAlexEngineer(opts: {
     if (parsed.hasUnclosedBlock) {
       parseErrors.push('检测到代码块截断未闭合，请完整输出修改后的文件并正确闭合 </file> 标签');
     }
+    if (parsed.patchErrors.length > 0) {
+      for (const pe of parsed.patchErrors) {
+        parseErrors.push(pe);
+      }
+    }
 
     const scaffoldedFiles = hasReturnedOrDeleted
       ? ensureReactScaffolding(parsed.files, opts.plan.projectTitle, switchedToReact)
@@ -1347,7 +1490,11 @@ export async function runAlexEngineer(opts: {
     });
 
     const combinedBlockingErrors = [...parseErrors, ...report.blockingErrors];
-    const passed = report.passed && !parsed.hasUnclosedBlock && hasReturnedOrDeleted;
+    const passed =
+      report.passed &&
+      !parsed.hasUnclosedBlock &&
+      parsed.patchErrors.length === 0 &&
+      hasReturnedOrDeleted;
 
     return {
       hasReturnedOrDeleted,
@@ -1410,16 +1557,136 @@ ${currentFilesDump || '（当前尚无可用代码文件，请按需求完整输
     evaluated = evaluateParsedOutput(lastParsed);
   }
 
-  const verifyReport = evaluated.report;
-  const finalFiles = verifyReport.sanitizedFiles;
-  const diff = computeFileChanges(opts.existingFiles, finalFiles);
-  const hasChanges = opts.isIteration ? diff.changed : Object.keys(finalFiles).length > 0;
-  const passedVerification =
+  let verifyReport = evaluated.report;
+  let finalFiles = verifyReport.sanitizedFiles;
+  let passedVerification =
     verifyReport.passed &&
     !lastParsed.hasUnclosedBlock &&
+    lastParsed.patchErrors.length === 0 &&
     (Object.keys(lastParsed.returnedFiles).length > 0 || lastParsed.deletedFiles.length > 0);
-  const blockingErrors = evaluated.combinedBlockingErrors;
-  const validationNotes = verifyReport.summaryBadges;
+  let blockingErrors = [...evaluated.combinedBlockingErrors];
+
+  // Real Sandbox Build/Boot + Headless Browser Runtime Verification & Auto-Repair Loop (max 2 runtime repair rounds)
+  const MAX_RUNTIME_REPAIRS = 2;
+  let sandboxFeedback: SandboxVerifyFeedback | null = null;
+  let browserFeedback: BrowserVerifyFeedback | null = null;
+  let runtimeRepairAttempt = 0;
+
+  while (passedVerification && !opts.signal?.aborted) {
+    const currentBackendEntry = detectBackendEntryFile(finalFiles);
+    const runtimeIssues: string[] = [];
+
+    if (currentBackendEntry && opts.onSandboxVerify) {
+      sandboxFeedback = await opts.onSandboxVerify(finalFiles, currentBackendEntry);
+      if (sandboxFeedback.daemonAvailable && !sandboxFeedback.ok) {
+        const sbErr =
+          sandboxFeedback.error || `独立后端沙箱校验失败 (${sandboxFeedback.stage})`;
+        const stderrSnippet = sandboxFeedback.stderr
+          ? `\n后端 stderr:\n${sandboxFeedback.stderr.slice(-1200)}`
+          : '';
+        runtimeIssues.push(`[sandbox:${sandboxFeedback.stage}] ${sbErr}${stderrSnippet}`);
+      }
+    }
+
+    if (
+      runtimeIssues.length === 0 &&
+      opts.onBrowserVerify &&
+      (!currentBackendEntry || !sandboxFeedback?.daemonAvailable || sandboxFeedback.ok)
+    ) {
+      browserFeedback = await opts.onBrowserVerify(finalFiles, currentBackendEntry);
+      if (browserFeedback.executed && !browserFeedback.ok) {
+        const details: string[] = [];
+        if (browserFeedback.failedStep) details.push(`失败步骤: ${browserFeedback.failedStep}`);
+        if (browserFeedback.expected) details.push(`预期: ${browserFeedback.expected}`);
+        if (browserFeedback.actual) details.push(`实际: ${browserFeedback.actual}`);
+        if (browserFeedback.pageErrors && browserFeedback.pageErrors.length > 0) {
+          details.push(`页面异常: ${browserFeedback.pageErrors.slice(0, 3).join(' | ')}`);
+        }
+        if (browserFeedback.apiErrors && browserFeedback.apiErrors.length > 0) {
+          details.push(`接口报错: ${browserFeedback.apiErrors.slice(0, 3).join(' | ')}`);
+        }
+        if (browserFeedback.consoleErrors && browserFeedback.consoleErrors.length > 0) {
+          details.push(`Console Error: ${browserFeedback.consoleErrors.slice(0, 3).join(' | ')}`);
+        }
+        runtimeIssues.push(`[browser] ${details.join('；')}`);
+      }
+    }
+
+    if (runtimeIssues.length === 0) {
+      break;
+    }
+
+    if (runtimeRepairAttempt >= MAX_RUNTIME_REPAIRS) {
+      passedVerification = false;
+      blockingErrors.push(...runtimeIssues);
+      break;
+    }
+
+    runtimeRepairAttempt += 1;
+    repairedFromErrors = [...(repairedFromErrors || []), ...runtimeIssues];
+    if (opts.onRepairNotice) {
+      await opts.onRepairNotice(runtimeIssues);
+    }
+
+    const sbContextFiles = selectRelevantContextFiles(finalFiles, opts.prompt, 48000);
+    const sbFilesDump = sbContextFiles
+      .map((f) => `<current_file path="${f.path}">\n${f.content}\n</current_file>`)
+      .join('\n');
+
+    const rtRepairPrompt = `你刚才为「${opts.plan.projectTitle}」生成的代码在真实沙箱与无头浏览器运行验证中失败（第 ${runtimeRepairAttempt}/${MAX_RUNTIME_REPAIRS} 次自动修复）！
+### 真实运行报错与失败步骤：
+${runtimeIssues.map((e, i) => `${i + 1}. ${e}`).join('\n')}
+
+### 当前工程文件：
+${sbFilesDump}
+
+请精准定位并彻底修复上述构建/启动/接口/前端交互报错，使用完整闭合的 \`<file path="...">\` 输出修改后的文件（保留未改动文件）并附上 \`<summary>...</summary>\`。`;
+
+    const sbRepairRes = await invokeLlmStream(
+      opts.env,
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: rtRepairPrompt },
+      ],
+      opts.preferredModel,
+      8192,
+      0.15,
+      opts.customLlm,
+      {
+        signal: opts.signal,
+        excludeModel: opts.excludeModel,
+        onProgress: (accText) => emitSnapshot(accText, finalFiles, false),
+      }
+    );
+    await emitSnapshot(sbRepairRes.text, finalFiles, true);
+    finalModelUsed = sbRepairRes.modelUsed;
+
+    lastParsed = parseModelFileOutput(sbRepairRes.text, finalFiles);
+    evaluated = evaluateParsedOutput(lastParsed);
+    verifyReport = evaluated.report;
+    finalFiles = verifyReport.sanitizedFiles;
+    passedVerification = evaluated.passed;
+    blockingErrors = [...evaluated.combinedBlockingErrors];
+  }
+
+  const backendEntryAfterStatic = detectBackendEntryFile(finalFiles);
+  const diff = computeFileChanges(opts.existingFiles, finalFiles);
+  const hasChanges = opts.isIteration ? diff.changed : Object.keys(finalFiles).length > 0;
+  const validationNotes = [...verifyReport.summaryBadges];
+  if (sandboxFeedback?.daemonAvailable && sandboxFeedback.ok) {
+    validationNotes.push(
+      `Sandbox PID ${sandboxFeedback.pid} (:${sandboxFeedback.port}) · boot ${sandboxFeedback.bootDurationMs ?? 0}ms`
+    );
+  }
+  if (browserFeedback?.executed) {
+    validationNotes.push(
+      browserFeedback.ok
+        ? `Browser E2E PASS (${browserFeedback.interactiveCount ?? 0} controls)`
+        : `Browser E2E FAIL (${browserFeedback.failedStep || 'runtime'})`
+    );
+  } else {
+    validationNotes.push('Interactive: unverified');
+  }
 
   const toolCards: ToolCard[] = [];
   if (opts.isIteration) {
@@ -1459,6 +1726,20 @@ ${currentFilesDump || '（当前尚无可用代码文件，请按需求完整输
         ? `Fixed ${repairedFromErrors.length} issue(s) -> PASS`
         : `Attempted repair (${blockingErrors.length} remaining)`,
       status: passedVerification ? 'done' : 'warn',
+    });
+  }
+  if (sandboxFeedback?.daemonAvailable) {
+    toolCards.push({
+      id: crypto.randomUUID(),
+      tool: 'sandbox_boot',
+      label: sandboxFeedback.ok
+        ? 'Build & Boot Isolated Backend Sandbox'
+        : 'Sandbox Build / Boot Check Failed',
+      target: backendEntryAfterStatic || 'src/server.mjs',
+      detail: sandboxFeedback.ok
+        ? `PID ${sandboxFeedback.pid} · :${sandboxFeedback.port} · build ${sandboxFeedback.buildDurationMs ?? 0}ms · boot ${sandboxFeedback.bootDurationMs ?? 0}ms`
+        : (sandboxFeedback.error || 'Sandbox check failed').slice(0, 96),
+      status: sandboxFeedback.ok ? 'done' : 'warn',
     });
   }
   toolCards.push({

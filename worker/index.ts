@@ -33,12 +33,89 @@ import {
   redactForLog,
   updateBuildRun,
 } from './run-store.ts';
-import { assembleRunnableHtml } from './runtime-bridge.ts';
+import {
+  assembleRunnableHtml,
+  renderSandboxUnavailableHtml,
+  wrapSandboxPreviewHtml,
+} from './runtime-bridge.ts';
+import {
+  destroyProjectSandbox,
+  detectBackendEntryFile,
+  getProjectSandboxStatus,
+  hasCompiledFrontendFiles,
+  proxyRequestToSandbox,
+  resolveSandboxDaemonConfig,
+  restartProjectSandbox,
+  stopProjectSandbox,
+  stripBackendFiles,
+  syncAndVerifySandbox,
+  verifySandboxInBrowser,
+} from './sandbox-client.ts';
 import { ensureSeeded } from './seed.ts';
 
 const app = new Hono<{ Bindings: Env }>();
 
-app.use('/api/*', cors());
+app.use(
+  '/api/*',
+  cors({
+    origin: '*',
+    allowMethods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowHeaders: [
+      'Content-Type',
+      'X-Atoms-Workspace',
+      'X-Atoms-Data-Scope',
+      'Authorization',
+      'Accept',
+    ],
+  })
+);
+
+const pendingCandidatePreviews = new Map<
+  string,
+  { projectId: string; files: VirtualFiles; workspaceId: string; title: string; expiresAt: number }
+>();
+
+function buildSandboxDataApiEnv(
+  env: Env,
+  origin: string,
+  projectId: string,
+  scope: 'default' | 'test' = 'default'
+): { dataApiUrl?: string; dataApiToken?: string; dataScope: string } {
+  const cfg = resolveSandboxDaemonConfig(env, origin);
+  if (!cfg) return { dataScope: scope };
+  const cleanOrigin = origin.replace(/\/+$/, '');
+  return {
+    dataApiUrl: `${cleanOrigin}/api/internal/sandbox-data/${encodeURIComponent(projectId)}/${scope}`,
+    dataApiToken: cfg.token,
+    dataScope: scope,
+  };
+}
+
+function resolveSandboxD1ScopeKey(projectId: string, scope: string): string {
+  const safeScope = scope === 'test' ? 'test' : 'default';
+  return `${projectId}__scope_sandbox_${safeScope}`;
+}
+
+async function projectHasBackendEnforcement(db: D1Database, scopeProjectId: string): Promise<boolean> {
+  if (scopeProjectId.endsWith('__scope_published')) return false;
+  const baseProjectId = scopeProjectId.split('__scope_')[0];
+  const proj = await db
+    .prepare('SELECT active_version_id FROM projects WHERE id = ?')
+    .bind(baseProjectId)
+    .first<{ active_version_id: string | null }>();
+  if (!proj?.active_version_id) return false;
+  const ver = await db
+    .prepare('SELECT files_json FROM versions WHERE id = ?')
+    .bind(proj.active_version_id)
+    .first<{ files_json: string }>();
+  if (!ver?.files_json) return false;
+  try {
+    const files = JSON.parse(ver.files_json) as VirtualFiles;
+    return Boolean(detectBackendEntryFile(files));
+  } catch {
+    return false;
+  }
+}
 
 interface ProjectRow {
   id: string;
@@ -137,9 +214,26 @@ function getRequestWorkspaceId(
 }
 
 function hasWorkspaceWriteAccess(projectRow: ProjectRow, workspaceId: string | null): boolean {
-  if (!workspaceId) return true;
   if (projectRow.workspace_id === 'public' || projectRow.is_featured === 1) return true;
+  if (!workspaceId) return false;
   return projectRow.workspace_id === workspaceId;
+}
+
+async function hasCloudScopeAccess(
+  db: D1Database,
+  scopeProjectId: string,
+  workspaceId: string | null
+): Promise<boolean> {
+  if (scopeProjectId.endsWith('__scope_published')) {
+    return true;
+  }
+  const baseProjectId = scopeProjectId.split('__scope_')[0];
+  const projectRow = await db
+    .prepare('SELECT * FROM projects WHERE id = ?')
+    .bind(baseProjectId)
+    .first<ProjectRow>();
+  if (!projectRow) return true;
+  return hasWorkspaceWriteAccess(projectRow, workspaceId);
 }
 
 function resolveCloudScopeId(
@@ -716,6 +810,9 @@ app.delete('/api/projects/:id', async (c) => {
     c.env.DB.prepare('DELETE FROM projects WHERE id = ?').bind(id),
   ]);
 
+  await destroyProjectSandbox(c.env, new URL(c.req.url).origin, id);
+  await destroyProjectSandbox(c.env, new URL(c.req.url).origin, `${id}__test`);
+
   return c.json({ ok: true });
 });
 
@@ -787,6 +884,7 @@ app.post('/api/projects/:id/stop', async (c) => {
     ctrl.abort(new Error('生成已由用户手动停止'));
     activeRunControllers.delete(projectId);
   }
+  await destroyProjectSandbox(c.env, new URL(c.req.url).origin, `${projectId}__test`);
   return c.json({ ok: true, stopped: Boolean(ctrl) });
 });
 
@@ -799,6 +897,7 @@ app.post('/api/projects/:id/runs', async (c) => {
     modelId?: string;
     teamMode?: boolean;
     raceMode?: boolean;
+    sandboxMode?: boolean;
     idempotencyKey?: string;
     baseVersionId?: string | null;
     selectedElement?: SelectedElementContext;
@@ -1352,12 +1451,14 @@ app.post('/api/projects/:id/runs', async (c) => {
           },
         });
 
+        const requestOrigin = new URL(c.req.url).origin;
         const eng = await runAlexEngineer({
           env: c.env,
           prompt,
           plan: activePlan,
           isIteration,
           existingFiles: existingVersion?.files,
+          sandboxMode: Boolean(body.sandboxMode),
           selectedElement: body.selectedElement,
           autoHealError: body.autoHealError,
           preferredModel,
@@ -1368,8 +1469,96 @@ app.post('/api/projects/:id/runs', async (c) => {
             await sendEvent({
               type: 'agent_stage',
               agentId: 'alex',
-              statusText: `🔧 AST 语法与 DOM 契约静态校验捕获 ${errs.length} 处问题，Alex 正在执行定向自动修复...`,
+              statusText: `🔧 构建与运行校验捕获 ${errs.length} 处问题，Alex 正在执行定向自动修复...`,
             });
+          },
+          onSandboxVerify: async (candidateFiles, entryFile) => {
+            await updateBuildRun(c.env.DB, buildRun.id, { stage: 'sandbox_verify' });
+            await sendEvent({
+              type: 'agent_stage',
+              agentId: 'alex',
+              statusText: `🐳 正在独立后端沙箱中执行语法检查与健康启动 (${entryFile})...`,
+              toolCard: {
+                id: crypto.randomUUID(),
+                tool: 'sandbox_boot',
+                label: 'Build & Boot Isolated Backend Sandbox',
+                target: entryFile,
+                status: 'running',
+              },
+            });
+            const dataEnv = buildSandboxDataApiEnv(c.env, requestOrigin, projectId, 'default');
+            return await syncAndVerifySandbox(c.env, requestOrigin, {
+              projectId,
+              files: candidateFiles,
+              entryFile,
+              runId: buildRun.id,
+              ...dataEnv,
+              rollbackOnFailure: true,
+            });
+          },
+          onBrowserVerify: async (candidateFiles, entryFile) => {
+            if (!entryFile) {
+              return { daemonAvailable: false, ok: true, executed: false, reason: 'Static frontend project' };
+            }
+            const daemonCfg = resolveSandboxDaemonConfig(c.env, requestOrigin);
+            if (!daemonCfg) {
+              return { daemonAvailable: false, ok: true, executed: false, reason: 'Local sandbox daemon not configured' };
+            }
+            await updateBuildRun(c.env.DB, buildRun.id, { stage: 'browser_verify' });
+            await sendEvent({
+              type: 'agent_stage',
+              agentId: 'alex',
+              statusText: '🧪 正在无头浏览器中基于隔离测试数据验证页面交互与后端接口...',
+            });
+
+            const testInstanceId = `${projectId}__test`;
+            const candidateToken = `cand_${crypto.randomUUID().replace(/-/g, '')}`;
+            const testDataEnv = buildSandboxDataApiEnv(c.env, requestOrigin, projectId, 'test');
+
+            try {
+              const testSync = await syncAndVerifySandbox(c.env, requestOrigin, {
+                projectId: testInstanceId,
+                files: candidateFiles,
+                entryFile,
+                runId: buildRun.id,
+                ...testDataEnv,
+                rollbackOnFailure: false,
+              });
+              if (!testSync.daemonAvailable) {
+                return { daemonAvailable: false, ok: true, executed: false, reason: 'Sandbox daemon unavailable' };
+              }
+              if (!testSync.ok) {
+                return {
+                  daemonAvailable: true,
+                  ok: false,
+                  executed: true,
+                  failedStep: 'test_sandbox_boot',
+                  expected: 'Isolated test backend boots cleanly',
+                  actual: testSync.error || 'Test sandbox failed to boot',
+                };
+              }
+
+              pendingCandidatePreviews.set(candidateToken, {
+                projectId,
+                files: candidateFiles,
+                workspaceId: targetWorkspaceId,
+                title: activePlan.projectTitle || projectRow.title,
+                expiresAt: Date.now() + 60_000,
+              });
+
+              const previewUrl = `${requestOrigin}/api/projects/${encodeURIComponent(projectId)}/preview?candidateToken=${encodeURIComponent(candidateToken)}&scope=test&workspaceId=${encodeURIComponent(targetWorkspaceId)}`;
+              return await verifySandboxInBrowser(c.env, requestOrigin, testInstanceId, {
+                previewUrl,
+                timeoutMs: 15_000,
+              });
+            } finally {
+              pendingCandidatePreviews.delete(candidateToken);
+              await destroyProjectSandbox(c.env, requestOrigin, testInstanceId);
+              await c.env.DB.prepare('DELETE FROM app_kv_store WHERE project_id = ?')
+                .bind(resolveSandboxD1ScopeKey(projectId, 'test'))
+                .run()
+                .catch(() => {});
+            }
           },
           onStreamProgress: async (snap) => {
             latestPartialFiles = snap.files;
@@ -1502,6 +1691,20 @@ app.post('/api/projects/:id/runs', async (c) => {
         const versionId = committed.versionId;
         const nextVerNum = committed.versionNum;
         const versionFullLabel = committed.label;
+
+        const committedBackendEntry = detectBackendEntryFile(eng.files);
+        if (committedBackendEntry) {
+          const dataEnv = buildSandboxDataApiEnv(c.env, requestOrigin, projectId, 'default');
+          await syncAndVerifySandbox(c.env, requestOrigin, {
+            projectId,
+            files: eng.files,
+            entryFile: committedBackendEntry,
+            versionId,
+            runId: buildRun.id,
+            ...dataEnv,
+            rollbackOnFailure: false,
+          }).catch(() => {});
+        }
 
         const alexMsg = await insertMessage(c.env.DB, {
           projectId,
@@ -1731,6 +1934,31 @@ app.post('/api/projects/:id/versions', async (c) => {
     : null;
   const prevVer = prevVerRow ? mapVersion(prevVerRow) : null;
 
+  const requestOrigin = new URL(c.req.url).origin;
+  const backendEntry = detectBackendEntryFile(body.files);
+  let sandboxSync = null;
+  if (backendEntry) {
+    const dataEnv = buildSandboxDataApiEnv(c.env, requestOrigin, projectId, 'default');
+    const syncRes = await syncAndVerifySandbox(c.env, requestOrigin, {
+      projectId,
+      files: body.files,
+      entryFile: backendEntry,
+      ...dataEnv,
+      rollbackOnFailure: true,
+    });
+    if (syncRes.daemonAvailable && !syncRes.ok) {
+      return c.json(
+        {
+          error: syncRes.error || '独立后端沙箱构建或启动失败，已保留原运行版本',
+          stage: syncRes.stage,
+          rolledBack: syncRes.rolledBack,
+        },
+        422
+      );
+    }
+    sandboxSync = syncRes;
+  }
+
   const committed = await commitVersionAtomically(c.env.DB, {
     projectId,
     expectedBaseVersionId: projectRow.active_version_id,
@@ -1752,6 +1980,18 @@ app.post('/api/projects/:id/versions', async (c) => {
     statusAfter: 'ready',
   });
 
+  if (backendEntry && sandboxSync?.daemonAvailable && sandboxSync.ok) {
+    const dataEnv = buildSandboxDataApiEnv(c.env, requestOrigin, projectId, 'default');
+    await syncAndVerifySandbox(c.env, requestOrigin, {
+      projectId,
+      files: body.files,
+      entryFile: backendEntry,
+      versionId: committed.versionId,
+      ...dataEnv,
+      rollbackOnFailure: false,
+    });
+  }
+
   const [verRow, updatedProj] = await Promise.all([
     c.env.DB.prepare('SELECT * FROM versions WHERE id = ?').bind(committed.versionId).first<VersionRow>(),
     c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>(),
@@ -1760,6 +2000,7 @@ app.post('/api/projects/:id/versions', async (c) => {
   return c.json({
     version: mapVersion(verRow!),
     project: mapProject(updatedProj!),
+    sandbox: sandboxSync,
   });
 });
 
@@ -1787,8 +2028,23 @@ app.post('/api/projects/:id/activate-version', async (c) => {
     .bind(versionId, now, projectId)
     .run();
 
+  const activatedVer = mapVersion(verRow);
+  const backendEntry = detectBackendEntryFile(activatedVer.files);
+  if (backendEntry) {
+    const reqOrigin = new URL(c.req.url).origin;
+    const dataEnv = buildSandboxDataApiEnv(c.env, reqOrigin, projectId, 'default');
+    await syncAndVerifySandbox(c.env, reqOrigin, {
+      projectId,
+      files: activatedVer.files,
+      entryFile: backendEntry,
+      versionId: activatedVer.id,
+      ...dataEnv,
+      rollbackOnFailure: false,
+    });
+  }
+
   const updatedProj = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
-  return c.json({ project: mapProject(updatedProj!), version: mapVersion(verRow) });
+  return c.json({ project: mapProject(updatedProj!), version: activatedVer });
 });
 
 // Publish or Update Live Standalone URL (/app/:slug)
@@ -2111,15 +2367,24 @@ app.post('/api/connectors/webhook/demo-notify', async (c) => {
 // Push Project Generated Files directly to connected GitHub Repository
 app.post('/api/projects/:id/connectors/github-push', async (c) => {
   const projectId = c.req.param('id');
-  const { workspaceId = 'anon' } = await c.req.json<{ workspaceId?: string }>();
+  const { workspaceId = '' } = await c.req.json<{ workspaceId?: string }>();
 
   const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
   if (!projectRow || !projectRow.active_version_id) return c.json({ error: '项目尚无代码版本' }, 400);
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    workspaceId,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权推送其他工作区的项目代码' }, 403);
+  }
+  const targetWs = reqWs || projectRow.workspace_id || 'anon';
 
   const verRow = await c.env.DB.prepare('SELECT * FROM versions WHERE id = ?').bind(projectRow.active_version_id).first<VersionRow>();
   if (!verRow) return c.json({ error: '版本不存在' }, 404);
 
-  const conns = await listWorkspaceConnectors(c.env.DB, workspaceId);
+  const conns = await listWorkspaceConnectors(c.env.DB, targetWs);
   const gh = conns.find((x) => x.providerId === 'github' && x.enabled);
   const repo = gh?.config.repo?.trim();
   const token = gh?.config.token?.trim();
@@ -2201,9 +2466,17 @@ app.post('/api/projects/:id/connectors/github-push', async (c) => {
 // Generate Supabase PostgreSQL Migration SQL for Project Collections
 app.get('/api/projects/:id/connectors/supabase-sql', async (c) => {
   const projectId = c.req.param('id');
-  const workspaceId = c.req.query('workspaceId') || 'anon';
   const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
   if (!projectRow || !projectRow.active_version_id) return c.json({ sql: '-- 尚无版本数据' });
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权导出其他工作区的项目结构' }, 403);
+  }
+  const workspaceId = reqWs || projectRow.workspace_id || 'anon';
 
   const verRow = await c.env.DB.prepare('SELECT * FROM versions WHERE id = ?').bind(projectRow.active_version_id).first<VersionRow>();
   const ver = verRow ? mapVersion(verRow) : null;
@@ -2380,13 +2653,21 @@ app.get('/api/projects/:id/export', async (c) => {
   const projectId = c.req.param('id');
   const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
   if (!projectRow || !projectRow.active_version_id) return c.text('Project has no active version', 404);
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权导出其他工作区的项目' }, 403);
+  }
   const verRow = await c.env.DB.prepare('SELECT * FROM versions WHERE id = ?')
     .bind(projectRow.active_version_id)
     .first<VersionRow>();
   if (!verRow) return c.text('Version not found', 404);
   const version = mapVersion(verRow);
   const origin = new URL(c.req.url).origin;
-  const html = assembleRunnableHtml(version.files, {
+  const html = assembleRunnableHtml(stripBackendFiles(version.files), {
     projectId,
     projectTitle: projectRow.title,
     versionNum: version.versionNum,
@@ -2403,42 +2684,450 @@ app.get('/api/projects/:id/export', async (c) => {
   });
 });
 
+// Internal Scoped D1 Data API for Sandbox Backends ONLY (never callable directly by browsers)
+function isAuthorizedSandboxDataRequest(env: Env, origin: string, tokenHeader: string | undefined): boolean {
+  const cfg = resolveSandboxDaemonConfig(env, origin);
+  if (!cfg || !cfg.token) return false;
+  return Boolean(tokenHeader && tokenHeader === cfg.token);
+}
+
+app.get('/api/internal/sandbox-data/:projectId/:scope/:collection', async (c) => {
+  const origin = new URL(c.req.url).origin;
+  if (!isAuthorizedSandboxDataRequest(c.env, origin, c.req.header('x-sandbox-data-token'))) {
+    return c.json({ error: 'Unauthorized sandbox data API request' }, 401);
+  }
+  const { projectId, scope, collection } = c.req.param();
+  const scopeKey = resolveSandboxD1ScopeKey(projectId, scope);
+  const { results } = await c.env.DB.prepare(
+    'SELECT item_key, value_json, updated_at FROM app_kv_store WHERE project_id = ? AND collection = ? ORDER BY updated_at DESC LIMIT 200'
+  )
+    .bind(scopeKey, collection)
+    .all<{ item_key: string; value_json: string; updated_at: string }>();
+
+  const items = (results || []).map((r) => {
+    let value: unknown = r.value_json;
+    try {
+      value = JSON.parse(r.value_json);
+    } catch {}
+    return { key: r.item_key, value, updatedAt: r.updated_at };
+  });
+  return c.json({ items });
+});
+
+app.get('/api/internal/sandbox-data/:projectId/:scope/:collection/:key', async (c) => {
+  const origin = new URL(c.req.url).origin;
+  if (!isAuthorizedSandboxDataRequest(c.env, origin, c.req.header('x-sandbox-data-token'))) {
+    return c.json({ error: 'Unauthorized sandbox data API request' }, 401);
+  }
+  const { projectId, scope, collection, key } = c.req.param();
+  const scopeKey = resolveSandboxD1ScopeKey(projectId, scope);
+  const row = await c.env.DB.prepare(
+    'SELECT value_json, updated_at FROM app_kv_store WHERE project_id = ? AND collection = ? AND item_key = ?'
+  )
+    .bind(scopeKey, collection, key)
+    .first<{ value_json: string; updated_at: string }>();
+  if (!row) return c.json({ value: null }, 404);
+  let value: unknown = row.value_json;
+  try {
+    value = JSON.parse(row.value_json);
+  } catch {}
+  return c.json({ key, value, updatedAt: row.updated_at });
+});
+
+app.put('/api/internal/sandbox-data/:projectId/:scope/:collection/:key', async (c) => {
+  const origin = new URL(c.req.url).origin;
+  if (!isAuthorizedSandboxDataRequest(c.env, origin, c.req.header('x-sandbox-data-token'))) {
+    return c.json({ error: 'Unauthorized sandbox data API request' }, 401);
+  }
+  const { projectId, scope, collection, key } = c.req.param();
+  const scopeKey = resolveSandboxD1ScopeKey(projectId, scope);
+  const body = await c.req.json<{ value: unknown }>();
+  const now = new Date().toISOString();
+  await c.env.DB.prepare(
+    `INSERT INTO app_kv_store (project_id, collection, item_key, value_json, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(project_id, collection, item_key)
+     DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+  )
+    .bind(scopeKey, collection.slice(0, 48), key.slice(0, 96), JSON.stringify(body.value ?? null), now)
+    .run();
+  return c.json({ ok: true, key, updatedAt: now });
+});
+
+app.delete('/api/internal/sandbox-data/:projectId/:scope/:collection/:key', async (c) => {
+  const origin = new URL(c.req.url).origin;
+  if (!isAuthorizedSandboxDataRequest(c.env, origin, c.req.header('x-sandbox-data-token'))) {
+    return c.json({ error: 'Unauthorized sandbox data API request' }, 401);
+  }
+  const { projectId, scope, collection, key } = c.req.param();
+  const scopeKey = resolveSandboxD1ScopeKey(projectId, scope);
+  await c.env.DB.prepare(
+    'DELETE FROM app_kv_store WHERE project_id = ? AND collection = ? AND item_key = ?'
+  )
+    .bind(scopeKey, collection, key)
+    .run();
+  return c.json({ ok: true });
+});
+
+// Isolated Local Backend Sandbox Control & Proxy Routes (T8)
+app.get('/api/projects/:id/sandbox/status', async (c) => {
+  const projectId = c.req.param('id');
+  const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?')
+    .bind(projectId)
+    .first<ProjectRow>();
+  if (!projectRow) return c.json({ error: '项目不存在' }, 404);
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权访问其他工作区的沙箱状态' }, 403);
+  }
+
+  const verRow = projectRow.active_version_id
+    ? await c.env.DB.prepare('SELECT * FROM versions WHERE id = ?')
+        .bind(projectRow.active_version_id)
+        .first<VersionRow>()
+    : null;
+  const version = verRow ? mapVersion(verRow) : null;
+  const status = await getProjectSandboxStatus(
+    c.env,
+    new URL(c.req.url).origin,
+    projectId,
+    version?.files || null
+  );
+  return c.json(status);
+});
+
+app.post('/api/projects/:id/sandbox/sync', async (c) => {
+  const projectId = c.req.param('id');
+  const body = await c.req
+    .json<{ versionId?: string; workspaceId?: string }>()
+    .catch(() => ({ versionId: undefined, workspaceId: undefined }));
+  const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?')
+    .bind(projectId)
+    .first<ProjectRow>();
+  if (!projectRow) return c.json({ error: '项目不存在' }, 404);
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    body.workspaceId,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权操作其他工作区的沙箱' }, 403);
+  }
+
+  const targetVerId = body.versionId || projectRow.active_version_id;
+  if (!targetVerId) return c.json({ ok: false, error: '项目尚无版本代码' }, 400);
+  const verRow = await c.env.DB.prepare('SELECT * FROM versions WHERE id = ? AND project_id = ?')
+    .bind(targetVerId, projectId)
+    .first<VersionRow>();
+  if (!verRow) return c.json({ ok: false, error: '版本不存在' }, 404);
+
+  const version = mapVersion(verRow);
+  const entryFile = detectBackendEntryFile(version.files);
+  if (!entryFile) {
+    return c.json({ ok: false, error: '当前版本不包含独立后端入口文件（如 src/server.mjs）' }, 400);
+  }
+
+  const origin = new URL(c.req.url).origin;
+  const dataEnv = buildSandboxDataApiEnv(c.env, origin, projectId, 'default');
+  const syncRes = await syncAndVerifySandbox(c.env, origin, {
+    projectId,
+    files: version.files,
+    entryFile,
+    versionId: version.id,
+    ...dataEnv,
+    rollbackOnFailure: true,
+  });
+  const status = await getProjectSandboxStatus(c.env, origin, projectId, version.files);
+  return c.json(
+    {
+      ...syncRes,
+      sandbox: status,
+    },
+    syncRes.ok ? 200 : syncRes.daemonAvailable ? 422 : 503
+  );
+});
+
+app.post('/api/projects/:id/sandbox/restart', async (c) => {
+  const projectId = c.req.param('id');
+  const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?')
+    .bind(projectId)
+    .first<ProjectRow>();
+  if (!projectRow) return c.json({ error: '项目不存在' }, 404);
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权操作其他工作区的沙箱' }, 403);
+  }
+  const res = await restartProjectSandbox(c.env, new URL(c.req.url).origin, projectId);
+  return c.json(res, res.ok ? 200 : 502);
+});
+
+app.post('/api/projects/:id/sandbox/stop', async (c) => {
+  const projectId = c.req.param('id');
+  const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?')
+    .bind(projectId)
+    .first<ProjectRow>();
+  if (!projectRow) return c.json({ error: '项目不存在' }, 404);
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权操作其他工作区的沙箱' }, 403);
+  }
+  const res = await stopProjectSandbox(c.env, new URL(c.req.url).origin, projectId);
+  return c.json(res, res.ok ? 200 : 502);
+});
+
+app.all('/api/projects/:id/sandbox/proxy', async (c) => {
+  const projectId = c.req.param('id');
+  const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?')
+    .bind(projectId)
+    .first<ProjectRow>();
+  if (!projectRow) return c.json({ error: '项目不存在' }, 404);
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权访问其他工作区的沙箱代理' }, 403);
+  }
+  const scopeMode =
+    c.req.query('scope') === 'test' || c.req.header('x-atoms-data-scope') === 'test'
+      ? 'test'
+      : 'default';
+  const targetInstanceId = scopeMode === 'test' ? `${projectId}__test` : projectId;
+  return await proxyRequestToSandbox(
+    c.env,
+    new URL(c.req.url).origin,
+    targetInstanceId,
+    '/',
+    c.req.raw
+  );
+});
+
+app.all('/api/projects/:id/sandbox/proxy/*', async (c) => {
+  const projectId = c.req.param('id');
+  const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?')
+    .bind(projectId)
+    .first<ProjectRow>();
+  if (!projectRow) return c.json({ error: '项目不存在' }, 404);
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权访问其他工作区的沙箱代理' }, 403);
+  }
+  const pathname = new URL(c.req.url).pathname;
+  const marker = `/api/projects/${encodeURIComponent(projectId)}/sandbox/proxy`;
+  const rawMarker = `/api/projects/${projectId}/sandbox/proxy`;
+  const subPath = pathname.startsWith(marker)
+    ? pathname.slice(marker.length) || '/'
+    : pathname.startsWith(rawMarker)
+      ? pathname.slice(rawMarker.length) || '/'
+      : '/';
+  const scopeMode =
+    c.req.query('scope') === 'test' || c.req.header('x-atoms-data-scope') === 'test'
+      ? 'test'
+      : 'default';
+  const targetInstanceId = scopeMode === 'test' ? `${projectId}__test` : projectId;
+  return await proxyRequestToSandbox(
+    c.env,
+    new URL(c.req.url).origin,
+    targetInstanceId,
+    subPath,
+    c.req.raw
+  );
+});
+
 // In-Studio Preview Iframe HTML Renderer
 app.get('/api/projects/:id/preview', async (c) => {
   const projectId = c.req.param('id');
   const versionId = c.req.query('versionId');
+  const candidateToken = c.req.query('candidateToken');
+  const scopeQuery = c.req.query('scope');
+  const sandboxScope: 'default' | 'test' = scopeQuery === 'test' ? 'test' : 'default';
 
   const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
   if (!projectRow) return c.html('<h3>Project not found</h3>', 404);
-
-  const targetVerId = versionId || projectRow.active_version_id;
-  if (!targetVerId) {
-    return c.html(
-      `<!DOCTYPE html><html><body style="margin:0;background:#0B0D10;color:#8A94A6;display:grid;place-items:center;height:100vh;font-family:system-ui,sans-serif;">
-        <div style="text-align:center"><p style="font-size:14px;">等待智能体团队生成首个版本...</p></div>
-      </body></html>`
-    );
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.html('<h3>403 · 无权预览其他工作区的项目</h3>', 403);
   }
 
-  const verRow = await c.env.DB.prepare('SELECT * FROM versions WHERE id = ?').bind(targetVerId).first<VersionRow>();
-  if (!verRow) return c.html('<h3>Version not found</h3>', 404);
+  let previewFiles: VirtualFiles | null = null;
+  let previewVersionId = versionId || projectRow.active_version_id || '';
+  let previewVersionNum = 1;
+  let previewDataScope = 'default';
 
-  const workspaceId = c.req.query('workspaceId') || projectRow.workspace_id;
+  if (candidateToken) {
+    const cand = pendingCandidatePreviews.get(candidateToken);
+    if (cand && cand.projectId === projectId && cand.expiresAt > Date.now()) {
+      previewFiles = cand.files;
+      previewVersionId = candidateToken;
+    }
+  }
+
+  if (!previewFiles) {
+    const targetVerId = versionId || projectRow.active_version_id;
+    if (!targetVerId) {
+      return c.html(
+        `<!DOCTYPE html><html><body style="margin:0;background:#0B0D10;color:#8A94A6;display:grid;place-items:center;height:100vh;font-family:system-ui,sans-serif;">
+          <div style="text-align:center"><p style="font-size:14px;">等待智能体团队生成首个版本...</p></div>
+        </body></html>`
+      );
+    }
+
+    const verRow = await c.env.DB.prepare('SELECT * FROM versions WHERE id = ?').bind(targetVerId).first<VersionRow>();
+    if (!verRow) return c.html('<h3>Version not found</h3>', 404);
+    const version = mapVersion(verRow);
+    previewFiles = version.files;
+    previewVersionId = version.id;
+    previewVersionNum = version.versionNum;
+    previewDataScope = version.dataScope || 'default';
+  }
+
+  const workspaceId = reqWs || projectRow.workspace_id;
   const origin = new URL(c.req.url).origin;
+  const backendEntry = detectBackendEntryFile(previewFiles);
+
+  if (backendEntry) {
+    const sandboxInstanceId = sandboxScope === 'test' ? `${projectId}__test` : projectId;
+    const status = await getProjectSandboxStatus(c.env, origin, sandboxInstanceId, previewFiles);
+    if (!status.daemonAvailable) {
+      return new Response(
+        renderSandboxUnavailableHtml({
+          projectTitle: projectRow.title,
+          entryFile: backendEntry,
+          reason: '本地沙箱守护进程未启动（默认端口 8788）',
+        }),
+        {
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Content-Security-Policy': "frame-ancestors 'self'; object-src 'none'; base-uri 'none'",
+            'X-Content-Type-Options': 'nosniff',
+          },
+        }
+      );
+    }
+
+    let sandboxPid = status.pid;
+    let sandboxPort = status.port;
+    if (status.state !== 'running' || (!candidateToken && status.versionId !== previewVersionId)) {
+      const dataEnv = buildSandboxDataApiEnv(c.env, origin, projectId, sandboxScope);
+      const syncRes = await syncAndVerifySandbox(c.env, origin, {
+        projectId: sandboxInstanceId,
+        files: previewFiles,
+        entryFile: backendEntry,
+        versionId: previewVersionId,
+        ...dataEnv,
+        rollbackOnFailure: sandboxScope !== 'test',
+      });
+      if (!syncRes.ok) {
+        return new Response(
+          renderSandboxUnavailableHtml({
+            projectTitle: projectRow.title,
+            entryFile: backendEntry,
+            reason: syncRes.error || '沙箱后端启动失败',
+          }),
+          {
+            headers: {
+              'Content-Type': 'text/html; charset=utf-8',
+              'Cache-Control': 'no-store',
+              'Content-Security-Policy': "frame-ancestors 'self'; object-src 'none'; base-uri 'none'",
+              'X-Content-Type-Options': 'nosniff',
+            },
+          }
+        );
+      }
+      sandboxPid = syncRes.pid ?? null;
+      sandboxPort = syncRes.port ?? null;
+    }
+
+    // Split compile path: React/TSX or root index.html compiled cleanly on frontend, proxying /api/* to isolated backend!
+    if (hasCompiledFrontendFiles(previewFiles)) {
+      const html = assembleRunnableHtml(stripBackendFiles(previewFiles), {
+        projectId,
+        cloudScopeId: resolveSandboxD1ScopeKey(projectId, sandboxScope),
+        projectTitle: projectRow.title,
+        versionNum: previewVersionNum,
+        mode: 'studio',
+        apiOrigin: origin,
+        workspaceId,
+        connectors: [],
+        sandboxProxyBase: `${origin}/api/projects/${encodeURIComponent(projectId)}/sandbox/proxy`,
+        sandboxPid,
+        sandboxPort,
+        sandboxScope,
+      });
+      return new Response(html, {
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': "frame-ancestors 'self'; object-src 'none'; base-uri 'none'",
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
+
+    // Classic backend-served public/index.html path
+    const upstreamRes = await proxyRequestToSandbox(
+      c.env,
+      origin,
+      sandboxInstanceId,
+      '/',
+      new Request(`${origin}/api/projects/${encodeURIComponent(projectId)}/sandbox/proxy/`, {
+        method: 'GET',
+      })
+    );
+    const rawHtml = await upstreamRes.text();
+    const bridgedHtml = wrapSandboxPreviewHtml(rawHtml, {
+      projectId,
+      projectTitle: projectRow.title,
+      apiOrigin: origin,
+      workspaceId,
+      sandboxPid,
+      sandboxPort,
+    });
+    return new Response(bridgedHtml, {
+      status: upstreamRes.status >= 400 ? upstreamRes.status : 200,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': "frame-ancestors 'self'; object-src 'none'; base-uri 'none'",
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
   await ensureDefaultConnectors(c.env.DB, workspaceId, origin);
   const connectors = await listWorkspaceConnectors(c.env.DB, workspaceId);
-  const version = mapVersion(verRow);
-  const scopeQuery = c.req.query('scope');
   const cloudScopeId = resolveCloudScopeId(
     projectId,
-    version.dataScope,
+    previewDataScope,
     scopeQuery === 'test' ? 'test' : 'studio'
   );
-  const html = assembleRunnableHtml(version.files, {
+  const html = assembleRunnableHtml(previewFiles, {
     projectId,
     cloudScopeId,
     projectTitle: projectRow.title,
-    versionNum: version.versionNum,
+    versionNum: previewVersionNum,
     mode: 'studio',
     apiOrigin: origin,
     workspaceId,
@@ -2458,20 +3147,37 @@ app.get('/api/projects/:id/preview', async (c) => {
 // Studio AtomsCloud Data Explorer endpoint
 app.get('/api/projects/:id/cloud', async (c) => {
   const projectId = c.req.param('id');
-  const proj = await c.env.DB.prepare('SELECT active_version_id FROM projects WHERE id = ?')
+  const proj = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?')
     .bind(projectId)
-    .first<{ active_version_id: string | null }>();
-  const activeVer = proj?.active_version_id
-    ? await c.env.DB.prepare('SELECT data_scope FROM versions WHERE id = ?')
-        .bind(proj.active_version_id)
-        .first<{ data_scope: string | null }>()
-    : null;
-  const scopeParam = c.req.query('scope');
-  const targetCloudId = resolveCloudScopeId(
-    projectId,
-    activeVer?.data_scope,
-    scopeParam === 'published' ? 'published' : scopeParam === 'test' ? 'test' : 'studio'
+    .first<ProjectRow>();
+  if (!proj) return c.json({ error: '项目不存在' }, 404);
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
   );
+  if (!hasWorkspaceWriteAccess(proj, reqWs)) {
+    return c.json({ error: '无权访问其他工作区的云端数据' }, 403);
+  }
+  const activeVer = proj.active_version_id
+    ? await c.env.DB.prepare('SELECT data_scope, files_json FROM versions WHERE id = ?')
+        .bind(proj.active_version_id)
+        .first<{ data_scope: string | null; files_json: string | null }>()
+    : null;
+  let hasBackend = false;
+  if (activeVer?.files_json) {
+    try {
+      hasBackend = Boolean(detectBackendEntryFile(JSON.parse(activeVer.files_json) as VirtualFiles));
+    } catch {}
+  }
+  const scopeParam = c.req.query('scope');
+  const targetCloudId = hasBackend
+    ? resolveSandboxD1ScopeKey(projectId, scopeParam === 'test' ? 'test' : 'default')
+    : resolveCloudScopeId(
+        projectId,
+        activeVer?.data_scope,
+        scopeParam === 'published' ? 'published' : scopeParam === 'test' ? 'test' : 'studio'
+      );
 
   const { results } = await c.env.DB.prepare(
     'SELECT collection, item_key, value_json, updated_at FROM app_kv_store WHERE project_id = ? ORDER BY collection ASC, updated_at DESC LIMIT 200'
@@ -2498,6 +3204,14 @@ app.get('/api/projects/:id/cloud', async (c) => {
 // AtomsCloud Runtime CRUD API for Generated Apps
 app.get('/api/cloud/:projectId/:collection', async (c) => {
   const { projectId, collection } = c.req.param();
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!(await hasCloudScopeAccess(c.env.DB, projectId, reqWs))) {
+    return c.json({ error: '无权读取其他工作区的应用数据' }, 403);
+  }
   const { results } = await c.env.DB.prepare(
     'SELECT item_key, value_json, updated_at FROM app_kv_store WHERE project_id = ? AND collection = ? ORDER BY updated_at DESC LIMIT 200'
   )
@@ -2517,6 +3231,14 @@ app.get('/api/cloud/:projectId/:collection', async (c) => {
 
 app.get('/api/cloud/:projectId/:collection/:key', async (c) => {
   const { projectId, collection, key } = c.req.param();
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!(await hasCloudScopeAccess(c.env.DB, projectId, reqWs))) {
+    return c.json({ error: '无权读取其他工作区的应用数据' }, 403);
+  }
   const row = await c.env.DB.prepare(
     'SELECT value_json, updated_at FROM app_kv_store WHERE project_id = ? AND collection = ? AND item_key = ?'
   )
@@ -2533,6 +3255,20 @@ app.get('/api/cloud/:projectId/:collection/:key', async (c) => {
 
 app.put('/api/cloud/:projectId/:collection/:key', async (c) => {
   const { projectId, collection, key } = c.req.param();
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!(await hasCloudScopeAccess(c.env.DB, projectId, reqWs))) {
+    return c.json({ error: '无权写入其他工作区的应用数据' }, 403);
+  }
+  if (await projectHasBackendEnforcement(c.env.DB, projectId)) {
+    return c.json(
+      { error: '该项目启用了独立后端服务端校验，禁止浏览器直接写入数据，请通过后端 /api/* 接口提交' },
+      403
+    );
+  }
   const body = await c.req.json<{ value: unknown }>();
   const now = new Date().toISOString();
 
@@ -2550,6 +3286,20 @@ app.put('/api/cloud/:projectId/:collection/:key', async (c) => {
 
 app.delete('/api/cloud/:projectId/:collection/:key', async (c) => {
   const { projectId, collection, key } = c.req.param();
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!(await hasCloudScopeAccess(c.env.DB, projectId, reqWs))) {
+    return c.json({ error: '无权删除其他工作区的应用数据' }, 403);
+  }
+  if (await projectHasBackendEnforcement(c.env.DB, projectId)) {
+    return c.json(
+      { error: '该项目启用了独立后端服务端校验，禁止浏览器直接删除数据，请通过后端 /api/* 接口操作' },
+      403
+    );
+  }
   await c.env.DB.prepare(
     'DELETE FROM app_kv_store WHERE project_id = ? AND collection = ? AND item_key = ?'
   )

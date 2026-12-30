@@ -1,97 +1,84 @@
-# Atoms Demo 工程改造 TODO
+# Atoms Demo · 下一步开发与验收
 
-目标是让用户从一句话生成应用，再连续修改、验证、回退和发布。先解决改版失效和错误结果被当成成功的问题，再扩展可运行的项目类型。
+用户说要用什么框架，Agent 就按要求创建或修改工程。平台负责把工程跑起来，让用户在网页里试用、反馈和继续改。用户没指定框架时保留默认 React。修改已有工程时沿用原技术栈，除非用户明确要求迁移。
 
-这份清单按复刻体验安排。React、通用依赖安装和独立后端沙箱是产品目标，飞书笔试没有指定这些技术。
+## 交付时检查什么
 
-## 接手先看
+| 来源 | 验收要求 |
+| --- | --- |
+| 原题明确要求 | 在线可访问的网页应用，具备类似 Atoms 的操作体验。用户描述需求后由智能体生成代码，网页能预览、实际操作并持久化数据。无需实现注册。 |
+| 原题建议 | 覆盖从初始化到核心操作的流程，展示至少一项延展能力。优先演示现有点选修改或版本回退。 |
+| 原题交付 | 收到任务后 48 小时内提交，建议集中开发 6–8 小时。检查署名副本第 4 节的文档、可测试地址和公开 GitHub 源码链接。核实评审访问权限。附简要设计取舍、完成范围、缺口和优先级。 |
+| 原题评分 | 完成度、工程取舍、使用体验、创新和可交付性。提交前按首次访问者的路径走一遍。 |
+| 评审实际测试 | 2048 首次开局、移动、合并、计分、重开和反馈修复。待办连续两次修改要产生可用的新版本。评审还指出生成物不是 React、缺少真实后台沙箱。 |
+| 本项目的工程目标 | 默认生成 React，支持用户指定技术栈、真实执行项目、持续修改和故障恢复。原题没有指定 Vue、编程语言、沙箱产品或隔离技术。评审没有说明沙箱是否必须能执行任意工程。 |
 
-- 2026-12-30 审查时，工作区有未提交的编译器和 React 运行时改动。`worker/runtime-bridge.ts` 和 `worker/verifier.ts` 已调用 `worker/compiler.ts`。先看 `git status --short` 和 `git diff`，也要检查未跟踪的 `scripts/`。其他分支可能还没有这些文件。
-- 现有普通脚本能使用现代 JavaScript 语法。要补的是模块导入、组件编译、依赖解析和完整的生成流程。保留旧三文件项目的预览和发布能力。
-- 测试者反馈待办筛选连续两次没看到新版本。没有那两次的运行记录，根因未定。下方列出的故障路径要分别验证。
-- 测试者反馈 2048 首次打开就提示游戏结束。反馈修复后，移动、合并、计分和重开通过。保留这些回归用例。
+[本地已完成工作和验收记录](docs/local-sandbox-acceptance-2026-12-30.md)单独存档。复用现有 React 编译、文件补丁、D1、构建任务、版本回退、沙箱管理和浏览器测试。下面只列剩余工作。
 
-## P0 · 先让每次修改都有明确结果
+## 整体方案
 
-### [x] T1 建立可重复的失败用例
+保留工作台和 iframe。新工程从安装依赖到启动服务都在隔离环境里完成。浏览器负责渲染和交互。下面是要实现的流程。
 
-入口在 `tests/core.test.ts`、`src/api.ts`、`worker/agents.ts`。已新建 `tests/browser/` 与 `tests/t1-regression.test.ts`。
+```text
+用户提需求或手动改代码
+  → Worker 从当前版本创建候选版本，保存文件和运行配置
+  → 沙箱管理服务分配独立目录和进程，收集日志
+      ├─ 安装依赖 → 构建 → 启动前端开发服务器
+      └─ 按需启动业务后端 → 经授权的数据接口读写 D1
 
-- [x] 固定一个待办初版，准备已完成和未完成两种数据。第一次要求增加全部、未完成、已完成筛选。第二次要求每项显示数量。保留每次请求、版本号和实际界面结果。（`tests/browser/fixtures.ts`、`tests/browser/run-browser-tests.mjs` + 本地 `wrangler dev` 真实模型 V1→V2→V3 验收均已通过）
-- [x] 用模拟模型响应覆盖只返回总结、代码块截断、只改一个文件和内容完全相同。用模拟事件流覆盖提前结束、缺少版本事件、服务端已保存但浏览器断线。（`tests/t1-regression.test.ts`，13 项回归全过）
-- [x] 增加 2048 行为测试。检查开局可操作、一次移动只合并合法方块、分数变化、无合法移动时才结束、重开清零。使用固定 React 2048 样例及复现初始遮罩缺陷的合成样例（原线上故障在首版 CSS `.overlay { display: flex }` 覆盖 `[hidden]` 中已定位）。
+浏览器里的工作台
+  → iframe 打开独立的预览地址
+      → 代理按本次运行转发页面、静态资源、热更新连接和业务请求
+  → 浏览器和接口测试通过后切换版本
+  → 用户点发布后，公开地址才切换到指定版本
+```
 
-### [x] T2 让构建任务可查询、可恢复
+本地沿用 `pnpm dev:all`。线上另接常驻执行服务。两边复用同一套项目配置和验收用例。旧工程继续使用现有预览方式。新工程构建失败时直接展示原因，不能偷偷切回旧编译器。
 
-入口在 `worker/index.ts`、`worker/run-store.ts`、`migrations/0003_runs_and_scopes.sql`、`src/types.ts`、`src/api.ts`、`src/App.tsx`。
+## P0 · 先在 Mac 跑通一个完整工程
 
-- [x] 持久化任务 ID、项目、基准版本、阶段、状态、错误原因和结果版本（`build_runs` 表 + `GET /api/projects/:id/runs` & `GET /api/projects/:id/runs/:runId`）。日志经 `redactForLog` 排除密钥和连接器凭证。
-- [x] 分开处理用户停止（`POST /api/projects/:id/stop`）和网络断开（SSE 断线不中断 `waitUntil`）。停止时半成品存为草稿（`is_draft = 1, switchActive = false`），保留上一个可用版本。
-- [x] 修正 `streamAgentRun`。返回 `sawTerminal` / `sawVersionOrRace` / `runId` / `parseErrors` / `handlerErrors`；流提前结束或缺失 `version_created` 时自动按 `runId` 轮询服务端恢复，页面生成中刷新（`loadProject`）也自动同步；失败/无改动/草稿态暂停后续排队修改。
-- [x] 同一项目的写入通过 `idempotency_key` 去重与 `commitVersionAtomically`（单次 D1 `batch` + `UNIQUE` 冲突重试 + `expectedBaseVersionId` 冲突检测）保障并发安全。已在本地 `wrangler dev` 实测重复提交仅创建一个版本。
+### 1. 先验证 Mac 能安全执行哪些步骤
 
-### [x] T3 防止旧代码和坏版本被当成成功结果
+- [ ] 从 `sandbox/local-runner.mjs` 和 `sandbox/daemon.mjs` 开始。当前只有后端启动使用了 Seatbelt。现有 `runBuildCommand` 直接启动进程，目前用于语法检查。先统一受限的启动入口，再接安装、构建、测试和开发服务。隔离缺失或启动失败就停止。
+- [ ] 第一轮用固定的 React + Vite + Node 待办工程验证。先用本地依赖缓存。逐项验证包管理器、Vite 和构建工具需要的子进程、文件写入、端口和文件监听。确认子进程也受限制。再验证缺包时能从受控来源下载。安装脚本默认关闭，确实需要时只在隔离环境内执行。
+- [ ] 每次运行只开放自己的工程和临时目录。构建阶段不给业务数据凭证。禁止读取宿主密钥、其他项目和管理接口。限制执行时间、进程数、内存、磁盘和日志。停止或超限时回收整组进程及端口。标明哪些限制只能监测后终止。
+- [ ] 分开管理服务凭证和业务数据凭证。修改 `worker/index.ts` 的 `buildSandboxDataApiEnv` 和 `isAuthorizedSandboxDataRequest`。后端只拿绑定项目、环境和运行实例的短期凭证。服务端逐次校验，停止时撤销。测试跨项目和跨环境读写均被拒绝。
+- [ ] 对照 [Mac 隔离试验](sandbox/IMPLEMENTATION-PLAN.md) 验证签名的 App Sandbox 和 XPC 能否承担上述流程。先前只跑 Node 的方案禁止子进程和网络，不能直接运行 Vite。记录实际通过和受阻的步骤。若本地条件不足，明确显示缺失能力。远程执行需显式配置，禁止自动上传项目或在宿主机裸跑。
 
-入口在 `worker/file-diff.ts`、`worker/agents.ts`、`worker/run-store.ts`、`worker/index.ts`。
+### 2. 按项目配置运行，逐步替换固定入口
 
-- [x] 分开记录模型本轮真正返回的文件（`returnedFiles`）、沿用文件（`inheritedFiles`）和删除文件（`deletedFiles`）。仅总结、空输出、未闭合代码块/标签均标记阻断错误并触发修复，不再静默沿用旧文件通过校验。
-- [x] 通过 `computeFileChanges` 比较候选文件与基准版本。无变化时返回 `run_no_change` 与明确提示，不生成内容相同的成功版本。
-- [x] 修复后仍有阻断错误时，保留诊断和草稿（`draft_saved` + `is_draft = 1`），不切换 `active_version_id`。普通生成、竞赛、手动保存和停止构建统一走 `commitVersionAtomically`。
-- [x] 将任务成功状态、版本写入和当前版本切换放在同一次原子 D1 `batch` 提交中。本地实测待办 V1→V2→V3 及 V1↔V3 回退切换一致。
+- [ ] 先约定一份随版本保存的运行配置。记录工作目录、工具链版本、包管理器、锁文件、安装与构建命令、服务启动命令、端口、路由和就绪检查。先从项目文件和 scripts 读取，缺失部分由 Agent 补齐。平台校验路径和工具是否可用，端口由管理服务分配。
+- [ ] 在 `worker/sandbox-client.ts` 和 `sandbox/daemon.mjs` 之间按运行 ID 同步完整工程。覆盖源码、配置、静态资源和锁文件。支持纯前端、前后端分开启动、一个服务同时返回页面和 API 三种情况。无需给 Vue 单写执行器。
+- [ ] 首次安装后保存锁文件。后续按工具版本和锁文件复用依赖，隔离各项目可写缓存。改源码时只同步差异。依赖或配置变化时重新安装或重启受影响的服务。
+- [ ] 候选版本用独立目录和测试数据。先启动并检查全部服务，再用浏览器实际打开页面。把安装、编译、进程和页面错误脱敏后交给 Agent 修复。失败时销毁候选环境，旧版继续提供服务。禁止先清空运行中版本的文件。
+- [ ] 用 React 和 Vue 3 两个 Vite 工程跑同一流程。分别修改 TSX 和单文件组件，确认页面更新、刷新正常、后端可用。再故意引入一次编译错误，确认旧版仍能操作。Python、Go 等按需接入工具链，实测通过再标为支持。
 
-### [ ] T4 检查用户实际能不能操作
+### 3. 保留 iframe，让页面和接口都指向同一次运行
 
-入口在 `worker/verifier.ts`、`worker/runtime-bridge.ts` 的 `runSmokeProbe`、`src/App.tsx` 与 `tests/browser/run-browser-tests.mjs`。
+- [ ] 修改 `src/App.tsx`、`worker/index.ts` 和 `worker/runtime-bridge.ts`。保留生成中的只读预览。运行就绪后让 iframe 加载独立预览来源。由服务端校验访问权限，绑定项目、版本、环境和运行 ID。页面拿不到工作台凭证或管理端口。
+- [ ] 代理整个页面及其资源。按配置把业务请求转给后端，转发热更新所需的 WebSocket。单服务工程可由同一进程处理全部请求。禁止客户端任意指定代理目标。验证深层路由刷新、动态导入、样式、图片、表单和热更新。
+- [ ] 保留 iframe 的 sandbox 限制。实测模块脚本、跨域请求和浏览器存储。需要同源能力时先落实独立来源隔离。检查双方消息的来源、发送窗口和运行身份。回归点选修改、控制台报错与自动修复。两个版本同时打开时不能串用后端。
 
-- [x] 区分编译通过、页面启动成功、交互验证通过（`VerificationTierStatus`: `compile` / `boot` / `interactive: 'unverified'`）。工作台不再把静态探针误报为交互已验证，并在首屏检测疑似结束遮罩（`suspiciousInitialOverlay`）。
-- [x] 在隔离测试数据上运行 T1 的真实无头 Chrome 浏览器用例（`pnpm run test:browser`），覆盖 2048 规则、初始结束遮罩陷阱、无事件死按钮陷阱、React 多文件待办 V1→V2→V3 与刷新恢复，均不触碰真实订单/支付/通知。
-- [ ] 把浏览器失败步骤、预期、实际结果和报错自动回传给云端 Worker 修复流程并重跑失败用例（注：Cloudflare Workers 免费/标准运行时内未挂接云端无头浏览器，目前仅在本地 CI / `pnpm run test:browser` 离线验收，未闭环接入线上自动修复循环，保持未勾选）。
+### 4. 接回 Agent 的生成和修改流程
 
-### [x] T5 让保存结果可信，隔离不同项目的数据
+- [ ] 统一 `worker/agents.ts` 的指令。当前全栈提示一处要求 React 和 `server/index.mjs`，另一处仍指定 `public/index.html` 和 `src/server.mjs`。新项目只给一个明确约定，旧项目按实际入口启动。
+- [ ] 把“前端用什么框架”和“需不需要后端”分开记录。读取已有文件、依赖、启动命令和当前版本。用户指定 Vue 时不得静默生成 React。工具缺失时说明缺什么，保留原版本。
+- [ ] 普通生成、竞赛、点选修改、手动改源码和反馈修复都要校验候选结果。没有改动就说明原因。失败保留诊断和旧版本。并发修改发生冲突时不要用过期代码覆盖新版本。
 
-入口在 `worker/runtime-bridge.ts` 的 `AtomsCloud`、`worker/index.ts` 的 cloud、preview、publish 和连接器路由、`src/api.ts`。
+## P0 · 交付前跑通公开地址
 
-- [x] 写入和删除严格检查 `res.ok`（HTTP 状态与网络错误抛错 + `ATOMS_CLOUD_STATUS` 事件 + `AtomsCloud.getStatus()`）。读取失败时不返回空数组诱发重写种子数据。已在无头 Chrome 模拟 HTTP 500 验收界面显示报错而非“已保存”。
-- [x] 明确工作区归属校验（`X-Atoms-Workspace` + `hasWorkspaceWriteAccess`），保留免注册体验与公开 `/app/:slug` 只读访问，跨工作区读写/删除返回 `403`（已在本地 `wrangler dev` 实测双工作区 `403/403` 隔离）。
-- [x] 用 `versions.data_scope` 字段替代 `[方案 B]` 标题字符串匹配，按 `default` / `race_b` / `test` / `published` 显式隔离数据范围；发布时仅在发布域为空时从当前预览域初始化快照，后续预览改动与回退不污染已发布数据（已在本地 `wrangler dev` 实测验证）。
+### 5. 让预览和发布都能调用真实后端
 
-## P1 · 支持真正的多文件工程
+- [ ] 发布时使用已验证版本的生产构建产物。静态页面交给静态资源服务。需要服务端渲染或业务接口时启动对应版本的生产服务。禁止把 Vite 开发端口和热更新服务开放到公网。发布失败保留上一版。
 
-### [x] T6 补齐 React、TypeScript 和 ES Modules
+- [ ] 对照 `worker/index.ts` 的预览路由与 `/app/:slug`。当前预览传入 `sandboxProxyBase`，发布页没有传入。补齐发布版 API 转发，按已发布版本选服务。预览改版不能影响已发布页面或数据。
+- [ ] 在 `worker/sandbox-client.ts` 后接线上执行服务。沿用同步、启动、日志、验证、停止和销毁接口。公开工作台不能依赖开发者 Mac 的本机端口。上线前在目标环境验证执行隔离、费用与可用性。未配置时明确报告不可用。
+- [ ] 服务端验证项目、版本、环境和访问身份。预览、竞赛与发布的数据归属要明确。限制资源、文件、网络和凭证访问。测试访问者之间的数据隔离、保存失败、进程退出和服务恢复。
 
-入口在 `worker/compiler.ts`、`scripts/vendor-entry.ts`、`scripts/build-react-runtime.mjs`、`worker/agents.ts`、`worker/verifier.ts`、`worker/runtime-bridge.ts`、`src/api.ts`、`src/App.tsx`。
+### 6. 用真实生成的项目验收
 
-- [x] 跑通 `sucrase` + `acorn` 多文件编译器，导出 `COMPILER_CAPABILITIES` 明确标注支持 JSX/TSX 转译、相对导入、CSS 合并与内置 React 19 + Lucide 运行时，区分 TS 转译与完整 `tsc` 类型检查。
-- [x] 统一 `<file path="...">` 多文件生成、流式解析、修复提示词与源码编辑器动态文件树，移除了旧三文件硬编码限制；保留旧三文件经典项目兼容。
-- [x] 对齐预览、独立发布与离线导出（`GET /api/projects/:id/export`）：导出模式清零 `API_ORIGIN` 走本地存储，不依赖工作台私有路径或 `localhost`；外部包加载失败渲染清晰可见错误横幅而非静默白屏。
-
-### [x] T7 让局部修改保留原有功能
-
-入口在 `worker/file-diff.ts`、`worker/agents.ts`、`src/App.tsx`。
-
-- [x] `selectRelevantContextFiles` 按相关性优先保留完整文件（单文件最高 32,000 字符、总预算 48,000 字符），避免固定截取文件开头截断长文件末尾逻辑。
-- [x] 支持新增、修改、`<delete_file path="..." />` 删除文件及 `FileChangeEntry[]` 差异统计；源码编辑器存在未保存手动改动（`isCodeDirty`）时拦截 AI 发起并提示用户先保存或放弃。
-- [x] 连续改版（V1→V2 筛选→V3 计数）均保留新增、勾选、删除、已有数据与未改动文件。
-
-### [ ] T8 独立构建和后端运行环境
-
-入口在 `sandbox/ARCHITECTURE.md`、`sandbox/local-runner.mjs`、`sandbox/verify-t8.mjs`。
-
-- [x] 在 `sandbox/ARCHITECTURE.md` 明确区分浏览器 iframe 预览、项目构建环境与独立后端执行环境三层边界。
-- [x] 实现本地隔离 Node 进程沙箱 `sandbox/local-runner.mjs`，实测构建（`~22–38ms`）、启动（`~43–86ms`）、内存上限（128MB）、命令超时强杀（`200ms` 限幅实测 `~203ms`）、日志截断、重启（`~57–61ms`）与销毁回收（`~3–4ms`），记录成本与 Cloudflare Containers `.workers.dev` 域名限制。
-- [x] 验证生成代码环境变量白名单隔离（宿主机 `FALLBACK_LLM_API_KEY`、`CLOUDFLARE_API_TOKEN` 等零泄露）与路径穿越防护。
-- [x] 用带服务端 2–80 字符校验与持久化落盘的待办接口完成 `pnpm run test:sandbox` 10/10 项验收（非法输入拒收 `400`、合法写入 `201`、重启换 PID 后数据可读、销毁后进程退出且目录释放）。
-- [ ] 将独立后端沙箱接入线上云端生产环境（Cloudflare Containers 预览端口暴露依赖自定义泛域名 `*.yourdomain.com`，当前 `.workers.dev` 域名未开通，故云端生产接入暂未验证，保持未勾选）。
-
----
-
-## 本次本地验收记录（2026-12-30，未部署、未推送）
-
-| 验收项 | 命令 | 结果 |
-| --- | --- | --- |
-| 单元测试 + T1 回归 | `pnpm run test` | ✅ **25 / 25 通过**（6 suites） |
-| 静态代码检查 | `pnpm run lint` | ✅ **0 warnings, 0 errors**（23 files） |
-| 生产构建 + 类型检查 | `pnpm run build` | ✅ 通过（`atoms-react-runtime.js` 260 KB / gzip 82 KB） |
-| 无头 Chrome 浏览器回归（T1/T4/T5/T6） | `pnpm run test:browser` | ✅ **5 / 5 通过**（2048 规则、2 个 T4 陷阱拦截、React 多文件待办 V1→V2→V3 刷新持久化、HTTP 500 报错诚实性） |
-| T8 独立后端沙箱验收 | `pnpm run test:sandbox` | ✅ **10 / 10 通过**（环境变量隔离、路径穿越防护、服务端校验、重启持久化、销毁释放） |
-| 本地 `wrangler dev` + D1 端到端验收 | 本地脚本（`wrangler dev --local` + `0003_runs_and_scopes.sql`） | ✅ 通过（跨工作区 `403/403`、真实模型 React 待办 V1→V2→V3、幂等去重、任务查询、发布域隔离、无 `localhost` 导出） |
+- [ ] 扩展 `tests/agent-sandbox-acceptance.mjs`，让它能针对独立的线上测试项目运行。保留本地用例。关闭开发用 Mac 后从另一台设备打开公开链接，完成以下操作，记录实际版本、请求、错误和界面结果。
+- [ ] 从空项目生成 React 待办。先增加筛选，再要求显示各分类数量。检查 V1、V2、V3 确实改变了代码和行为。新增、勾选、删除仍可用。刷新不丢数据，回退能恢复旧行为。另测一次手动改源码、保存和重新预览。
+- [ ] 给待办加服务端标题长度校验，直接调用 API 检查非法输入返回 400。把最短长度从 2 改成 5，先只在预览生效，再发布。验证发布版本、回退和数据保留。
+- [ ] 实际生成 2048，检查开局不误报结束、合法合并、分数、无路可走才结束、重开。保留固定样例测试，再验证一次反馈修复能产生可用新版本。
+- [ ] 从公开仓库全新检出并构建。核对部署版本、数据库迁移、README、演示和副本说明。只写实际验证过的能力，区分本地与线上。

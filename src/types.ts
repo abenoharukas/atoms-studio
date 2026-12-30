@@ -60,7 +60,8 @@ export interface ToolCard {
     | 'design_schema'
     | 'verify_dom'
     | 'cloud_bind'
-    | 'auto_repair';
+    | 'auto_repair'
+    | 'sandbox_boot';
   label: string;
   target?: string;
   detail?: string;
@@ -153,7 +154,67 @@ export interface VerificationTierStatus {
   compile: 'pass' | 'fail' | 'unverified';
   boot: 'pass' | 'fail' | 'unverified';
   interactive: 'pass' | 'fail' | 'unverified';
+  backend?: 'pass' | 'fail' | 'unverified';
   details: string[];
+}
+
+export interface SandboxLogEntry {
+  ts: string;
+  stream: string;
+  text: string;
+  bytes: number;
+}
+
+export interface SandboxMetrics {
+  id: string;
+  projectId: string;
+  state: string;
+  pid: number | null;
+  lastPid: number | null;
+  port: number | null;
+  url: string | null;
+  entryFile: string | null;
+  memoryLimitMb: number;
+  createdAt: number;
+  createdAtIso: string;
+  buildDurationMs: number | null;
+  bootDurationMs: number | null;
+  restartDurationMs: number | null;
+  cleanupMs: number | null;
+  buildRuns: number;
+  restartCount: number;
+}
+
+export interface SandboxStatusSnapshot {
+  daemonAvailable: boolean;
+  hasBackendFiles: boolean;
+  entryFile: string | null;
+  exists: boolean;
+  projectId: string;
+  sandboxId?: string;
+  state: string;
+  pid: number | null;
+  port: number | null;
+  url: string | null;
+  versionId: string | null;
+  lastSyncedAt: string | null;
+  lastBuild: {
+    ok: boolean;
+    stage: string;
+    buildDurationMs: number | null;
+    bootDurationMs: number | null;
+    healthStatus?: number;
+    rootStatus?: number;
+    at: string;
+  } | null;
+  lastError: string | null;
+  metrics: SandboxMetrics | null;
+  logs: {
+    entries: SandboxLogEntry[];
+    totalBytes?: number;
+    maxBytes?: number;
+    droppedEntries?: number;
+  };
 }
 
 export interface BuildRunRecord {

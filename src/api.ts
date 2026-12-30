@@ -9,6 +9,7 @@ import type {
   ProjectDetail,
   ProjectSummary,
   ProjectVersion,
+  SandboxStatusSnapshot,
   SelectedElementContext,
   StreamEvent,
   VirtualFiles,
@@ -153,7 +154,7 @@ export async function publishProject(
 ): Promise<{ project: ProjectSummary; publishedUrl: string }> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/publish`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: wsHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ slug, workspaceId: getWorkspaceId() }),
   });
   if (!res.ok) {
@@ -164,10 +165,75 @@ export async function publishProject(
 }
 
 export async function fetchCloudRecords(projectId: string): Promise<CloudRecord[]> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/cloud`);
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/cloud`, {
+    headers: wsHeaders(),
+  });
   if (!res.ok) return [];
   const data = (await res.json()) as { records: CloudRecord[] };
   return data.records || [];
+}
+
+export async function fetchSandboxStatus(projectId: string): Promise<SandboxStatusSnapshot> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/sandbox/status`, {
+    headers: wsHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error('获取沙箱状态失败');
+  }
+  return (await res.json()) as SandboxStatusSnapshot;
+}
+
+export async function syncProjectSandbox(
+  projectId: string,
+  versionId?: string
+): Promise<{ ok: boolean; error?: string; sandbox?: SandboxStatusSnapshot }> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/sandbox/sync`, {
+    method: 'POST',
+    headers: wsHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ versionId, workspaceId: getWorkspaceId() }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    error?: string;
+    sandbox?: SandboxStatusSnapshot;
+  };
+  return {
+    ok: Boolean(res.ok && data.ok),
+    error: data.error,
+    sandbox: data.sandbox,
+  };
+}
+
+export async function restartProjectSandboxApi(
+  projectId: string
+): Promise<{ ok: boolean; error?: string; pid?: number; port?: number }> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/sandbox/restart`, {
+    method: 'POST',
+    headers: wsHeaders(),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    error?: string;
+    pid?: number;
+    port?: number;
+  };
+  return {
+    ok: Boolean(res.ok && data.ok),
+    error: data.error,
+    pid: data.pid,
+    port: data.port,
+  };
+}
+
+export async function stopProjectSandboxApi(
+  projectId: string
+): Promise<{ ok: boolean; error?: string }> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/sandbox/stop`, {
+    method: 'POST',
+    headers: wsHeaders(),
+  });
+  const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+  return { ok: Boolean(res.ok && data.ok), error: data.error };
 }
 
 export async function fetchConnectors(): Promise<{
@@ -231,7 +297,7 @@ export async function pushProjectToGithub(
 ): Promise<{ ok: boolean; repoUrl?: string; pushedFiles?: string[]; error?: string }> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/connectors/github-push`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: wsHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ workspaceId: getWorkspaceId() }),
   });
   return (await res.json()) as {
@@ -245,7 +311,8 @@ export async function pushProjectToGithub(
 export async function fetchSupabaseMigrationSql(projectId: string): Promise<string> {
   const ws = getWorkspaceId();
   const res = await fetch(
-    `/api/projects/${encodeURIComponent(projectId)}/connectors/supabase-sql?workspaceId=${encodeURIComponent(ws)}`
+    `/api/projects/${encodeURIComponent(projectId)}/connectors/supabase-sql?workspaceId=${encodeURIComponent(ws)}`,
+    { headers: wsHeaders() }
   );
   if (!res.ok) return '-- 获取 SQL 失败';
   const data = (await res.json()) as { sql: string };
@@ -308,8 +375,8 @@ export async function adoptRaceWinner(
 }> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/race-adopt`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    headers: wsHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ ...params, workspaceId: getWorkspaceId() }),
   });
   if (!res.ok) throw new Error('采纳胜出方案失败');
   return (await res.json()) as {
@@ -344,6 +411,7 @@ export async function streamAgentRun(params: {
   modelId: string;
   teamMode?: boolean;
   raceMode?: boolean;
+  sandboxMode?: boolean;
   idempotencyKey?: string;
   baseVersionId?: string | null;
   selectedElement?: SelectedElementContext | null;
@@ -362,6 +430,7 @@ export async function streamAgentRun(params: {
       modelId: params.modelId,
       teamMode: params.teamMode,
       raceMode: params.raceMode,
+      sandboxMode: params.sandboxMode,
       idempotencyKey: params.idempotencyKey,
       baseVersionId: params.baseVersionId,
       selectedElement: params.selectedElement || undefined,
@@ -534,7 +603,9 @@ export async function exportStandaloneHtml(
   let doc = '';
   if (projectId) {
     try {
-      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/export`);
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/export`, {
+        headers: wsHeaders(),
+      });
       if (res.ok) {
         doc = await res.text();
       }

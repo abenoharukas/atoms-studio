@@ -6,7 +6,7 @@ import type { StreamEvent } from '../src/types.ts';
 import { extractStreamingFiles, parseGeneratedFiles } from '../worker/agents.ts';
 import { compileVirtualProject } from '../worker/compiler.ts';
 import { parseModelFileOutput } from '../worker/file-diff.ts';
-import { assembleRunnableHtml } from '../worker/runtime-bridge.ts';
+import { assembleRunnableHtml, wrapSandboxPreviewHtml } from '../worker/runtime-bridge.ts';
 import { verifyGeneratedApp } from '../worker/verifier.ts';
 import {
   DEAD_BUTTON_TRAP_FILES,
@@ -422,5 +422,65 @@ describe('T1 & T6 · Compile, Verify & Assemble Runnable HTML for All Fixtures',
       styleMatch[1].includes('[hidden] { display: none !important; }'),
       'Safeguard CSS must remain inside __atoms_styles__ instead of leaking out'
     );
+  });
+
+  it('applies surgical <edit_file> SEARCH/REPLACE hunks cleanly and flags unmatched search targets', () => {
+    const base = {
+      'src/App.tsx': 'export default function App() {\n  const title = "V1 Todo";\n  return <h1>{title}</h1>;\n}\n',
+      'src/styles.css': 'body { color: #111; }\n',
+    };
+    const patchOutput = `<edit_file path="src/App.tsx">
+<<<<<<< SEARCH
+  const title = "V1 Todo";
+=======
+  const title = "V2 Todo (Filtered)";
+>>>>>>> REPLACE
+</edit_file>
+<summary>Updated title surgically</summary>`;
+
+    const okParsed = parseModelFileOutput(patchOutput, base);
+    assert.equal(okParsed.patchErrors.length, 0);
+    assert.equal(okParsed.hasUnclosedBlock, false);
+    assert.ok(okParsed.files['src/App.tsx'].includes('V2 Todo (Filtered)'));
+    assert.deepEqual(okParsed.inheritedFiles, ['src/styles.css']);
+
+    const badPatch = `<edit_file path="src/App.tsx">
+<<<<<<< SEARCH
+  const nonExistentLine = true;
+=======
+  const replaced = false;
+>>>>>>> REPLACE
+</edit_file>`;
+    const badParsed = parseModelFileOutput(badPatch, base);
+    assert.ok(badParsed.patchErrors.length > 0, 'Unmatched SEARCH target must report patchError');
+  });
+
+  it('verifies fullstack Node backend projects and wraps preview HTML with sandbox proxy bridge', () => {
+    const fullstackFiles = {
+      'src/server.mjs': `import http from 'node:http';
+const port = Number(process.env.PORT || 3000);
+http.createServer((req, res) => {
+  if (req.url === '/health') { res.end(JSON.stringify({ ok: true })); return; }
+  res.end('ok');
+}).listen(port, '127.0.0.1');`,
+      'public/index.html': `<!DOCTYPE html><html><head><link rel="stylesheet" href="/styles.css"></head><body><button id="add" onclick="addTodo()">Add</button><script src="/app.js"></script></body></html>`,
+      'public/styles.css': 'body { margin: 0; }',
+      'public/app.js': 'function addTodo() { return fetch("/api/todos"); }',
+    };
+    const report = verifyGeneratedApp(fullstackFiles);
+    assert.equal(report.passed, true, report.blockingErrors.join('; '));
+    assert.ok(report.summaryBadges.includes('Node Backend OK'));
+
+    const bridged = wrapSandboxPreviewHtml(fullstackFiles['public/index.html'], {
+      projectId: 'proj_sbx_1',
+      projectTitle: 'Fullstack Todo',
+      apiOrigin: 'http://127.0.0.1:8787',
+      workspaceId: 'ws_owner',
+      sandboxPid: 12345,
+      sandboxPort: 54321,
+    });
+    assert.ok(bridged.includes('__atoms_sandbox_bridge__'));
+    assert.ok(bridged.includes('/api/projects/proj_sbx_1/sandbox/proxy/styles.css?workspaceId=ws_owner'));
+    assert.ok(bridged.includes('/api/projects/proj_sbx_1/sandbox/proxy/app.js?workspaceId=ws_owner'));
   });
 });

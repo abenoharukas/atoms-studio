@@ -1,5 +1,6 @@
 import type { VirtualFiles, WorkspaceConnector } from '../src/types.ts';
 import { compileVirtualProject } from './compiler.ts';
+import { stripBackendFiles } from './sandbox-client.ts';
 import { sanitizeHtmlAttributes } from './verifier.ts';
 
 export interface AssembleOptions {
@@ -11,14 +12,20 @@ export interface AssembleOptions {
   apiOrigin?: string;
   workspaceId?: string;
   connectors?: WorkspaceConnector[];
+  sandboxProxyBase?: string;
+  sandboxPid?: number | null;
+  sandboxPort?: number | null;
+  sandboxScope?: string;
 }
 
 export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions): string {
-  const compiled = compileVirtualProject(files);
+  // Strip backend server/* source files so preview HTML & exports never contain server source code
+  const frontendFiles = stripBackendFiles(files);
+  const compiled = compileVirtualProject(frontendFiles);
   const defaultBody = compiled.usesReact ? '<div id="root"></div>' : '<div id="app">Empty project</div>';
-  const rawHtml = files['index.html'] || defaultBody;
-  const rawCss = compiled.combinedCss || files['styles.css'] || '';
-  const rawJs = compiled.bundledScript || files['app.js'] || '';
+  const rawHtml = frontendFiles['index.html'] || defaultBody;
+  const rawCss = compiled.combinedCss || frontendFiles['styles.css'] || '';
+  const rawJs = compiled.bundledScript || frontendFiles['app.js'] || '';
   const isExportMode = opts.mode === 'export';
   const rawOrigin = opts.apiOrigin || '';
   const origin = isExportMode ? '' : rawOrigin;
@@ -257,10 +264,19 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
 (function() {
   const PROJECT_ID = ${JSON.stringify(opts.projectId)};
   const CLOUD_ID = ${JSON.stringify(opts.cloudScopeId || opts.projectId)};
+  const WORKSPACE_ID = ${JSON.stringify(opts.workspaceId || '')};
   const API_ORIGIN = ${JSON.stringify(origin)};
   const RUN_MODE = ${JSON.stringify(opts.mode)};
   const USE_CLOUD_API = RUN_MODE !== 'export';
   const LS_PREFIX = 'atoms_cloud_' + CLOUD_ID + '_';
+
+  function cloudHeaders(extra) {
+    var h = Object.assign({}, extra || {});
+    if (WORKSPACE_ID && RUN_MODE === 'studio') {
+      h['X-Atoms-Workspace'] = WORKSPACE_ID;
+    }
+    return h;
+  }
 
   let lastSyncStatus = 'idle';
   let lastError = null;
@@ -352,7 +368,9 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
         return Object.keys(local).map(function(k) { return { key: k, value: local[k] }; });
       }
       try {
-        const res = await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(CLOUD_ID) + '/' + encodeURIComponent(col));
+        const res = await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(CLOUD_ID) + '/' + encodeURIComponent(col), {
+          headers: cloudHeaders()
+        });
         if (!res.ok) {
           throw new Error(await extractHttpError(res));
         }
@@ -398,7 +416,9 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
         return Object.prototype.hasOwnProperty.call(local, k) ? local[k] : null;
       }
       try {
-        const res = await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(CLOUD_ID) + '/' + encodeURIComponent(col) + '/' + encodeURIComponent(k));
+        const res = await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(CLOUD_ID) + '/' + encodeURIComponent(col) + '/' + encodeURIComponent(k), {
+          headers: cloudHeaders()
+        });
         if (res.status === 404) {
           updateCollectionStatus(col, 'cloud', null);
           return null;
@@ -433,7 +453,7 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
       try {
         const res = await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(CLOUD_ID) + '/' + encodeURIComponent(col) + '/' + encodeURIComponent(k), {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: cloudHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ value: value })
         });
         if (!res.ok) {
@@ -471,7 +491,8 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
       }
       try {
         const res = await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(CLOUD_ID) + '/' + encodeURIComponent(col) + '/' + encodeURIComponent(k), {
-          method: 'DELETE'
+          method: 'DELETE',
+          headers: cloudHeaders()
         });
         if (!res.ok) {
           throw new Error(await extractHttpError(res));
@@ -589,8 +610,10 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
         compile: 'pass',
         boot: bootOk ? 'pass' : 'fail',
         interactive: 'unverified',
+        ${opts.sandboxProxyBase ? "backend: 'pass'," : ''}
         details: [
           'compile: pass (compiled on server)',
+          ${opts.sandboxProxyBase ? "'backend: pass (isolated Node sandbox proxy active)'," : ''}
           'boot: ' + (bootOk ? 'pass' : 'fail') + ' (elements=' + allEls + ', controls=' + controls + ', errors=' + bootErrors.length + ')',
           'interactive: unverified (DOM smoke probe does not validate interaction logic)'
         ].concat(
@@ -859,7 +882,77 @@ ${escapedBundleJs}
     appScriptBlock = `${reactVendorTag}<script id="__atoms_app_js__">\n${escapedBundleJs}\n</script>`;
   }
 
-  const headExtras = `${connectorHeadTags.join('\n  ')}\n${styleBlock}\n${sandboxStorageShim}\n${cloudSdkScript}\n${connectorsRuntimeScript}\n${opts.mode === 'studio' ? studioBridgeScript : ''}`;
+  const sandboxProxyShim = opts.sandboxProxyBase
+    ? `
+<script id="__atoms_sandbox_api_shim__">
+(function() {
+  var PROXY_BASE = ${JSON.stringify(opts.sandboxProxyBase.replace(/\/+$/, ''))};
+  var WORKSPACE_ID = ${JSON.stringify(opts.workspaceId || '')};
+  var SANDBOX_SCOPE = ${JSON.stringify(opts.sandboxScope || '')};
+
+  function rewriteApiUrl(inputUrl) {
+    if (typeof inputUrl !== 'string') return inputUrl;
+    var trimmed = inputUrl.trim();
+    if (!trimmed) return inputUrl;
+    if (/^(?:https?:|data:|blob:|ws:|wss:|mailto:|javascript:|#)/i.test(trimmed)) {
+      return inputUrl;
+    }
+    var cleaned = trimmed.replace(/^\\.\\//, '').replace(/^\\/+/, '');
+    if (cleaned.startsWith('api/') || cleaned === 'health' || cleaned.startsWith('api?')) {
+      var sep = cleaned.includes('?') ? '&' : '?';
+      var scopeSuffix = SANDBOX_SCOPE === 'test' ? (sep + 'scope=test') : '';
+      return PROXY_BASE + '/' + cleaned + scopeSuffix;
+    }
+    return inputUrl;
+  }
+
+  var nativeFetch = window.fetch.bind(window);
+  window.fetch = function(input, init) {
+    var target = input;
+    var nextInit = init ? Object.assign({}, init) : {};
+    var isProxied = false;
+    if (typeof input === 'string') {
+      var rewritten = rewriteApiUrl(input);
+      if (rewritten !== input) {
+        target = rewritten;
+        isProxied = true;
+      }
+    }
+    if (isProxied && WORKSPACE_ID) {
+      var h = new Headers(nextInit.headers || {});
+      if (!h.has('X-Atoms-Workspace')) {
+        h.set('X-Atoms-Workspace', WORKSPACE_ID);
+      }
+      if (SANDBOX_SCOPE === 'test' && !h.has('X-Atoms-Data-Scope')) {
+        h.set('X-Atoms-Data-Scope', 'test');
+      }
+      nextInit.headers = h;
+    }
+    return nativeFetch(target, nextInit);
+  };
+
+  if (window.XMLHttpRequest) {
+    var origOpen = XMLHttpRequest.prototype.open;
+    var origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(method, url) {
+      var rewritten = typeof url === 'string' ? rewriteApiUrl(url) : url;
+      this.__atomsProxied = typeof url === 'string' && rewritten !== url;
+      var args = Array.prototype.slice.call(arguments);
+      args[1] = rewritten;
+      return origOpen.apply(this, args);
+    };
+    XMLHttpRequest.prototype.send = function(body) {
+      if (this.__atomsProxied && WORKSPACE_ID) {
+        try { this.setRequestHeader('X-Atoms-Workspace', WORKSPACE_ID); } catch (_) {}
+      }
+      return origSend.call(this, body);
+    };
+  }
+})();
+</script>`
+    : '';
+
+  const headExtras = `${connectorHeadTags.join('\n  ')}\n${styleBlock}\n${sandboxStorageShim}\n${sandboxProxyShim}\n${cloudSdkScript}\n${connectorsRuntimeScript}\n${opts.mode === 'studio' ? studioBridgeScript : ''}`;
 
   if (!/<html[\s>]/i.test(cleanedHtml)) {
     return `<!DOCTYPE html>
@@ -902,4 +995,309 @@ function escapeHtml(text: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+export interface SandboxPreviewBridgeOptions {
+  projectId: string;
+  projectTitle: string;
+  apiOrigin: string;
+  workspaceId: string;
+  sandboxPid?: number | null;
+  sandboxPort?: number | null;
+}
+
+function rewriteRelativeAssetUrl(rawUrl: string, proxyBase: string, workspaceId: string): string {
+  const trimmed = rawUrl.trim();
+  if (
+    !trimmed ||
+    /^(?:https?:|data:|blob:|mailto:|tel:|javascript:|#|\/\/)/i.test(trimmed)
+  ) {
+    return rawUrl;
+  }
+  const normalized = trimmed.replace(/^\.\//, '').replace(/^\/+/, '');
+  const sep = normalized.includes('?') ? '&' : '?';
+  const wsParam = workspaceId ? `${sep}workspaceId=${encodeURIComponent(workspaceId)}` : '';
+  return `${proxyBase}/${normalized}${wsParam}`;
+}
+
+export function wrapSandboxPreviewHtml(
+  rawHtml: string,
+  opts: SandboxPreviewBridgeOptions
+): string {
+  const origin = opts.apiOrigin.replace(/\/+$/, '');
+  const proxyBase = `${origin}/api/projects/${encodeURIComponent(opts.projectId)}/sandbox/proxy`;
+
+  const rewrittenHtml = (rawHtml || '').replace(
+    /\b(href|src)=["']([^"']+)["']/gi,
+    (_full, attr: string, val: string) => {
+      const next = rewriteRelativeAssetUrl(val, proxyBase, opts.workspaceId);
+      return `${attr}="${next}"`;
+    }
+  );
+
+  const bridgeScript = `
+<script id="__atoms_sandbox_bridge__">
+(function() {
+  var PROXY_BASE = ${JSON.stringify(proxyBase)};
+  var WORKSPACE_ID = ${JSON.stringify(opts.workspaceId || '')};
+  var SANDBOX_PID = ${JSON.stringify(opts.sandboxPid ?? null)};
+  var SANDBOX_PORT = ${JSON.stringify(opts.sandboxPort ?? null)};
+  var bootErrors = [];
+
+  function createMemoryStorage() {
+    var store = Object.create(null);
+    return {
+      getItem: function(k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+      setItem: function(k, v) { store[String(k)] = String(v); },
+      removeItem: function(k) { delete store[String(k)]; },
+      clear: function() { store = Object.create(null); },
+      key: function(i) { return Object.keys(store)[i] || null; },
+      get length() { return Object.keys(store).length; }
+    };
+  }
+  try {
+    var probeKey = '__atoms_sbx_ls__';
+    window.localStorage.setItem(probeKey, '1');
+    window.localStorage.removeItem(probeKey);
+  } catch (_) {
+    try { Object.defineProperty(window, 'localStorage', { value: createMemoryStorage(), configurable: true }); } catch (_) {}
+    try { Object.defineProperty(window, 'sessionStorage', { value: createMemoryStorage(), configurable: true }); } catch (_) {}
+  }
+
+  function rewriteSandboxUrl(inputUrl) {
+    if (typeof inputUrl !== 'string') return inputUrl;
+    var trimmed = inputUrl.trim();
+    if (!trimmed) return inputUrl;
+    if (/^(?:https?:|data:|blob:|ws:|wss:|mailto:|javascript:|#)/i.test(trimmed)) {
+      return inputUrl;
+    }
+    var cleaned = trimmed.replace(/^\\.\\//, '').replace(/^\\/+/, '');
+    return PROXY_BASE + '/' + cleaned;
+  }
+
+  var nativeFetch = window.fetch.bind(window);
+  window.fetch = function(input, init) {
+    var target = input;
+    var nextInit = init ? Object.assign({}, init) : {};
+    var isRelative = false;
+
+    if (typeof input === 'string') {
+      var rewritten = rewriteSandboxUrl(input);
+      if (rewritten !== input) {
+        target = rewritten;
+        isRelative = true;
+      }
+    } else if (input instanceof URL) {
+      var href = input.href;
+      if (href.startsWith('null/')) {
+        target = rewriteSandboxUrl(href.slice(4));
+        isRelative = true;
+      }
+    }
+
+    if (isRelative && WORKSPACE_ID) {
+      var h = new Headers(nextInit.headers || {});
+      if (!h.has('X-Atoms-Workspace')) {
+        h.set('X-Atoms-Workspace', WORKSPACE_ID);
+      }
+      nextInit.headers = h;
+    }
+    return nativeFetch(target, nextInit);
+  };
+
+  if (window.XMLHttpRequest) {
+    var origOpen = XMLHttpRequest.prototype.open;
+    var origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(method, url) {
+      var rewritten = typeof url === 'string' ? rewriteSandboxUrl(url) : url;
+      this.__atomsIsSandboxReq = typeof url === 'string' && rewritten !== url;
+      var args = Array.prototype.slice.call(arguments);
+      args[1] = rewritten;
+      return origOpen.apply(this, args);
+    };
+    XMLHttpRequest.prototype.send = function(body) {
+      if (this.__atomsIsSandboxReq && WORKSPACE_ID) {
+        try { this.setRequestHeader('X-Atoms-Workspace', WORKSPACE_ID); } catch (_) {}
+      }
+      return origSend.call(this, body);
+    };
+  }
+
+  function post(payload) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(payload, '*');
+    }
+  }
+
+  window.addEventListener('error', function(ev) {
+    var msg = ev.message || 'Runtime script error';
+    bootErrors.push(msg);
+    post({ type: 'ATOMS_RUNTIME_ERROR', message: msg, line: ev.lineno || 0, col: ev.colno || 0 });
+  });
+
+  window.addEventListener('unhandledrejection', function(ev) {
+    var reason = ev.reason instanceof Error ? ev.reason.message : String(ev.reason || 'Unhandled promise rejection');
+    bootErrors.push(reason);
+    post({ type: 'ATOMS_RUNTIME_ERROR', message: reason, line: 0, col: 0 });
+  });
+
+  function runSandboxSmoke() {
+    try {
+      var allEls = document.body ? document.body.querySelectorAll('*').length : 0;
+      var controls = document.body
+        ? document.body.querySelectorAll('button, input, select, textarea, a[href], [role="button"]').length
+        : 0;
+      var textLen = document.body ? (document.body.innerText || '').trim().length : 0;
+      var bootOk = bootErrors.length === 0 && allEls > 0 && (textLen > 0 || controls > 0);
+      post({
+        type: 'ATOMS_SMOKE_REPORT',
+        ok: bootOk,
+        elementCount: allEls,
+        interactiveCount: controls,
+        textLength: textLen,
+        bootErrors: bootErrors.slice(0, 3),
+        suspiciousInitialOverlay: false,
+        tiers: {
+          compile: 'pass',
+          boot: bootOk ? 'pass' : 'fail',
+          interactive: 'unverified',
+          backend: 'pass',
+          details: [
+            'compile: pass (sandbox node --check)',
+            'backend: pass (isolated process pid=' + SANDBOX_PID + ', port=' + SANDBOX_PORT + ')',
+            'boot: ' + (bootOk ? 'pass' : 'fail') + ' (elements=' + allEls + ', controls=' + controls + ')',
+            'interactive: unverified (use browser checks or interactive preview)'
+          ]
+        }
+      });
+    } catch (_) {}
+  }
+
+  window.addEventListener('DOMContentLoaded', function() {
+    setTimeout(runSandboxSmoke, 320);
+    setTimeout(runSandboxSmoke, 900);
+  });
+  window.addEventListener('load', function() {
+    setTimeout(runSandboxSmoke, 380);
+  });
+
+  var inspectEnabled = false;
+  var hoverBox = null;
+  var hoverTag = null;
+  function ensureOverlay() {
+    if (hoverBox) return;
+    hoverBox = document.createElement('div');
+    hoverBox.id = '__atoms_inspect_box__';
+    hoverBox.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #F59E0B;background:rgba(245,158,11,0.10);border-radius:4px;display:none;transition:all 60ms ease-out;';
+    hoverTag = document.createElement('div');
+    hoverTag.style.cssText = 'position:absolute;top:-24px;left:-2px;background:#F59E0B;color:#0B0D10;font:600 11px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;padding:2px 6px;border-radius:3px;white-space:nowrap;';
+    hoverBox.appendChild(hoverTag);
+    document.body.appendChild(hoverBox);
+  }
+  function buildSelector(el) {
+    if (!el || el === document.body || el === document.documentElement) return 'body';
+    if (el.id && !el.id.startsWith('__atoms')) return '#' + el.id;
+    var tag = el.tagName.toLowerCase();
+    var cls = typeof el.className === 'string'
+      ? el.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2).join('.')
+      : '';
+    return cls ? (tag + '.' + cls) : tag;
+  }
+  window.addEventListener('message', function(ev) {
+    if (ev.data && ev.data.type === 'ATOMS_INSPECT_TOGGLE') {
+      inspectEnabled = Boolean(ev.data.enabled);
+      ensureOverlay();
+      if (!inspectEnabled && hoverBox) hoverBox.style.display = 'none';
+      document.body.style.cursor = inspectEnabled ? 'crosshair' : '';
+    }
+  });
+  document.addEventListener('mousemove', function(ev) {
+    if (!inspectEnabled) return;
+    ensureOverlay();
+    var el = document.elementFromPoint(ev.clientX, ev.clientY);
+    if (!el || el.id === '__atoms_inspect_box__' || el === document.body || el === document.documentElement) {
+      if (hoverBox) hoverBox.style.display = 'none';
+      return;
+    }
+    var rect = el.getBoundingClientRect();
+    hoverBox.style.display = 'block';
+    hoverBox.style.left = rect.left + 'px';
+    hoverBox.style.top = rect.top + 'px';
+    hoverBox.style.width = rect.width + 'px';
+    hoverBox.style.height = rect.height + 'px';
+    hoverTag.textContent = buildSelector(el);
+  }, true);
+  document.addEventListener('click', function(ev) {
+    if (!inspectEnabled) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    var el = ev.target;
+    if (!el || el.nodeType !== 1) return;
+    inspectEnabled = false;
+    if (hoverBox) hoverBox.style.display = 'none';
+    document.body.style.cursor = '';
+    post({
+      type: 'ATOMS_ELEMENT_SELECTED',
+      element: {
+        selector: buildSelector(el),
+        tagName: el.tagName.toLowerCase(),
+        textSnippet: (el.innerText || el.textContent || '').trim().slice(0, 120),
+        outerHTMLSnippet: (el.outerHTML || '').slice(0, 240)
+      }
+    });
+  }, true);
+})();
+</script>`;
+
+  if (/<head[\s>]/i.test(rewrittenHtml)) {
+    return rewrittenHtml.replace(/<head([^>]*)>/i, (m) => `${m}\n${bridgeScript}`);
+  }
+  if (/<html[\s>]/i.test(rewrittenHtml)) {
+    return rewrittenHtml.replace(/<html([^>]*)>/i, (m) => `${m}\n<head>${bridgeScript}</head>`);
+  }
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(opts.projectTitle)}</title>
+  ${bridgeScript}
+</head>
+<body>
+  ${rewrittenHtml}
+</body>
+</html>`;
+}
+
+export function renderSandboxUnavailableHtml(opts: {
+  projectTitle: string;
+  entryFile: string;
+  reason?: string;
+}): string {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(opts.projectTitle)} · 独立后端沙箱未启动</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0B0D10; color: #E2E8F0; font-family: system-ui, -apple-system, sans-serif; padding: 24px; }
+    .card { max-width: 560px; background: #141820; border: 1px solid #263042; border-radius: 14px; padding: 24px; box-shadow: 0 20px 50px rgba(0,0,0,0.45); }
+    h2 { margin: 0 0 10px; font-size: 18px; color: #F8FAFC; }
+    p { margin: 8px 0; font-size: 13.5px; line-height: 1.65; color: #94A3B8; }
+    code { background: #0B0D10; border: 1px solid #263042; color: #38BDF8; padding: 2px 7px; border-radius: 6px; font-size: 12.5px; }
+    pre { background: #0B0D10; border: 1px solid #263042; padding: 12px 14px; border-radius: 10px; color: #A7F3D0; overflow-x: auto; font-size: 12.5px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>⚡ 检测到独立后端工程（<code>${escapeHtml(opts.entryFile)}</code>）</h2>
+    <p>该项目包含独立 Node 服务端代码，需要在本地独立沙箱守护进程中构建并运行预览。</p>
+    ${opts.reason ? `<p>当前状态：<code>${escapeHtml(opts.reason)}</code></p>` : ''}
+    <p>请在终端启动本地全栈模式（同时启动沙箱守护进程与工作台 Worker）：</p>
+    <pre>pnpm run dev:all</pre>
+    <p>或单独启动沙箱服务：<code>pnpm run dev:sandbox</code>，随后点击右侧「同步启动 / 刷新预览」。</p>
+  </div>
+</body>
+</html>`;
 }

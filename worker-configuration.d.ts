@@ -8,6 +8,8 @@ interface __BaseEnv_Env {
 	FALLBACK_LLM_BASE_URL?: string;
 	FALLBACK_LLM_MODEL?: string;
 	FALLBACK_LLM_RACE_MODEL?: string;
+	SANDBOX_DAEMON_URL?: string;
+	SANDBOX_DAEMON_TOKEN?: string;
 }
 declare namespace Cloudflare {
 	interface Env extends __BaseEnv_Env {}

@@ -6,6 +6,7 @@ export interface ParsedModelOutput {
   returnedFiles: VirtualFiles;
   inheritedFiles: string[];
   deletedFiles: string[];
+  patchErrors: string[];
   summary: string;
   hasUnclosedBlock: boolean;
   rawOutputEmpty: boolean;
@@ -175,7 +176,92 @@ export function parseModelFileOutput(
 
   const returnedFiles: VirtualFiles = {};
   const truncatedFiles: VirtualFiles = {};
+  const patchErrors: string[] = [];
   let hasUnclosedBlock = false;
+
+  // 0. Surgical local patch format: <edit_file path="..."> <<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE </edit_file>
+  const editOpenRegex = /<edit_file\s+path=["']([^"']+)["']\s*>/gi;
+  const editTags: Array<{ path: string; tagStart: number; contentStart: number }> = [];
+  let editMatch: RegExpExecArray | null;
+  while ((editMatch = editOpenRegex.exec(bodyForFiles)) !== null) {
+    const norm = normalizeVirtualPath(editMatch[1]);
+    if (!norm) continue;
+    editTags.push({
+      path: norm,
+      tagStart: editMatch.index,
+      contentStart: editMatch.index + editMatch[0].length,
+    });
+  }
+
+  if (editTags.length > 0) {
+    for (let i = 0; i < editTags.length; i++) {
+      const current = editTags[i];
+      const nextStart = i + 1 < editTags.length ? editTags[i + 1].tagStart : bodyForFiles.length;
+      const segment = bodyForFiles.slice(current.contentStart, nextStart);
+      const closeIdx = segment.search(/<\/edit_file>/i);
+      if (closeIdx === -1) {
+        hasUnclosedBlock = true;
+        patchErrors.push(`${current.path} 的 <edit_file> 补丁块未正确闭合 </edit_file>`);
+        continue;
+      }
+      const patchBody = segment.slice(0, closeIdx);
+      let workingContent =
+        returnedFiles[current.path] !== undefined
+          ? returnedFiles[current.path]
+          : normalizedBase[current.path];
+
+      if (workingContent === undefined) {
+        patchErrors.push(`局部补丁目标文件 ${current.path} 不存在，新增文件请使用 <file path="${current.path}">`);
+        continue;
+      }
+
+      const hunkRegex =
+        /<<<<<<<\s*SEARCH\r?\n([\s\S]*?)\r?\n=======\r?\n([\s\S]*?)\r?\n>>>>>>>\s*REPLACE/g;
+      const hunks = Array.from(patchBody.matchAll(hunkRegex));
+      if (hunks.length === 0) {
+        patchErrors.push(`${current.path} 的 <edit_file> 未包含有效的 SEARCH/REPLACE 块`);
+        continue;
+      }
+
+      let appliedAny = false;
+      for (let hIdx = 0; hIdx < hunks.length; hIdx++) {
+        const searchText = hunks[hIdx][1];
+        const replaceText = hunks[hIdx][2];
+        const normWorking = workingContent.replace(/\r\n/g, '\n');
+        const normSearch = searchText.replace(/\r\n/g, '\n');
+        const normReplace = replaceText.replace(/\r\n/g, '\n');
+
+        const exactIdx = normWorking.indexOf(normSearch);
+        if (exactIdx !== -1) {
+          workingContent =
+            normWorking.slice(0, exactIdx) +
+            normReplace +
+            normWorking.slice(exactIdx + normSearch.length);
+          appliedAny = true;
+        } else {
+          // Whitespace-tolerant line-based fallback for minor indentation drift
+          const trimmedSearch = normSearch.trim();
+          const trimmedIdx = trimmedSearch ? normWorking.indexOf(trimmedSearch) : -1;
+          if (trimmedIdx !== -1) {
+            workingContent =
+              normWorking.slice(0, trimmedIdx) +
+              normReplace.trim() +
+              normWorking.slice(trimmedIdx + trimmedSearch.length);
+            appliedAny = true;
+          } else {
+            patchErrors.push(
+              `${current.path} 第 ${hIdx + 1} 个局部补丁未匹配到源码片段（请核对上下文或改用完整 <file> 输出）`
+            );
+          }
+        }
+      }
+
+      if (appliedAny) {
+        returnedFiles[current.path] = workingContent;
+        deletedSet.delete(current.path);
+      }
+    }
+  }
 
   // 1. Primary format: <file path="...">...</file>
   const openTagRegex = /<file\s+path=["']([^"']+)["']\s*>/gi;
@@ -209,7 +295,7 @@ export function parseModelFileOutput(
         deletedSet.delete(current.path);
       }
     }
-  } else {
+  } else if (editTags.length === 0) {
     // 2. Fallback: Named code fences or classic unnamed code fences
     const fences = scanMarkdownFences(bodyForFiles);
     if (fences.length > 0) {
@@ -374,6 +460,7 @@ export function parseModelFileOutput(
     returnedFiles,
     inheritedFiles,
     deletedFiles,
+    patchErrors,
     summary,
     hasUnclosedBlock,
     rawOutputEmpty,
@@ -487,7 +574,13 @@ function scoreContextFilePriority(path: string, promptLower: string): {
   }
 
   const lower = path.toLowerCase();
-  if (/^(?:src\/)?app\.(?:tsx|jsx|ts|js)$/i.test(lower)) {
+  if (/^(?:server\/index|src\/server|backend\/server|server)\.(?:mjs|cjs|js)$/i.test(lower)) {
+    score += 88;
+  } else if (lower.startsWith('server/')) {
+    score += 84;
+  } else if (lower === 'public/index.html') {
+    score += 82;
+  } else if (/^(?:src\/)?app\.(?:tsx|jsx|ts|js)$/i.test(lower)) {
     score += 80;
   } else if (/^src\/components\//i.test(lower)) {
     score += 68;

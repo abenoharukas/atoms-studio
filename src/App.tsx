@@ -35,11 +35,13 @@ import {
   RefreshCw,
   Rocket,
   Save,
+  Server,
   Settings,
   Smartphone,
   Sparkles,
   Square,
   Tablet,
+  Terminal,
   Trash2,
   Trophy,
   Users,
@@ -61,13 +63,17 @@ import {
   fetchProjectDetail,
   fetchProjectRuns,
   fetchProjects,
+  fetchSandboxStatus,
   getWorkspaceId,
   loadCustomLlm,
   publishProject,
+  restartProjectSandboxApi,
   saveCustomLlm,
   saveManualVersion,
   stopProjectRun,
+  stopProjectSandboxApi,
   streamAgentRun,
+  syncProjectSandbox,
 } from './api.ts';
 import type {
   AgentId,
@@ -77,6 +83,7 @@ import type {
   CustomLlmConfig,
   ProjectDetail,
   ProjectSummary,
+  SandboxStatusSnapshot,
   SelectedElementContext,
   ToolCard,
   VirtualFiles,
@@ -85,7 +92,7 @@ import type {
 import { AGENTS, AVAILABLE_MODELS } from './types.ts';
 import { ConnectorLogStream, ConnectorsModal } from './ConnectorsModal.tsx';
 
-type WorkbenchTab = 'preview' | 'code' | 'blueprint' | 'cloud' | 'logs';
+type WorkbenchTab = 'preview' | 'code' | 'blueprint' | 'cloud' | 'sandbox' | 'logs';
 type ViewportSize = 'desktop' | 'tablet' | 'mobile';
 type HomeSectionTab = 'discover' | 'projects' | 'templates';
 type CoverTheme =
@@ -355,6 +362,9 @@ export function App() {
   const [launchpadInput, setLaunchpadInput] = useState<string>('');
   const [teamMode, setTeamMode] = useState<boolean>(true);
   const [raceMode, setRaceMode] = useState<boolean>(false);
+  const [sandboxMode, setSandboxMode] = useState<boolean>(false);
+  const [sandboxStatus, setSandboxStatus] = useState<SandboxStatusSnapshot | null>(null);
+  const [sandboxBusy, setSandboxBusy] = useState<boolean>(false);
   const [isBuilding, setIsBuilding] = useState<boolean>(false);
   const [liveStage, setLiveStage] = useState<LiveStage | null>(null);
   const [liveStream, setLiveStream] = useState<LiveCodeStreamState | null>(null);
@@ -377,8 +387,71 @@ export function App() {
     elementCount: number;
     interactiveCount: number;
     suspiciousInitialOverlay?: boolean;
-    tiers?: { compile: string; boot: string; interactive: string };
+    tiers?: { compile: string; boot: string; interactive: string; backend?: string };
   } | null>(null);
+
+  const refreshSandboxStatus = useCallback(async (projId?: string | null) => {
+    const targetId = projId ?? activeProjectId;
+    if (!targetId) return;
+    try {
+      const snap = await fetchSandboxStatus(targetId);
+      setSandboxStatus(snap);
+    } catch {
+      setSandboxStatus(null);
+    }
+  }, [activeProjectId]);
+
+  const handleSandboxSync = useCallback(async () => {
+    if (!activeProjectId || sandboxBusy) return;
+    setSandboxBusy(true);
+    try {
+      const res = await syncProjectSandbox(activeProjectId);
+      if (res.sandbox) {
+        setSandboxStatus(res.sandbox);
+      } else {
+        await refreshSandboxStatus(activeProjectId);
+      }
+      if (!res.ok) {
+        setToastError(res.error || '沙箱构建或启动失败');
+      } else {
+        setPreviewNonce((n) => n + 1);
+      }
+    } catch (err) {
+      setToastError(err instanceof Error ? err.message : '沙箱同步失败');
+    } finally {
+      setSandboxBusy(false);
+    }
+  }, [activeProjectId, sandboxBusy, refreshSandboxStatus]);
+
+  const handleSandboxRestart = useCallback(async () => {
+    if (!activeProjectId || sandboxBusy) return;
+    setSandboxBusy(true);
+    try {
+      const res = await restartProjectSandboxApi(activeProjectId);
+      await refreshSandboxStatus(activeProjectId);
+      if (!res.ok) {
+        setToastError(res.error || '重启沙箱失败');
+      } else {
+        setPreviewNonce((n) => n + 1);
+      }
+    } finally {
+      setSandboxBusy(false);
+    }
+  }, [activeProjectId, sandboxBusy, refreshSandboxStatus]);
+
+  const handleSandboxStop = useCallback(async () => {
+    if (!activeProjectId || sandboxBusy) return;
+    setSandboxBusy(true);
+    try {
+      const res = await stopProjectSandboxApi(activeProjectId);
+      await refreshSandboxStatus(activeProjectId);
+      if (!res.ok && res.error) {
+        setToastError(res.error);
+      }
+    } finally {
+      setSandboxBusy(false);
+    }
+  }, [activeProjectId, sandboxBusy, refreshSandboxStatus]);
 
   const refreshConnectorLogs = useCallback(async () => {
     const list = await fetchConnectorLogs().catch(() => []);
@@ -562,8 +635,13 @@ export function App() {
           elementCount: Number(data.elementCount || 0),
           interactiveCount: Number(data.interactiveCount || 0),
           suspiciousInitialOverlay: Boolean(data.suspiciousInitialOverlay),
-          tiers: data.tiers as { compile: string; boot: string; interactive: string } | undefined,
+          tiers: data.tiers as
+            | { compile: string; boot: string; interactive: string; backend?: string }
+            | undefined,
         });
+        if (data.tiers?.backend === 'pass' && activeProjectId) {
+          void refreshSandboxStatus(activeProjectId);
+        }
       } else if (data.type === 'ATOMS_CLOUD_STATUS' && data.status === 'error') {
         setToastError(`云端保存失败 (${String(data.collection || '')})：${String(data.error || '网络异常')}`);
       } else if (data.type === 'ATOMS_CLOUD_MUTATED' && activeProjectId) {
@@ -586,17 +664,48 @@ export function App() {
     }
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [activeProjectId, refreshConnectorLogs]);
+  }, [activeProjectId, refreshConnectorLogs, refreshSandboxStatus]);
 
   useEffect(() => {
+    let cancelled = false;
     if (workbenchTab === 'cloud' && activeProjectId) {
-      fetchCloudRecords(activeProjectId).then(setCloudRecords);
+      fetchCloudRecords(activeProjectId).then((recs) => {
+        if (!cancelled) setCloudRecords(recs);
+      });
+    } else if (workbenchTab === 'sandbox' && activeProjectId) {
+      fetchSandboxStatus(activeProjectId)
+        .then((snap) => {
+          if (!cancelled) setSandboxStatus(snap);
+        })
+        .catch(() => {
+          if (!cancelled) setSandboxStatus(null);
+        });
     } else if (workbenchTab === 'logs') {
       fetchConnectorLogs()
-        .then(setConnectorLogs)
+        .then((list) => {
+          if (!cancelled) setConnectorLogs(list);
+        })
         .catch(() => {});
     }
+    return () => {
+      cancelled = true;
+    };
   }, [workbenchTab, activeProjectId]);
+
+  useEffect(() => {
+    if (!activeProjectId || !detail?.project.activeVersionId) return;
+    let cancelled = false;
+    fetchSandboxStatus(activeProjectId)
+      .then((snap) => {
+        if (!cancelled) setSandboxStatus(snap);
+      })
+      .catch(() => {
+        if (!cancelled) setSandboxStatus(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProjectId, detail?.project.activeVersionId]);
 
   useEffect(() => {
     if (!feishuCardPreview) return;
@@ -729,6 +838,7 @@ export function App() {
             modelId: selectedModel,
             teamMode: useTeam,
             raceMode: useRace,
+            sandboxMode,
             idempotencyKey,
             baseVersionId: baseVerId,
             selectedElement: currentOpts?.element,
@@ -965,8 +1075,9 @@ export function App() {
 
       setIsBuilding(false);
       setLiveStage(null);
+      void refreshSandboxStatus(targetProjectId);
     },
-    [selectedModel, customLlm, teamMode, raceMode, detail]
+    [selectedModel, customLlm, teamMode, raceMode, sandboxMode, detail, refreshSandboxStatus]
   );
 
   const handleLaunchNewProject = async (initialPrompt: string) => {
@@ -1525,6 +1636,16 @@ export function App() {
                       <span>{raceMode ? '竞赛模式 · 开' : '竞赛模式'}</span>
                     </button>
 
+                    <button
+                      type="button"
+                      className={`atoms-mode-trigger ${sandboxMode ? 'active' : ''}`}
+                      onClick={() => setSandboxMode((v) => !v)}
+                      title="独立后端沙箱模式：生成 Node 独立服务端 (src/server.mjs) + 前端并在本地隔离沙箱构建启动"
+                    >
+                      <Server size={13} />
+                      <span>{sandboxMode ? '后端沙箱 · 开' : '后端沙箱'}</span>
+                    </button>
+
                     {enabledConnectorCount > 0 && (
                       <button
                         type="button"
@@ -2025,6 +2146,17 @@ export function App() {
                         <Trophy size={12.5} />
                         <span>{raceMode ? '竞赛·开' : '竞赛'}</span>
                       </button>
+
+                      <button
+                        type="button"
+                        className={`atoms-mode-trigger ${sandboxMode ? 'active' : ''}`}
+                        style={{ height: 28, fontSize: 12, padding: '0 9px' }}
+                        onClick={() => setSandboxMode((v) => !v)}
+                        title="独立后端沙箱：生成并运行独立 Node 服务端 (src/server.mjs) 与持久化 API"
+                      >
+                        <Server size={12.5} />
+                        <span>{sandboxMode ? '沙箱·开' : '沙箱'}</span>
+                      </button>
                     </div>
 
                     <div className="atoms-chatbox-actions" style={{ gap: 6 }}>
@@ -2091,6 +2223,21 @@ export function App() {
                     >
                       <Database size={13} />
                       <span>Atoms Cloud ({detail.cloudRecordCount})</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`tab-btn ${workbenchTab === 'sandbox' ? 'active' : ''}`}
+                      onClick={() => setWorkbenchTab('sandbox')}
+                    >
+                      <Terminal size={13} />
+                      <span>
+                        沙箱后端
+                        {sandboxStatus?.state === 'running'
+                          ? ` · :${sandboxStatus.port}`
+                          : sandboxStatus?.hasBackendFiles
+                            ? ' · 未启动'
+                            : ''}
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -2336,7 +2483,9 @@ export function App() {
                                 {smokeReport.suspiciousInitialOverlay
                                   ? '⚠ 首屏检测到疑似结束遮罩'
                                   : smokeReport.ok
-                                    ? `🔒 编译/启动通过 · 交互未验证 (${smokeReport.interactiveCount} 控件)`
+                                    ? smokeReport.tiers?.backend === 'pass'
+                                      ? `🐳 后端沙箱运行中 · 启动通过 (${smokeReport.interactiveCount} 控件)`
+                                      : `🔒 编译/启动通过 · 交互未验证 (${smokeReport.interactiveCount} 控件)`
                                     : '⚠ 沙盒启动检测异常'}
                               </span>
                             )
@@ -2673,7 +2822,207 @@ export function App() {
                   </div>
                 )}
 
-                {/* Tab 5: Live Connector Execution Audit Logs & Feishu Interactive Card Preview */}
+                {/* Tab 5: Local Isolated Backend Sandbox Console */}
+                {workbenchTab === 'sandbox' && (
+                  <div className="panel-scroll">
+                    <div style={{ maxWidth: 960, margin: '0 auto', display: 'grid', gap: 16 }}>
+                      <div
+                        style={{
+                          background: 'var(--bg-card)',
+                          border: '1px solid var(--border-subtle)',
+                          borderRadius: 12,
+                          padding: 18,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 12,
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <div>
+                            <div style={{ fontSize: 15, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8 }}>
+                              <Server size={16} />
+                              <span>独立后端运行沙箱（Local Sandbox Daemon）</span>
+                              <span
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: 600,
+                                  padding: '2px 8px',
+                                  borderRadius: 999,
+                                  background:
+                                    sandboxStatus?.state === 'running'
+                                      ? 'rgba(5, 150, 105, 0.12)'
+                                      : sandboxStatus?.daemonAvailable
+                                        ? 'rgba(245, 158, 11, 0.14)'
+                                        : 'rgba(148, 163, 184, 0.18)',
+                                  color:
+                                    sandboxStatus?.state === 'running'
+                                      ? 'var(--emerald)'
+                                      : sandboxStatus?.daemonAvailable
+                                        ? '#B45309'
+                                        : 'var(--text-secondary)',
+                                }}
+                              >
+                                {sandboxStatus?.state === 'running'
+                                  ? `运行中 · PID ${sandboxStatus.pid} · :${sandboxStatus.port}`
+                                  : sandboxStatus?.daemonAvailable
+                                    ? `守护进程在线 · 当前状态: ${sandboxStatus.state}`
+                                    : '守护进程未启动'}
+                              </span>
+                            </div>
+                            <p style={{ margin: '6px 0 0', fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                              隔离 Node 子进程（128MB 堆上限、白名单环境变量剥离宿主机密钥、独立 data 目录跨版本持久化）。本地一键启动命令：<code>pnpm run dev:all</code>
+                            </p>
+                          </div>
+
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              className="tab-btn active"
+                              disabled={sandboxBusy || !sandboxStatus?.hasBackendFiles}
+                              onClick={() => void handleSandboxSync()}
+                            >
+                              <RefreshCw size={13} />
+                              <span>{sandboxBusy ? '执行中...' : '同步构建并启动'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="tab-btn"
+                              disabled={sandboxBusy || sandboxStatus?.state !== 'running'}
+                              onClick={() => void handleSandboxRestart()}
+                              title="重启后端进程，保留 SANDBOX_DATA_DIR 中的持久化数据"
+                            >
+                              <span>重启（保留数据）</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="tab-btn"
+                              disabled={sandboxBusy || sandboxStatus?.state !== 'running'}
+                              onClick={() => void handleSandboxStop()}
+                            >
+                              <span>停止</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="tab-btn"
+                              disabled={sandboxBusy}
+                              onClick={() => void refreshSandboxStatus(activeProjectId)}
+                            >
+                              <span>刷新状态</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        <div
+                          style={{
+                            marginTop: 14,
+                            display: 'grid',
+                            gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
+                            gap: 10,
+                          }}
+                        >
+                          <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--bg-subtle)' }}>
+                            <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>后端入口文件</div>
+                            <div style={{ fontSize: 13, fontWeight: 600, marginTop: 3 }}>
+                              {sandboxStatus?.entryFile || '未检测到（纯前端项目）'}
+                            </div>
+                          </div>
+                          <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--bg-subtle)' }}>
+                            <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>最近语法构建耗时</div>
+                            <div style={{ fontSize: 13, fontWeight: 600, marginTop: 3 }}>
+                              {sandboxStatus?.metrics?.buildDurationMs != null
+                                ? `${sandboxStatus.metrics.buildDurationMs} ms`
+                                : '—'}
+                            </div>
+                          </div>
+                          <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--bg-subtle)' }}>
+                            <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>最近启动健康检查</div>
+                            <div style={{ fontSize: 13, fontWeight: 600, marginTop: 3 }}>
+                              {sandboxStatus?.metrics?.bootDurationMs != null
+                                ? `${sandboxStatus.metrics.bootDurationMs} ms`
+                                : '—'}
+                            </div>
+                          </div>
+                          <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--bg-subtle)' }}>
+                            <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>构建 / 重启次数</div>
+                            <div style={{ fontSize: 13, fontWeight: 600, marginTop: 3 }}>
+                              {sandboxStatus?.metrics
+                                ? `${sandboxStatus.metrics.buildRuns} 次构建 / ${sandboxStatus.metrics.restartCount} 次重启`
+                                : '—'}
+                            </div>
+                          </div>
+                        </div>
+
+                        {sandboxStatus?.lastError && (
+                          <div
+                            style={{
+                              marginTop: 12,
+                              padding: '10px 12px',
+                              borderRadius: 8,
+                              background: 'rgba(239, 68, 68, 0.08)',
+                              border: '1px solid rgba(239, 68, 68, 0.25)',
+                              color: '#B91C1C',
+                              fontSize: 12.5,
+                              whiteSpace: 'pre-wrap',
+                            }}
+                          >
+                            最近错误：{sandboxStatus.lastError}
+                          </div>
+                        )}
+                      </div>
+
+                      <div
+                        style={{
+                          background: '#0B0D10',
+                          color: '#E2E8F0',
+                          borderRadius: 12,
+                          border: '1px solid #1E293B',
+                          overflow: 'hidden',
+                        }}
+                      >
+                        <div
+                          style={{
+                            padding: '10px 14px',
+                            borderBottom: '1px solid #1E293B',
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            fontSize: 12,
+                            color: '#94A3B8',
+                          }}
+                        >
+                          <span>隔离沙箱运行日志（上限 64 KiB 环形缓冲）</span>
+                          <span>{sandboxStatus?.logs?.entries?.length ?? 0} 条日志</span>
+                        </div>
+                        <pre
+                          style={{
+                            margin: 0,
+                            padding: 14,
+                            maxHeight: 360,
+                            overflow: 'auto',
+                            fontSize: 12,
+                            lineHeight: 1.55,
+                            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                          }}
+                        >
+                          {sandboxStatus?.logs?.entries && sandboxStatus.logs.entries.length > 0
+                            ? sandboxStatus.logs.entries
+                                .map((e) => `[${e.ts.slice(11, 19)}] [${e.stream}] ${e.text.trimEnd()}`)
+                                .join('\n')
+                            : sandboxStatus?.hasBackendFiles
+                              ? '暂无输出日志，点击上方「同步构建并启动」即可在本地隔离沙箱中运行后端。'
+                              : '当前项目为前端/React 应用；如需带独立 Node API 后端的应用，请打开左下角「沙箱」开关或在需求中说明“带独立后端/服务端校验”。'}
+                        </pre>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Tab 6: Live Connector Execution Audit Logs & Feishu Interactive Card Preview */}
                 {workbenchTab === 'logs' && (
                   <div className="panel-scroll">
                     <div style={{ maxWidth: 960, margin: '0 auto' }}>
