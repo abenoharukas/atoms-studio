@@ -54,16 +54,19 @@ import {
   createProject,
   deleteProject,
   exportStandaloneHtml,
+  fetchBuildRun,
   fetchCloudRecords,
   fetchConnectorLogs,
   fetchConnectors,
   fetchProjectDetail,
+  fetchProjectRuns,
   fetchProjects,
   getWorkspaceId,
   loadCustomLlm,
   publishProject,
   saveCustomLlm,
   saveManualVersion,
+  stopProjectRun,
   streamAgentRun,
 } from './api.ts';
 import type {
@@ -120,22 +123,55 @@ function formatModelShort(modelId?: string): string {
   return found ? found.label : modelId.split('/').pop() || modelId;
 }
 
+function pickPrimaryCodeFile(files: VirtualFiles): string {
+  const preferred = [
+    'src/App.tsx',
+    'src/App.jsx',
+    'App.tsx',
+    'App.jsx',
+    'index.html',
+    'src/main.tsx',
+    'app.js',
+  ];
+  for (const cand of preferred) {
+    if (files[cand] !== undefined) return cand;
+  }
+  return Object.keys(files)[0] || 'index.html';
+}
+
 function buildProgressivePreviewHtml(files: VirtualFiles): string {
   const rawHtml = files['index.html'] || '';
-  const safeHtml = rawHtml
-    .replace(/<link[^>]+href=["']\.?\/?styles\.css["'][^>]*>/gi, '')
+  const reactSource =
+    files['src/App.tsx'] || files['src/App.jsx'] || files['App.tsx'] || files['App.jsx'] || '';
+  let safeHtml = rawHtml
+    .replace(/<link\b[^>]*href=["'](?!https?:\/\/)[^"']+\.css["'][^>]*>/gi, '')
     .replace(/<link[^>]+fonts\.(?:googleapis|gstatic)\.com[^>]*>/gi, '')
     .replace(/<script[\s\S]*?<\/script>/gi, '')
     .replace(/<script[\s\S]*$/gi, '')
     .replace(/\bclass="([^"]*?)\s+id=([a-zA-Z0-9_-]+)"/gi, 'class="$1" id="$2"');
-  const css = (files['styles.css'] || '').replace(
-    /@import\s+url\([^)]*fonts\.googleapis\.com[^)]*\)\s*;?/gi,
-    ''
-  );
+  const rawCss = files['src/styles.css'] || files['styles.css'] || '';
+  const css = rawCss
+    .replace(/@import\s+url\([^)]*fonts\.googleapis\.com[^)]*\)\s*;?/gi, '')
+    .replace(/<\/?style[^>]*>/gi, '');
   const styleTag = `<style>
   body { margin: 0; font-family: system-ui, -apple-system, sans-serif; transition: background-color 0.2s, color 0.2s; }
+  [hidden] { display: none !important; }
   ${css}
 </style>`;
+
+  if (reactSource && (!safeHtml.trim() || /<div\s+id=["']root["']\s*>\s*<\/div>/i.test(safeHtml))) {
+    const lineCount = reactSource.split('\n').length;
+    const previewNotice = `<div style="min-height:100vh;display:grid;place-items:center;padding:24px;box-sizing:border-box;">
+      <div style="max-width:440px;width:100%;padding:22px 24px;border-radius:16px;background:rgba(15,20,28,0.88);color:#F3F1EC;border:1px solid rgba(245,158,11,0.35);box-shadow:0 18px 40px rgba(0,0,0,0.22);font-family:system-ui,-apple-system,sans-serif;">
+        <div style="font-size:12px;font-weight:700;color:#F59E0B;letter-spacing:0.08em;margin-bottom:6px;">REACT 19 · TSX COMPILING LIVE</div>
+        <div style="font-size:15px;font-weight:600;margin-bottom:6px;">正在流式编写并编译 React 组件树 (${lineCount} 行)...</div>
+        <div style="font-size:12.5px;color:#94A3B8;line-height:1.5;">样式表已同步就绪，待 JSX 模块闭合后立即通过 Sucrase 编译挂载可交互沙盒。</div>
+      </div>
+    </div>`;
+    safeHtml = safeHtml.trim()
+      ? safeHtml.replace(/<div\s+id=["']root["']\s*>\s*<\/div>/i, `<div id="root">${previewNotice}</div>`)
+      : previewNotice;
+  }
 
   if (/<html[\s>]/i.test(safeHtml)) {
     if (/<\/head>/i.test(safeHtml)) {
@@ -340,6 +376,8 @@ export function App() {
     ok: boolean;
     elementCount: number;
     interactiveCount: number;
+    suspiciousInitialOverlay?: boolean;
+    tiers?: { compile: string; boot: string; interactive: string };
   } | null>(null);
 
   const refreshConnectorLogs = useCallback(async () => {
@@ -401,6 +439,7 @@ export function App() {
           d.versions.find((v) => v.id === d.project.activeVersionId) || d.versions[0] || null;
         if (ver) {
           setDraftFiles(ver.files);
+          setActiveCodeFile(pickPrimaryCodeFile(ver.files));
           setIsCodeDirty(false);
         } else {
           setDraftFiles({});
@@ -412,6 +451,38 @@ export function App() {
           if (pushHistory && window.location.pathname !== targetPath) {
             window.history.pushState({ view: 'chat', projectId }, '', targetPath);
           }
+        }
+        // T2 Recovery on page reload mid-build: poll until background run finishes
+        if (d.project.status === 'building') {
+          setIsBuilding(true);
+          setLiveStage({
+            agentId: 'alex',
+            statusText: '检测到后台仍有进行中的构建任务，正在自动同步状态...',
+          });
+          void (async () => {
+            for (let i = 0; i < 36; i++) {
+              await new Promise((r) => setTimeout(r, 2500));
+              try {
+                const polled = await fetchProjectDetail(projectId);
+                setDetail(polled);
+                if (polled.project.status !== 'building') {
+                  const latestVer =
+                    polled.versions.find((v) => v.id === polled.project.activeVersionId) ||
+                    polled.versions[0] ||
+                    null;
+                  if (latestVer) {
+                    setDraftFiles(latestVer.files);
+                    setActiveCodeFile(pickPrimaryCodeFile(latestVer.files));
+                    setIsCodeDirty(false);
+                    setPreviewNonce((n) => n + 1);
+                  }
+                  setIsBuilding(false);
+                  setLiveStage(null);
+                  break;
+                }
+              } catch {}
+            }
+          })();
         }
       } catch (err) {
         setToastError(err instanceof Error ? err.message : '加载项目失败');
@@ -490,7 +561,11 @@ export function App() {
           ok: Boolean(data.ok),
           elementCount: Number(data.elementCount || 0),
           interactiveCount: Number(data.interactiveCount || 0),
+          suspiciousInitialOverlay: Boolean(data.suspiciousInitialOverlay),
+          tiers: data.tiers as { compile: string; boot: string; interactive: string } | undefined,
         });
+      } else if (data.type === 'ATOMS_CLOUD_STATUS' && data.status === 'error') {
+        setToastError(`云端保存失败 (${String(data.collection || '')})：${String(data.error || '网络异常')}`);
       } else if (data.type === 'ATOMS_CLOUD_MUTATED' && activeProjectId) {
         fetchCloudRecords(activeProjectId).then((recs) => {
           setCloudRecords(recs);
@@ -544,6 +619,9 @@ export function App() {
   };
 
   const handleStopBuild = useCallback(async () => {
+    if (activeProjectId) {
+      void stopProjectRun(activeProjectId);
+    }
     runAbortRef.current?.abort();
     runAbortRef.current = null;
     setQueuedPrompts([]);
@@ -637,19 +715,29 @@ export function App() {
             : '⚡ Alex 直出模式已启动，正在直接流式编写多文件源码...',
         });
 
+        const baselineVerCount = detail?.versions.length ?? 0;
+        const baseVerId = detail?.project.activeVersionId ?? null;
+        const idempotencyKey = `idem_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+        let sawTerminalEvent = false;
+        let runSucceeded = false;
+        let activeRunId: string | null = null;
+
         try {
-          await streamAgentRun({
+          const streamRes = await streamAgentRun({
             projectId: targetProjectId,
             prompt: currentPrompt,
             modelId: selectedModel,
             teamMode: useTeam,
             raceMode: useRace,
+            idempotencyKey,
+            baseVersionId: baseVerId,
             selectedElement: currentOpts?.element,
             autoHealError: currentOpts?.healError,
             customLlm,
             signal: abortCtrl.signal,
             onEvent: (ev) => {
               if (ev.type === 'run_started') {
+                activeRunId = ev.runId;
                 setDetail((prev) =>
                   prev && prev.project.id === targetProjectId
                     ? { ...prev, messages: [...prev.messages, ev.userMessage] }
@@ -672,12 +760,11 @@ export function App() {
                   setDraftFiles(ev.files);
                   setActiveCodeFile(ev.currentFile);
                   setIsCodeDirty(false);
-                  const htmlCandidate = ev.files['index.html'] || '';
+                  const hasRenderable =
+                    (ev.files['index.html'] || '').trim().length > 20 ||
+                    (ev.files['src/App.tsx'] || ev.files['src/App.jsx'] || '').trim().length > 20;
                   const now = Date.now();
-                  if (
-                    htmlCandidate.trim().length > 24 &&
-                    now - lastPreviewPaintRef.current >= 420
-                  ) {
+                  if (hasRenderable && now - lastPreviewPaintRef.current >= 420) {
                     lastPreviewPaintRef.current = now;
                     setStreamingSrcDoc(buildProgressivePreviewHtml(ev.files));
                   }
@@ -691,6 +778,8 @@ export function App() {
                     : { ...prev, messages: [...prev.messages, ev.message] };
                 });
               } else if (ev.type === 'version_created') {
+                sawTerminalEvent = true;
+                runSucceeded = true;
                 setLiveStream(null);
                 setStreamingSrcDoc(null);
                 setDetail((prev) => {
@@ -706,10 +795,13 @@ export function App() {
                   return [ev.project, ...rest];
                 });
                 setDraftFiles(ev.version.files);
+                setActiveCodeFile(pickPrimaryCodeFile(ev.version.files));
                 setIsCodeDirty(false);
                 setWorkbenchTab('preview');
                 setPreviewNonce((n) => n + 1);
               } else if (ev.type === 'race_ready') {
+                sawTerminalEvent = true;
+                runSucceeded = true;
                 setLiveStream(null);
                 setStreamingSrcDoc(null);
                 const [verA, verB] = ev.versions;
@@ -729,19 +821,124 @@ export function App() {
                   return [ev.project, ...rest];
                 });
                 setDraftFiles(verA.files);
+                setActiveCodeFile(pickPrimaryCodeFile(verA.files));
                 setIsCodeDirty(false);
                 setWorkbenchTab('preview');
                 setPreviewNonce((n) => n + 1);
+              } else if (ev.type === 'run_no_change') {
+                sawTerminalEvent = true;
+                runSucceeded = false;
+                setLiveStream(null);
+                setStreamingSrcDoc(null);
+                setToastError(`未产生改动：${ev.reason}`);
+              } else if (ev.type === 'draft_saved') {
+                sawTerminalEvent = true;
+                runSucceeded = false;
+                setLiveStream(null);
+                setStreamingSrcDoc(null);
+                setToastError(`校验未通过（已存草稿、保留原可用版本）：${ev.reason}`);
+              } else if (ev.type === 'run_completed') {
+                sawTerminalEvent = true;
+                runSucceeded = true;
               } else if (ev.type === 'run_error') {
+                sawTerminalEvent = true;
+                runSucceeded = false;
                 setLiveStream(null);
                 setStreamingSrcDoc(null);
                 setToastError(`构建异常：${ev.error}`);
               }
             },
           });
+          if (streamRes.runId) activeRunId = streamRes.runId;
+          if (streamRes.sawTerminal && streamRes.sawVersionOrRace) {
+            sawTerminalEvent = true;
+          } else if (streamRes.terminalType === 'run_completed' && !streamRes.sawVersionOrRace) {
+            // Missing version_created event: trigger server recovery query
+            sawTerminalEvent = false;
+          }
+          if (streamRes.parseErrors > 0 || streamRes.handlerErrors.length > 0) {
+            console.warn('[Atoms SSE diagnostics]', {
+              parseErrors: streamRes.parseErrors,
+              handlerErrors: streamRes.handlerErrors,
+            });
+          }
         } catch (err) {
-          if (!abortCtrl.signal.aborted) {
+          if (!abortCtrl.signal.aborted && sawTerminalEvent) {
             setToastError(err instanceof Error ? err.message : 'Agent 执行失败');
+          }
+        }
+
+        // T2 Recovery: if SSE stream dropped early or missed version_created, query build_run & versions!
+        if (!sawTerminalEvent && !abortCtrl.signal.aborted) {
+          setLiveStage({
+            agentId: 'alex',
+            statusText: '流连接波动，正在按任务 ID 查询服务端构建状态...',
+          });
+          for (let attempt = 0; attempt < 36; attempt++) {
+            if (abortCtrl.signal.aborted) break;
+            await new Promise((r) => setTimeout(r, 2500));
+            try {
+              if (activeRunId) {
+                const runInfo = await fetchBuildRun(targetProjectId, activeRunId);
+                if (runInfo.run.status !== 'running') {
+                  const polled = await fetchProjectDetail(targetProjectId);
+                  setDetail(polled);
+                  setProjects((prev) => [
+                    polled.project,
+                    ...prev.filter((p) => p.id !== polled.project.id),
+                  ]);
+                  if (runInfo.run.status === 'completed' && runInfo.version) {
+                    runSucceeded = true;
+                    setDraftFiles(runInfo.version.files);
+                    setActiveCodeFile(pickPrimaryCodeFile(runInfo.version.files));
+                    setIsCodeDirty(false);
+                    setWorkbenchTab('preview');
+                    setPreviewNonce((n) => n + 1);
+                  } else if (runInfo.run.status === 'no_change') {
+                    setToastError(
+                      `未产生改动：${runInfo.run.errorMessage || '模型输出与原版本一致'}`
+                    );
+                  } else if (runInfo.run.status === 'draft_saved') {
+                    setToastError(
+                      `校验未通过（已存草稿、保留原版本）：${runInfo.run.errorMessage || ''}`
+                    );
+                  } else if (runInfo.run.status === 'failed') {
+                    setToastError(`构建失败：${runInfo.run.errorMessage || '未知错误'}`);
+                  }
+                  break;
+                }
+              } else {
+                const [polled, runs] = await Promise.all([
+                  fetchProjectDetail(targetProjectId),
+                  fetchProjectRuns(targetProjectId),
+                ]);
+                const latestRun = runs[0];
+                if (latestRun) activeRunId = latestRun.id;
+                if (
+                  polled.versions.length > baselineVerCount ||
+                  polled.project.status !== 'building'
+                ) {
+                  setDetail(polled);
+                  if (polled.versions.length > baselineVerCount) runSucceeded = true;
+                  const ver =
+                    polled.versions.find((v) => v.id === polled.project.activeVersionId) ||
+                    polled.versions[0] ||
+                    null;
+                  if (ver) {
+                    setDraftFiles(ver.files);
+                    setActiveCodeFile(pickPrimaryCodeFile(ver.files));
+                    setIsCodeDirty(false);
+                    setWorkbenchTab('preview');
+                    setPreviewNonce((n) => n + 1);
+                  }
+                  setProjects((prev) => [
+                    polled.project,
+                    ...prev.filter((p) => p.id !== polled.project.id),
+                  ]);
+                  break;
+                }
+              }
+            } catch {}
           }
         }
 
@@ -751,7 +948,11 @@ export function App() {
         setLiveStream(null);
         setStreamingSrcDoc(null);
 
-        if (!abortCtrl.signal.aborted && queuedPromptsRef.current.length > 0) {
+        // T2: Pause queued follow-up edits if this run failed/no_change/draft_saved so we never silently run on stale version!
+        if (!runSucceeded && queuedPromptsRef.current.length > 0 && !abortCtrl.signal.aborted) {
+          setToastError('当前轮未生成有效新版本，已暂停后续排队修改，避免基于旧版本继续覆盖。');
+          currentPrompt = undefined;
+        } else if (!abortCtrl.signal.aborted && queuedPromptsRef.current.length > 0) {
           const [nextPrompt, ...rest] = queuedPromptsRef.current;
           queuedPromptsRef.current = rest;
           setQueuedPrompts(rest);
@@ -765,7 +966,7 @@ export function App() {
       setIsBuilding(false);
       setLiveStage(null);
     },
-    [selectedModel, customLlm, teamMode, raceMode]
+    [selectedModel, customLlm, teamMode, raceMode, detail]
   );
 
   const handleLaunchNewProject = async (initialPrompt: string) => {
@@ -803,6 +1004,10 @@ export function App() {
   const handleSendChat = async () => {
     const trimmed = chatInput.trim();
     if (!trimmed || !activeProjectId) return;
+    if (isCodeDirty) {
+      setToastError('源码编辑器中有未保存的手动改动，请先点击「保存版本」或切回原版本后再发起 AI 修改。');
+      return;
+    }
     setChatInput('');
 
     if (isBuilding) {
@@ -1623,7 +1828,13 @@ export function App() {
                   <button
                     type="button"
                     className="pill-btn"
-                    onClick={() => exportStandaloneHtml(detail.project.title, activeVersion.files)}
+                    onClick={() =>
+                      void exportStandaloneHtml(
+                        detail.project.title,
+                        activeVersion.files,
+                        detail.project.id
+                      )
+                    }
                     title="下载可离线运行的单文件 HTML"
                   >
                     <Download size={13.5} />
@@ -2110,7 +2321,7 @@ export function App() {
                           ) : (
                             smokeReport && (
                               <span
-                                title="工作台预览运行在无 allow-same-origin 的独立 opaque-origin 隔离沙盒中，并已完成真实 DOM 交互节点自检"
+                                title="区分编译通过、首屏启动通过与交互验证（未运行端到端用例时诚实标注“交互未验证”）"
                                 style={{
                                   fontSize: 11,
                                   fontWeight: 600,
@@ -2122,9 +2333,11 @@ export function App() {
                                   color: smokeReport.ok ? 'var(--emerald)' : '#B45309',
                                 }}
                               >
-                                {smokeReport.ok
-                                  ? `🔒 隔离沙盒 · ${smokeReport.interactiveCount} 交互节点就绪`
-                                  : '⚠ 沙盒检测到异常'}
+                                {smokeReport.suspiciousInitialOverlay
+                                  ? '⚠ 首屏检测到疑似结束遮罩'
+                                  : smokeReport.ok
+                                    ? `🔒 编译/启动通过 · 交互未验证 (${smokeReport.interactiveCount} 控件)`
+                                    : '⚠ 沙盒启动检测异常'}
                               </span>
                             )
                           )}
@@ -2221,7 +2434,7 @@ export function App() {
                         {!hudCollapsed && (
                           <>
                             <div className="live-stream-files-row">
-                              {['index.html', 'styles.css', 'app.js'].map((fname) => (
+                              {Object.keys(liveStream.files).map((fname) => (
                                 <span
                                   key={fname}
                                   className={`live-stream-file-pill ${liveStream.currentFile === fname ? 'current' : ''}`}

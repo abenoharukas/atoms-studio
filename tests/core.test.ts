@@ -5,10 +5,13 @@ import * as acorn from 'acorn';
 import {
   buildDirectPlan,
   buildMikeDispatchBrief,
+  detectTargetStack,
   extractStreamingFiles,
+  filterRelevantConnectors,
   parseGeneratedFiles,
   parseSseToken,
 } from '../worker/agents.ts';
+import { compileVirtualProject } from '../worker/compiler.ts';
 import { computeFeishuSign } from '../worker/index.ts';
 import { assembleRunnableHtml } from '../worker/runtime-bridge.ts';
 import { verifyGeneratedApp } from '../worker/verifier.ts';
@@ -58,14 +61,24 @@ describe('SSE Token & Incremental Code Stream Parser', () => {
     assert.ok(parsed.files['app.js'].includes("AtomsCloud.list('tasks')"));
   });
 
-  it('builds instant direct plan when Team Mode is turned off', () => {
+  it('builds instant direct plan when Team Mode is turned off and normalizes empty blueprints safely', () => {
     const plan = buildDirectPlan({
       prompt: '请帮我做一个极简番茄钟应用',
       isIteration: false,
       preferredModel: '@cf/qwen/qwen2.5-coder-32b-instruct',
     });
     assert.equal(plan.projectTitle, '极简番茄钟应用');
-    assert.equal(plan.blueprint.filePlan.length, 3);
+    assert.ok(plan.blueprint.filePlan.length >= 3);
+
+    // Defensive check against manual-save empty blueprint_json "{}"
+    const emptyBpPlan = buildDirectPlan({
+      prompt: '增加筛选标签',
+      isIteration: true,
+      existingBlueprint: {} as never,
+      preferredModel: '@cf/qwen/qwen2.5-coder-32b-instruct',
+    });
+    assert.ok(Array.isArray(emptyBpPlan.blueprint.coreFeatures));
+    assert.ok(emptyBpPlan.blueprint.coreFeatures.length > 0);
   });
 });
 
@@ -204,16 +217,121 @@ describe('AST Syntax, DOM Contract Verifier & Multi-Agent Handoff', () => {
     assert.deepEqual(varAssignedMissing.metrics.unguardedMissingIds, ['progress-fill']);
   });
 
-  it('flags accidental ES Module import/export in classic browser script and unbalanced CSS braces', () => {
-    const esmAndBrokenCss = verifyGeneratedApp({
-      'index.html': '<main><button id="ok-btn">确定</button></main>',
-      'styles.css': '.card { color: #111; ',
-      'app.js': `import confetti from 'canvas-confetti';\ndocument.getElementById('ok-btn')?.addEventListener('click', () => confetti());`,
+  it('compiles modern React 19 JSX/TSX + ES6 multi-file modules and flags missing local imports', () => {
+    const reactAppFiles = {
+      'package.json': JSON.stringify({
+        name: 'todo-react',
+        dependencies: { react: '^19.0.0', 'react-dom': '^19.0.0', 'lucide-react': '^1.0.0' },
+      }),
+      'index.html':
+        '<!DOCTYPE html><html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+      'src/styles.css': '.todo-shell { padding: 24px; } .overlay { display: flex; }',
+      'src/components/FilterBar.tsx': `
+        import React from 'react';
+        export type FilterType = 'all' | 'active' | 'completed';
+        export function FilterBar({ current, onChange }: { current: FilterType; onChange: (f: FilterType) => void }) {
+          return (
+            <div className="filters">
+              {(['all', 'active', 'completed'] as const).map((f) => (
+                <button key={f} onClick={() => onChange(f)}>{f === current ? '[' + f + ']' : f}</button>
+              ))}
+            </div>
+          );
+        }
+      `,
+      'src/App.tsx': `
+        import { useState, useEffect } from 'react';
+        import { Plus, Trash2 } from 'lucide-react';
+        import { FilterBar, type FilterType } from './components/FilterBar';
+
+        export default function App() {
+          const [todos, setTodos] = useState<Array<{ id: string; title: string; completed: boolean }>>([]);
+          const [filter, setFilter] = useState<FilterType>('all');
+          useEffect(() => {
+            (window as any).AtomsCloud?.list('todos').then((rows: any[]) => {
+              setTodos(rows.map((r) => r.value));
+            });
+          }, []);
+          return (
+            <main className="todo-shell">
+              <FilterBar current={filter} onChange={setFilter} />
+              <button onClick={() => (window as any).AtomsCloud?.set('todos', '1', { id: '1', title: 'Task', completed: false })}>
+                <Plus size={16} /> Add <Trash2 size={14} />
+              </button>
+            </main>
+          );
+        }
+      `,
+      'src/main.tsx': `
+        import React from 'react';
+        import { createRoot } from 'react-dom/client';
+        import App from './App';
+        import './styles.css';
+        createRoot(document.getElementById('root')!).render(<App />);
+      `,
+    };
+
+    const compiled = compileVirtualProject(reactAppFiles);
+    assert.equal(compiled.ok, true);
+    assert.equal(compiled.mode, 'module');
+    assert.equal(compiled.usesReact, true);
+    assert.equal(compiled.entryPath, 'src/main.tsx');
+    assert.doesNotThrow(() => {
+      acorn.parse(compiled.bundledScript, { ecmaVersion: 'latest', sourceType: 'script' });
     });
-    assert.equal(esmAndBrokenCss.passed, false);
-    assert.equal(esmAndBrokenCss.metrics.cssBalanced, false);
-    assert.ok(esmAndBrokenCss.blockingErrors.some((e) => e.includes('ES Module')));
-    assert.ok(esmAndBrokenCss.blockingErrors.some((e) => e.includes('花括号未闭合')));
+
+    const report = verifyGeneratedApp(reactAppFiles, { requirePersistence: true });
+    assert.equal(report.passed, true, `Unexpected blocking errors: ${report.blockingErrors.join('; ')}`);
+    assert.equal(report.metrics.usesReact, true);
+    assert.equal(report.metrics.atomsCloudBound, true);
+
+    const runnableHtml = assembleRunnableHtml(reactAppFiles, {
+      projectId: 'proj_react_1',
+      projectTitle: 'React Todo',
+      versionNum: 1,
+      mode: 'studio',
+      apiOrigin: 'https://atoms-studio.lumixraku.workers.dev',
+    });
+    assert.ok(runnableHtml.includes('atoms-react-runtime.js'));
+    assert.ok(runnableHtml.includes('[hidden] { display: none !important; }'));
+
+    // Missing local relative import + broken CSS braces must fail verification
+    const brokenModuleAndCss = verifyGeneratedApp({
+      'index.html': '<div id="root"></div>',
+      'src/styles.css': '.card { color: #111; ',
+      'src/App.tsx': `import { Missing } from './components/DoesNotExist';\nexport default function App() { return <button onClick={() => {}}>{String(Missing)}</button>; }`,
+    });
+    assert.equal(brokenModuleAndCss.passed, false);
+    assert.equal(brokenModuleAndCss.metrics.cssBalanced, false);
+    assert.ok(brokenModuleAndCss.blockingErrors.some((e) => e.includes('DoesNotExist')));
+    assert.ok(brokenModuleAndCss.blockingErrors.some((e) => e.includes('花括号未闭合')));
+  });
+
+  it('detects React stack requests and suppresses external connectors on utility/no-service prompts', () => {
+    assert.equal(
+      detectTargetStack({
+        prompt: '请使用 React 生成一个可直接运行的 2048 小游戏',
+        isIteration: false,
+      }),
+      'react'
+    );
+    assert.equal(
+      detectTargetStack({
+        prompt: '请用纯原生 HTML 和 JS 写一个计时器，不要 React',
+        isIteration: false,
+      }),
+      'vanilla'
+    );
+    const mockConns = [
+      { providerId: 'stripe' as const, enabled: true, config: {}, updatedAt: '' },
+      { providerId: 'webhook' as const, enabled: true, config: {}, updatedAt: '' },
+    ];
+    assert.equal(
+      filterRelevantConnectors('仅做待办，不接入支付、外部通知或广告。', mockConns).length,
+      0
+    );
+    assert.equal(filterRelevantConnectors('做一个 2048 小游戏', mockConns).length, 0);
+    assert.equal(filterRelevantConnectors('做一个精品咖啡点单支付独立站', mockConns).length, 2);
   });
 
   it('generates grounded Mike multi-agent dispatch brief referencing Emma, Bob, and Alex', () => {

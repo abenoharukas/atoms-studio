@@ -25,6 +25,14 @@ import {
   runAlexEngineer,
   runPlanningAgents,
 } from './agents.ts';
+import {
+  commitVersionAtomically,
+  createOrGetBuildRun,
+  getBuildRun,
+  listProjectRuns,
+  redactForLog,
+  updateBuildRun,
+} from './run-store.ts';
 import { assembleRunnableHtml } from './runtime-bridge.ts';
 import { ensureSeeded } from './seed.ts';
 
@@ -55,6 +63,8 @@ interface VersionRow {
   summary: string;
   blueprint_json: string;
   files_json: string;
+  data_scope?: string | null;
+  is_draft?: number | null;
   created_at: string;
 }
 
@@ -111,8 +121,39 @@ function mapVersion(row: VersionRow): ProjectVersion {
     summary: row.summary,
     blueprint,
     files,
+    dataScope: row.data_scope || 'default',
+    isDraft: Boolean(row.is_draft),
     createdAt: row.created_at,
   };
+}
+
+function getRequestWorkspaceId(
+  headerVal: string | undefined,
+  bodyVal?: string,
+  queryVal?: string
+): string | null {
+  const raw = (headerVal || bodyVal || queryVal || '').trim();
+  return raw ? raw.slice(0, 64) : null;
+}
+
+function hasWorkspaceWriteAccess(projectRow: ProjectRow, workspaceId: string | null): boolean {
+  if (!workspaceId) return true;
+  if (projectRow.workspace_id === 'public' || projectRow.is_featured === 1) return true;
+  return projectRow.workspace_id === workspaceId;
+}
+
+function resolveCloudScopeId(
+  projectId: string,
+  dataScope: string | undefined | null,
+  mode: 'studio' | 'published' | 'test'
+): string {
+  if (mode === 'test') return `${projectId}__scope_test`;
+  if (mode === 'published') return `${projectId}__scope_published`;
+  if (dataScope && dataScope !== 'default') {
+    const safeScope = dataScope.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24);
+    if (safeScope) return `${projectId}__scope_${safeScope}`;
+  }
+  return projectId;
 }
 
 function mapMessage(row: MessageRow): ChatMessage {
@@ -626,6 +667,14 @@ app.get('/api/projects/:id', async (c) => {
   if (!projectRow) {
     return c.json({ error: '项目不存在' }, 404);
   }
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权访问其他工作区的项目' }, 403);
+  }
 
   const [versionsRes, messagesRes, countRow] = await Promise.all([
     c.env.DB.prepare('SELECT * FROM versions WHERE project_id = ? ORDER BY version_num DESC').bind(id).all<VersionRow>(),
@@ -644,20 +693,101 @@ app.get('/api/projects/:id', async (c) => {
 
 app.delete('/api/projects/:id', async (c) => {
   const id = c.req.param('id');
-  const row = await c.env.DB.prepare('SELECT is_featured FROM projects WHERE id = ?').bind(id).first<{ is_featured: number }>();
+  const row = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(id).first<ProjectRow>();
   if (!row) return c.json({ error: '项目不存在' }, 404);
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(row, reqWs)) {
+    return c.json({ error: '无权删除其他工作区的项目' }, 403);
+  }
   if (row.is_featured) {
     return c.json({ error: '官方预置示例项目不可删除，您可以直接新建自己的项目' }, 400);
   }
 
   await c.env.DB.batch([
-    c.env.DB.prepare('DELETE FROM app_kv_store WHERE project_id = ?').bind(id),
+    c.env.DB.prepare('DELETE FROM app_kv_store WHERE project_id = ? OR project_id LIKE ?')
+      .bind(id, `${id}__scope_%`),
+    c.env.DB.prepare('DELETE FROM build_runs WHERE project_id = ?').bind(id),
     c.env.DB.prepare('DELETE FROM messages WHERE project_id = ?').bind(id),
     c.env.DB.prepare('DELETE FROM versions WHERE project_id = ?').bind(id),
     c.env.DB.prepare('DELETE FROM projects WHERE id = ?').bind(id),
   ]);
 
   return c.json({ ok: true });
+});
+
+const activeRunControllers = new Map<string, AbortController>();
+
+app.get('/api/projects/:id/runs', async (c) => {
+  const projectId = c.req.param('id');
+  const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?')
+    .bind(projectId)
+    .first<ProjectRow>();
+  if (!projectRow) return c.json({ error: '项目不存在' }, 404);
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权访问其他工作区的构建记录' }, 403);
+  }
+  const runs = await listProjectRuns(c.env.DB, projectId, 20);
+  return c.json({ runs });
+});
+
+app.get('/api/projects/:id/runs/:runId', async (c) => {
+  const projectId = c.req.param('id');
+  const runId = c.req.param('runId');
+  const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?')
+    .bind(projectId)
+    .first<ProjectRow>();
+  if (!projectRow) return c.json({ error: '项目不存在' }, 404);
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权访问其他工作区的构建记录' }, 403);
+  }
+  const run = await getBuildRun(c.env.DB, projectId, runId);
+  if (!run) return c.json({ error: '构建任务不存在' }, 404);
+  const verRow = run.resultVersionId
+    ? await c.env.DB.prepare('SELECT * FROM versions WHERE id = ?')
+        .bind(run.resultVersionId)
+        .first<VersionRow>()
+    : null;
+  return c.json({
+    run,
+    version: verRow ? mapVersion(verRow) : null,
+    project: mapProject(projectRow),
+  });
+});
+
+app.post('/api/projects/:id/stop', async (c) => {
+  const projectId = c.req.param('id');
+  const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?')
+    .bind(projectId)
+    .first<ProjectRow>();
+  if (!projectRow) return c.json({ error: '项目不存在' }, 404);
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权操作其他工作区的项目' }, 403);
+  }
+  const ctrl = activeRunControllers.get(projectId);
+  if (ctrl) {
+    ctrl.abort(new Error('生成已由用户手动停止'));
+    activeRunControllers.delete(projectId);
+  }
+  return c.json({ ok: true, stopped: Boolean(ctrl) });
 });
 
 // Streaming Multi-Agent Build Endpoint (SSE)
@@ -669,6 +799,8 @@ app.post('/api/projects/:id/runs', async (c) => {
     modelId?: string;
     teamMode?: boolean;
     raceMode?: boolean;
+    idempotencyKey?: string;
+    baseVersionId?: string | null;
     selectedElement?: SelectedElementContext;
     autoHealError?: string;
     customLlm?: CustomLlmConfig;
@@ -684,6 +816,15 @@ app.post('/api/projects/:id/runs', async (c) => {
     return c.json({ error: '项目不存在' }, 404);
   }
 
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    body.workspaceId,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权修改其他工作区的项目' }, 403);
+  }
+
   const teamMode = body.teamMode !== false;
   const raceMode = Boolean(body.raceMode);
   const preferredModel = body.modelId || projectRow.model_id || AVAILABLE_MODELS[0].id;
@@ -692,12 +833,102 @@ app.post('/api/projects/:id/runs', async (c) => {
     : null;
   const existingVersion = activeVersionRow ? mapVersion(activeVersionRow) : null;
   const isIteration = Boolean(existingVersion);
-  const targetWorkspaceId = (body.workspaceId || projectRow.workspace_id || 'anon').slice(0, 64);
+  const targetWorkspaceId = (reqWs || projectRow.workspace_id || 'anon').slice(0, 64);
   await ensureDefaultConnectors(c.env.DB, targetWorkspaceId, new URL(c.req.url).origin);
   const activeConnectors = await listWorkspaceConnectors(c.env.DB, targetWorkspaceId);
 
+  const { run: buildRun, deduplicated } = await createOrGetBuildRun(c.env.DB, {
+    projectId,
+    workspaceId: targetWorkspaceId,
+    idempotencyKey: body.idempotencyKey?.trim() || null,
+    baseVersionId: body.baseVersionId ?? projectRow.active_version_id ?? null,
+    prompt,
+    teamMode,
+    raceMode,
+  });
+
+  if (deduplicated) {
+    const encoder = new TextEncoder();
+    const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+    const writer = writable.getWriter();
+    c.executionCtx.waitUntil(
+      (async () => {
+        try {
+          if (buildRun.resultVersionId) {
+            const [uProj, cVer] = await Promise.all([
+              c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>(),
+              c.env.DB.prepare('SELECT * FROM versions WHERE id = ?')
+                .bind(buildRun.resultVersionId)
+                .first<VersionRow>(),
+            ]);
+            if (uProj && cVer) {
+              await writer.write(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    type: 'version_created',
+                    version: mapVersion(cVer),
+                    project: mapProject(uProj),
+                  } satisfies StreamEvent)}\n\n`
+                )
+              );
+              await writer.write(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    type: 'run_completed',
+                    runId: buildRun.id,
+                    projectId,
+                    versionId: cVer.id,
+                  } satisfies StreamEvent)}\n\n`
+                )
+              );
+            }
+          } else if (buildRun.status === 'no_change') {
+            await writer.write(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  type: 'run_no_change',
+                  runId: buildRun.id,
+                  reason: buildRun.errorMessage || '该请求已处理且未产生代码改动',
+                } satisfies StreamEvent)}\n\n`
+              )
+            );
+          } else if (buildRun.status === 'failed') {
+            await writer.write(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  type: 'run_error',
+                  runId: buildRun.id,
+                  error: buildRun.errorMessage || '重复提交的原任务已失败',
+                } satisfies StreamEvent)}\n\n`
+              )
+            );
+          }
+        } finally {
+          await writer.close().catch(() => {});
+        }
+      })()
+    );
+    return new Response(readable, {
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+      },
+    });
+  }
+
   const abortController = new AbortController();
-  c.req.raw.signal.addEventListener('abort', () => abortController.abort(), { once: true });
+  activeRunControllers.set(projectId, abortController);
+
+  let sseClosed = false;
+  let pendingCodeStream = false;
+  c.req.raw.signal.addEventListener(
+    'abort',
+    () => {
+      sseClosed = true;
+    },
+    { once: true }
+  );
 
   const encoder = new TextEncoder();
   const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
@@ -705,15 +936,30 @@ app.post('/api/projects/:id/runs', async (c) => {
 
   let writeChain = Promise.resolve();
   const sendEvent = (event: StreamEvent): Promise<void> => {
+    if (sseClosed || abortController.signal.aborted) return Promise.resolve();
+    if (event.type === 'code_stream') {
+      if (pendingCodeStream) return Promise.resolve();
+      pendingCodeStream = true;
+    }
     writeChain = writeChain.then(async () => {
-      if (abortController.signal.aborted) return;
       try {
-        await writer.write(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+        if (sseClosed || abortController.signal.aborted) return;
+        const chunk = encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+        await Promise.race([
+          writer.write(chunk),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('SSE_WRITE_TIMEOUT')), 2500)
+          ),
+        ]);
       } catch {
-        abortController.abort();
+        sseClosed = true;
+      } finally {
+        if (event.type === 'code_stream') {
+          pendingCodeStream = false;
+        }
       }
     });
-    return writeChain;
+    return event.type === 'code_stream' ? Promise.resolve() : writeChain;
   };
 
   c.executionCtx.waitUntil(
@@ -724,6 +970,7 @@ app.post('/api/projects/:id/runs', async (c) => {
         prompt,
         isIteration,
         currentTitle: projectRow.title,
+        existingFiles: existingVersion?.files,
         existingBlueprint: existingVersion?.blueprint,
         preferredModel,
       });
@@ -747,7 +994,13 @@ app.post('/api/projects/:id/runs', async (c) => {
           },
         });
 
-        await sendEvent({ type: 'run_started', runId: crypto.randomUUID(), userMessage: userMsg });
+        await sendEvent({
+          type: 'run_started',
+          runId: buildRun.id,
+          userMessage: userMsg,
+          baseVersionId: buildRun.baseVersionId,
+        });
+        await updateBuildRun(c.env.DB, buildRun.id, { stage: teamMode ? 'planning' : 'coding' });
 
         // Stage 1: Team Mode (Mike Coordinator -> Independent Emma PRD Call -> Independent Bob Architect Call)
         if (teamMode) {
@@ -755,6 +1008,7 @@ app.post('/api/projects/:id/runs', async (c) => {
             prompt,
             isIteration,
             currentTitle: projectRow.title,
+            existingFiles: existingVersion?.files,
             selectedElement: body.selectedElement,
             autoHealError: body.autoHealError,
             raceMode,
@@ -788,6 +1042,7 @@ app.post('/api/projects/:id/runs', async (c) => {
             isIteration,
             currentTitle: projectRow.title,
             existingFiles: existingVersion?.files,
+            existingBlueprint: existingVersion?.blueprint,
             selectedElement: body.selectedElement,
             autoHealError: body.autoHealError,
             preferredModel,
@@ -927,55 +1182,49 @@ app.post('/api/projects/:id/runs', async (c) => {
           if (abortController.signal.aborted) throw new Error('ABORTSIGNAL');
 
           if (resA.status === 'fulfilled' && resB.status === 'fulfilled') {
-            const maxVerRow = await c.env.DB.prepare(
-              'SELECT COALESCE(MAX(version_num), 0) AS max_ver FROM versions WHERE project_id = ?'
-            )
-              .bind(projectId)
-              .first<{ max_ver: number }>();
-            const verNumA = (maxVerRow?.max_ver ?? 0) + 1;
-            const verNumB = verNumA + 1;
-            const verIdA = `ver_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-            const verIdB = `ver_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-            const labelA = `Version ${verNumA} · [方案 A] ${activePlan.versionLabel}`;
-            const labelB = `Version ${verNumB} · [方案 B] ${activePlan.versionLabel}`;
-            const now = new Date().toISOString();
             const nextTitle = !isIteration ? activePlan.projectTitle : projectRow.title;
             const nextTagline = activePlan.tagline || projectRow.tagline;
             const raceId = `race_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
 
-            await c.env.DB.batch([
-              c.env.DB.prepare(
-                `INSERT INTO versions (id, project_id, version_num, label, summary, blueprint_json, files_json, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-              ).bind(
-                verIdA,
-                projectId,
-                verNumA,
-                labelA,
-                resA.value.out.summary,
-                JSON.stringify(activePlan.blueprint),
-                JSON.stringify(resA.value.out.files),
-                now
-              ),
-              c.env.DB.prepare(
-                `INSERT INTO versions (id, project_id, version_num, label, summary, blueprint_json, files_json, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-              ).bind(
-                verIdB,
-                projectId,
-                verNumB,
-                labelB,
-                resB.value.out.summary,
-                JSON.stringify(activePlan.blueprint),
-                JSON.stringify(resB.value.out.files),
-                now
-              ),
-              c.env.DB.prepare(
-                `UPDATE projects
-                 SET title = ?, tagline = ?, status = 'ready', active_version_id = ?, model_id = ?, updated_at = ?
-                 WHERE id = ?`
-              ).bind(nextTitle, nextTagline, verIdA, preferredModel, now, projectId),
-            ]);
+            const committedA = await commitVersionAtomically(c.env.DB, {
+              projectId,
+              expectedBaseVersionId: buildRun.baseVersionId,
+              label: `[方案 A] ${activePlan.versionLabel}`,
+              summary: resA.value.out.summary,
+              blueprint: activePlan.blueprint,
+              files: resA.value.out.files,
+              dataScope: 'default',
+              isDraft: false,
+              nextTitle,
+              nextTagline,
+              modelId: preferredModel,
+              switchActive: true,
+              statusAfter: 'building',
+            });
+
+            const committedB = await commitVersionAtomically(c.env.DB, {
+              runId: buildRun.id,
+              projectId,
+              expectedBaseVersionId: committedA.versionId,
+              label: `[方案 B] ${activePlan.versionLabel}`,
+              summary: resB.value.out.summary,
+              blueprint: activePlan.blueprint,
+              files: resB.value.out.files,
+              dataScope: 'race_b',
+              isDraft: false,
+              nextTitle,
+              nextTagline,
+              modelId: preferredModel,
+              switchActive: false,
+              statusAfter: 'ready',
+            });
+
+            const verIdA = committedA.versionId;
+            const verIdB = committedB.versionId;
+            const verNumA = committedA.versionNum;
+            const verNumB = committedB.versionNum;
+            const labelA = committedA.label;
+            const labelB = committedB.label;
 
             const candidates: [RaceCandidate, RaceCandidate] = [
               {
@@ -1031,7 +1280,7 @@ app.post('/api/projects/:id/runs', async (c) => {
               versions: [mapVersion(verRowA!), mapVersion(verRowB!)],
               project: mapProject(updatedProjRow!),
             });
-            await sendEvent({ type: 'run_completed', projectId, versionId: verIdA });
+            await sendEvent({ type: 'run_completed', runId: buildRun.id, projectId, versionId: verIdA });
             return;
           }
 
@@ -1040,33 +1289,23 @@ app.post('/api/projects/:id/runs', async (c) => {
           if (!survivor) {
             throw new Error('竞赛模式两个候选节点均未返回有效代码');
           }
-          const maxVerRow = await c.env.DB.prepare(
-            'SELECT COALESCE(MAX(version_num), 0) AS max_ver FROM versions WHERE project_id = ?'
-          )
-            .bind(projectId)
-            .first<{ max_ver: number }>();
-          const nextVerNum = (maxVerRow?.max_ver ?? 0) + 1;
-          const versionId = `ver_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-          const versionFullLabel = `Version ${nextVerNum} · ${activePlan.versionLabel}`;
-          const now = new Date().toISOString();
-          await c.env.DB.batch([
-            c.env.DB.prepare(
-              `INSERT INTO versions (id, project_id, version_num, label, summary, blueprint_json, files_json, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-            ).bind(
-              versionId,
-              projectId,
-              nextVerNum,
-              versionFullLabel,
-              survivor.summary,
-              JSON.stringify(activePlan.blueprint),
-              JSON.stringify(survivor.files),
-              now
-            ),
-            c.env.DB.prepare(
-              `UPDATE projects SET status = 'ready', active_version_id = ?, updated_at = ? WHERE id = ?`
-            ).bind(versionId, now, projectId),
-          ]);
+          const committedSurvivor = await commitVersionAtomically(c.env.DB, {
+            runId: buildRun.id,
+            projectId,
+            expectedBaseVersionId: buildRun.baseVersionId,
+            label: activePlan.versionLabel,
+            summary: survivor.summary,
+            blueprint: activePlan.blueprint,
+            files: survivor.files,
+            dataScope: 'default',
+            isDraft: !survivor.passedVerification,
+            modelId: preferredModel,
+            switchActive: survivor.passedVerification,
+            statusAfter: 'ready',
+          });
+          const versionId = committedSurvivor.versionId;
+          const nextVerNum = committedSurvivor.versionNum;
+          const versionFullLabel = committedSurvivor.label;
           const alexMsg = await insertMessage(c.env.DB, {
             projectId,
             seq: seq++,
@@ -1088,22 +1327,27 @@ app.post('/api/projects/:id/runs', async (c) => {
             c.env.DB.prepare('SELECT * FROM versions WHERE id = ?').bind(versionId).first<VersionRow>(),
           ]);
           await sendEvent({ type: 'version_created', version: mapVersion(cVer!), project: mapProject(uProj!) });
-          await sendEvent({ type: 'run_completed', projectId, versionId });
+          await sendEvent({ type: 'run_completed', runId: buildRun.id, projectId, versionId });
           return;
         }
 
         // Stage 2B: Standard Single-Model Streaming Alex Synthesis
+        const plannedPaths = (activePlan.blueprint.filePlan || [])
+          .map((f) => f.path)
+          .slice(0, 4)
+          .join(', ');
+        const streamingTarget = plannedPaths || 'package.json, index.html, src/App.tsx, src/styles.css';
         await sendEvent({
           type: 'agent_stage',
           agentId: 'alex',
           statusText: teamMode
-            ? 'Alex 正在实时流式编写 index.html / styles.css / app.js 并渐进渲染预览...'
-            : '⚡ Alex 直出模式：跳过团队会议，正在实时流式编写源码并渐进渲染预览...',
+            ? `Alex 正在实时流式编写工程源码（${streamingTarget}）并执行编译校验...`
+            : '⚡ Alex 直出模式：跳过团队会议，正在实时流式编写工程源码并执行编译校验...',
           toolCard: {
             id: crypto.randomUUID(),
             tool: 'write_file',
             label: 'Streaming multi-file web app',
-            target: 'index.html, styles.css, app.js',
+            target: streamingTarget,
             status: 'running',
           },
         });
@@ -1148,40 +1392,116 @@ app.post('/api/projects/:id/runs', async (c) => {
           });
         }
 
-        // Persist Version Snapshot
-        const maxVerRow = await c.env.DB.prepare(
-          'SELECT COALESCE(MAX(version_num), 0) AS max_ver FROM versions WHERE project_id = ?'
-        )
-          .bind(projectId)
-          .first<{ max_ver: number }>();
-        const nextVerNum = (maxVerRow?.max_ver ?? 0) + 1;
-        const versionId = `ver_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-        const versionFullLabel = `Version ${nextVerNum} · ${activePlan.versionLabel}`;
-        const now = new Date().toISOString();
+        // T3 Guard 1: No-change output must NOT create a duplicate version
+        if (isIteration && !eng.hasChanges && eng.passedVerification) {
+          const reason = '本轮模型输出与当前版本代码完全一致，没有产生改动，已保留原版本不变。';
+          await c.env.DB.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?')
+            .bind('ready', new Date().toISOString(), projectId)
+            .run();
+          await updateBuildRun(c.env.DB, buildRun.id, {
+            stage: 'done',
+            status: 'no_change',
+            errorMessage: reason,
+          });
+          const noChangeMsg = await insertMessage(c.env.DB, {
+            projectId,
+            seq: seq++,
+            role: 'agent',
+            agentId: 'alex',
+            content: `${reason} 请补充更明确的改动说明后重试。`,
+            meta: {
+              teamMode,
+              toolCards: eng.toolCards,
+              modelUsed: eng.modelUsed,
+              durationMs: Date.now() - startedAt,
+            },
+          });
+          await sendEvent({ type: 'message_committed', message: noChangeMsg });
+          await sendEvent({
+            type: 'run_no_change',
+            runId: buildRun.id,
+            reason,
+            diagnostics: eng.blockingErrors,
+          });
+          return;
+        }
 
+        // T3 Guard 2: Still failing blocking verification after repair -> save draft & diagnostics, do NOT switch active version!
+        if (!eng.passedVerification) {
+          const reason =
+            eng.blockingErrors[0] ||
+            (eng.isTruncatedOutput
+              ? '模型输出截断未闭合，已存为草稿并保留上一个可用版本。'
+              : '代码校验仍存在阻断错误，已存为草稿并保留上一个可用版本。');
+          const draftCommit = await commitVersionAtomically(c.env.DB, {
+            runId: buildRun.id,
+            projectId,
+            expectedBaseVersionId: buildRun.baseVersionId,
+            label: `[草稿·未通过校验] ${activePlan.versionLabel}`,
+            summary: reason,
+            blueprint: activePlan.blueprint,
+            files: eng.files,
+            dataScope: 'default',
+            isDraft: true,
+            modelId: preferredModel,
+            switchActive: false,
+            statusAfter: 'ready',
+          });
+          await updateBuildRun(c.env.DB, buildRun.id, {
+            stage: 'done',
+            status: 'draft_saved',
+            errorMessage: reason,
+            resultVersionId: draftCommit.versionId,
+            draftFiles: eng.files,
+            diagnostics: eng.blockingErrors,
+          });
+          const draftMsg = await insertMessage(c.env.DB, {
+            projectId,
+            seq: seq++,
+            role: 'agent',
+            agentId: 'alex',
+            content: `本轮构建未能通过阻断级校验（${reason}），已将候选代码保存为草稿并保留原可用版本，你可以查看诊断后重试。`,
+            meta: {
+              teamMode,
+              toolCards: eng.toolCards,
+              modelUsed: eng.modelUsed,
+              durationMs: Date.now() - startedAt,
+            },
+          });
+          await sendEvent({ type: 'message_committed', message: draftMsg });
+          await sendEvent({
+            type: 'draft_saved',
+            runId: buildRun.id,
+            reason,
+            draftFiles: eng.files,
+            diagnostics: eng.blockingErrors,
+          });
+          return;
+        }
+
+        // Atomic Version Commit (T2 + T3: version row + project active switch + build_runs completed in one D1 batch)
         const nextTitle = !isIteration ? activePlan.projectTitle : projectRow.title;
         const nextTagline = activePlan.tagline || projectRow.tagline;
+        const committed = await commitVersionAtomically(c.env.DB, {
+          runId: buildRun.id,
+          projectId,
+          expectedBaseVersionId: buildRun.baseVersionId,
+          label: activePlan.versionLabel,
+          summary: eng.summary,
+          blueprint: activePlan.blueprint,
+          files: eng.files,
+          dataScope: 'default',
+          isDraft: false,
+          nextTitle,
+          nextTagline,
+          modelId: preferredModel,
+          switchActive: true,
+          statusAfter: 'ready',
+        });
 
-        await c.env.DB.batch([
-          c.env.DB.prepare(
-            `INSERT INTO versions (id, project_id, version_num, label, summary, blueprint_json, files_json, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-          ).bind(
-            versionId,
-            projectId,
-            nextVerNum,
-            versionFullLabel,
-            eng.summary,
-            JSON.stringify(activePlan.blueprint),
-            JSON.stringify(eng.files),
-            now
-          ),
-          c.env.DB.prepare(
-            `UPDATE projects
-             SET title = ?, tagline = ?, status = 'ready', active_version_id = ?, model_id = ?, updated_at = ?
-             WHERE id = ?`
-          ).bind(nextTitle, nextTagline, versionId, preferredModel, now, projectId),
-        ]);
+        const versionId = committed.versionId;
+        const nextVerNum = committed.versionNum;
+        const versionFullLabel = committed.label;
 
         const alexMsg = await insertMessage(c.env.DB, {
           projectId,
@@ -1210,8 +1530,9 @@ app.post('/api/projects/:id/runs', async (c) => {
           type: 'version_created',
           version: mapVersion(createdVerRow!),
           project: mapProject(updatedProjRow!),
+          changedFiles: eng.changedFiles,
         });
-        await sendEvent({ type: 'run_completed', projectId, versionId });
+        await sendEvent({ type: 'run_completed', runId: buildRun.id, projectId, versionId });
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
         const isAborted =
@@ -1221,51 +1542,45 @@ app.post('/api/projects/:id/runs', async (c) => {
 
         if (isAborted) {
           const partial = latestPartialFiles as VirtualFiles | null;
-          const partialHtml = partial ? partial['index.html'] || '' : '';
+          const partialCodeLen = partial
+            ? Object.values(partial).reduce((acc, s) => acc + (s || '').trim().length, 0)
+            : 0;
           const now = new Date().toISOString();
-          if (partial && partialHtml.trim().length > 40) {
+          if (partial && partialCodeLen > 60) {
             const safeFiles: VirtualFiles = {
-              'index.html': partialHtml,
-              'styles.css': partial['styles.css'] || existingVersion?.files['styles.css'] || '',
-              'app.js': partial['app.js'] || existingVersion?.files['app.js'] || '',
+              ...(existingVersion?.files || {}),
+              ...partial,
             };
-            const maxVerRow = await c.env.DB.prepare(
-              'SELECT COALESCE(MAX(version_num), 0) AS max_ver FROM versions WHERE project_id = ?'
-            )
-              .bind(projectId)
-              .first<{ max_ver: number }>();
-            const nextVerNum = (maxVerRow?.max_ver ?? 0) + 1;
-            const versionId = `ver_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-            const label = `Version ${nextVerNum} · 已暂停保留半成品`;
-            await c.env.DB.batch([
-              c.env.DB.prepare(
-                `INSERT INTO versions (id, project_id, version_num, label, summary, blueprint_json, files_json, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-              ).bind(
-                versionId,
-                projectId,
-                nextVerNum,
-                label,
-                '构建过程中已按指令暂停，当前已生成的页面结构与样式已为你保留，可在此基础上继续补充需求。',
-                JSON.stringify(activePlan.blueprint),
-                JSON.stringify(safeFiles),
-                now
-              ),
-              c.env.DB.prepare(
-                `UPDATE projects SET status = 'ready', active_version_id = ?, updated_at = ? WHERE id = ?`
-              ).bind(versionId, now, projectId),
-            ]);
+            // T2: Save stopped partial output as DRAFT, keeping previous working active_version_id!
+            const draftCommitted = await commitVersionAtomically(c.env.DB, {
+              projectId,
+              expectedBaseVersionId: buildRun.baseVersionId,
+              label: '已暂停草稿（保留上一可用版本）',
+              summary: '构建已按指令停止，半成品已存为草稿，当前线上预览继续保留上一个可用版本。',
+              blueprint: activePlan.blueprint,
+              files: safeFiles,
+              dataScope: 'default',
+              isDraft: true,
+              switchActive: !existingVersion,
+              statusAfter: 'ready',
+            });
+            await updateBuildRun(c.env.DB, buildRun.id, {
+              stage: 'stopped',
+              status: 'stopped',
+              resultVersionId: draftCommitted.versionId,
+              draftFiles: safeFiles,
+            });
             await insertMessage(c.env.DB, {
               projectId,
               seq: seq++,
               role: 'agent',
               agentId: 'alex',
-              content: '已按你的指令暂停当前构建，到目前为止已写好的代码与界面已自动保存为临时里程碑，你可以补充遗漏的细节后继续。',
+              content: '已按你的指令停止当前构建，半成品已存为草稿，原有可用版本保持不变。',
               meta: {
                 interrupted: true,
-                versionId,
-                versionNum: nextVerNum,
-                versionLabel: label,
+                versionId: draftCommitted.versionId,
+                versionNum: draftCommitted.versionNum,
+                versionLabel: draftCommitted.label,
                 durationMs: Date.now() - startedAt,
               },
             });
@@ -1273,6 +1588,10 @@ app.post('/api/projects/:id/runs', async (c) => {
             await c.env.DB.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?')
               .bind('ready', now, projectId)
               .run();
+            await updateBuildRun(c.env.DB, buildRun.id, {
+              stage: 'stopped',
+              status: 'stopped',
+            });
             await insertMessage(c.env.DB, {
               projectId,
               seq: seq++,
@@ -1283,13 +1602,30 @@ app.post('/api/projects/:id/runs', async (c) => {
             });
           }
         } else {
-          console.error(JSON.stringify({ message: 'multi_agent_run_failed', projectId, error: errMsg }));
+          console.error(
+            JSON.stringify(
+              redactForLog({
+                message: 'multi_agent_run_failed',
+                runId: buildRun.id,
+                projectId,
+                error: errMsg,
+              })
+            )
+          );
           await c.env.DB.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?')
             .bind('ready', new Date().toISOString(), projectId)
             .run();
-          await sendEvent({ type: 'run_error', error: errMsg });
+          await updateBuildRun(c.env.DB, buildRun.id, {
+            stage: 'failed',
+            status: 'failed',
+            errorMessage: errMsg,
+          });
+          await sendEvent({ type: 'run_error', runId: buildRun.id, error: errMsg });
         }
       } finally {
+        if (activeRunControllers.get(projectId) === abortController) {
+          activeRunControllers.delete(projectId);
+        }
         await writeChain.catch(() => {});
         await writer.close().catch(() => {});
       }
@@ -1312,7 +1648,19 @@ app.post('/api/projects/:id/race-adopt', async (c) => {
     messageId: string;
     winnerSlot: 'A' | 'B';
     versionId: string;
+    workspaceId?: string;
   }>();
+
+  const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
+  if (!projectRow) return c.json({ error: '项目不存在' }, 404);
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    body.workspaceId,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权操作其他工作区的项目' }, 403);
+  }
 
   const verRow = await c.env.DB.prepare('SELECT * FROM versions WHERE id = ? AND project_id = ?')
     .bind(body.versionId, projectId)
@@ -1364,48 +1712,48 @@ app.post('/api/projects/:id/versions', async (c) => {
   const body = await c.req.json<{
     files: VirtualFiles;
     label?: string;
+    workspaceId?: string;
   }>();
 
   const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
   if (!projectRow) return c.json({ error: '项目不存在' }, 404);
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    body.workspaceId,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权修改其他工作区的项目' }, 403);
+  }
 
-  const prevVer = projectRow.active_version_id
+  const prevVerRow = projectRow.active_version_id
     ? await c.env.DB.prepare('SELECT * FROM versions WHERE id = ?').bind(projectRow.active_version_id).first<VersionRow>()
     : null;
+  const prevVer = prevVerRow ? mapVersion(prevVerRow) : null;
 
-  const maxVerRow = await c.env.DB.prepare(
-    'SELECT COALESCE(MAX(version_num), 0) AS max_ver FROM versions WHERE project_id = ?'
-  )
-    .bind(projectId)
-    .first<{ max_ver: number }>();
-  const nextVerNum = (maxVerRow?.max_ver ?? 0) + 1;
-  const versionId = `ver_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-  const label = `Version ${nextVerNum} · ${body.label || '代码编辑器手动保存'}`;
-  const now = new Date().toISOString();
-
-  await c.env.DB.batch([
-    c.env.DB.prepare(
-      `INSERT INTO versions (id, project_id, version_num, label, summary, blueprint_json, files_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(
-      versionId,
-      projectId,
-      nextVerNum,
-      label,
-      '通过内置多文件源码编辑器手动微调并保存快照。',
-      prevVer?.blueprint_json || '{}',
-      JSON.stringify(body.files),
-      now
-    ),
-    c.env.DB.prepare('UPDATE projects SET active_version_id = ?, updated_at = ? WHERE id = ?').bind(
-      versionId,
-      now,
-      projectId
-    ),
-  ]);
+  const committed = await commitVersionAtomically(c.env.DB, {
+    projectId,
+    expectedBaseVersionId: projectRow.active_version_id,
+    label: body.label || '代码编辑器手动保存',
+    summary: '通过内置多文件源码编辑器手动微调并保存快照。',
+    blueprint: prevVer?.blueprint || {
+      productGoal: projectRow.tagline || projectRow.title,
+      targetAudience: 'Web 用户',
+      coreFeatures: ['核心交互'],
+      interactionNotes: ['状态持久化'],
+      cloudCollections: [],
+      filePlan: [],
+      designDirection: '现代简洁',
+    },
+    files: body.files,
+    dataScope: prevVer?.dataScope || 'default',
+    isDraft: false,
+    switchActive: true,
+    statusAfter: 'ready',
+  });
 
   const [verRow, updatedProj] = await Promise.all([
-    c.env.DB.prepare('SELECT * FROM versions WHERE id = ?').bind(versionId).first<VersionRow>(),
+    c.env.DB.prepare('SELECT * FROM versions WHERE id = ?').bind(committed.versionId).first<VersionRow>(),
     c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>(),
   ]);
 
@@ -1418,7 +1766,17 @@ app.post('/api/projects/:id/versions', async (c) => {
 // Switch / Rollback Active Version
 app.post('/api/projects/:id/activate-version', async (c) => {
   const projectId = c.req.param('id');
-  const { versionId } = await c.req.json<{ versionId: string }>();
+  const { versionId, workspaceId } = await c.req.json<{ versionId: string; workspaceId?: string }>();
+  const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
+  if (!projectRow) return c.json({ error: '项目不存在' }, 404);
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    workspaceId,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权操作其他工作区的项目' }, 403);
+  }
   const verRow = await c.env.DB.prepare('SELECT * FROM versions WHERE id = ? AND project_id = ?')
     .bind(versionId, projectId)
     .first<VersionRow>();
@@ -1443,6 +1801,34 @@ app.post('/api/projects/:id/publish', async (c) => {
   const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
   if (!projectRow || !projectRow.active_version_id) {
     return c.json({ error: '请先生成至少一个应用版本后再发布' }, 400);
+  }
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    body.workspaceId,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权发布其他工作区的项目' }, 403);
+  }
+
+  // Isolate published data scope from preview edits: seed published scope once from active version's scope if empty
+  const activeVerMeta = await c.env.DB.prepare('SELECT data_scope FROM versions WHERE id = ?')
+    .bind(projectRow.active_version_id)
+    .first<{ data_scope: string | null }>();
+  const sourceScopeId = resolveCloudScopeId(projectId, activeVerMeta?.data_scope, 'studio');
+  const publishedScopeId = resolveCloudScopeId(projectId, activeVerMeta?.data_scope, 'published');
+  const pubCount = await c.env.DB.prepare(
+    'SELECT COUNT(*) AS cnt FROM app_kv_store WHERE project_id = ?'
+  )
+    .bind(publishedScopeId)
+    .first<{ cnt: number }>();
+  if ((pubCount?.cnt ?? 0) === 0 && sourceScopeId !== publishedScopeId) {
+    await c.env.DB.prepare(
+      `INSERT OR IGNORE INTO app_kv_store (project_id, collection, item_key, value_json, updated_at)
+       SELECT ?, collection, item_key, value_json, updated_at FROM app_kv_store WHERE project_id = ?`
+    )
+      .bind(publishedScopeId, sourceScopeId)
+      .run();
   }
 
   let slug = (body.slug || projectRow.published_slug || '')
@@ -1989,6 +2375,34 @@ app.get('/api/webhook-sink/:workspaceId', async (c) => {
   return c.json({ logs });
 });
 
+// Standalone Compiled HTML Export (supports both React JSX/TSX and Vanilla apps)
+app.get('/api/projects/:id/export', async (c) => {
+  const projectId = c.req.param('id');
+  const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
+  if (!projectRow || !projectRow.active_version_id) return c.text('Project has no active version', 404);
+  const verRow = await c.env.DB.prepare('SELECT * FROM versions WHERE id = ?')
+    .bind(projectRow.active_version_id)
+    .first<VersionRow>();
+  if (!verRow) return c.text('Version not found', 404);
+  const version = mapVersion(verRow);
+  const origin = new URL(c.req.url).origin;
+  const html = assembleRunnableHtml(version.files, {
+    projectId,
+    projectTitle: projectRow.title,
+    versionNum: version.versionNum,
+    mode: 'export',
+    apiOrigin: origin,
+    workspaceId: projectRow.workspace_id,
+    connectors: [],
+  });
+  return new Response(html, {
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+    },
+  });
+});
+
 // In-Studio Preview Iframe HTML Renderer
 app.get('/api/projects/:id/preview', async (c) => {
   const projectId = c.req.param('id');
@@ -2014,7 +2428,12 @@ app.get('/api/projects/:id/preview', async (c) => {
   await ensureDefaultConnectors(c.env.DB, workspaceId, origin);
   const connectors = await listWorkspaceConnectors(c.env.DB, workspaceId);
   const version = mapVersion(verRow);
-  const cloudScopeId = version.label.includes('[方案 B]') ? `${projectId}__slotB` : projectId;
+  const scopeQuery = c.req.query('scope');
+  const cloudScopeId = resolveCloudScopeId(
+    projectId,
+    version.dataScope,
+    scopeQuery === 'test' ? 'test' : 'studio'
+  );
   const html = assembleRunnableHtml(version.files, {
     projectId,
     cloudScopeId,
@@ -2043,11 +2462,16 @@ app.get('/api/projects/:id/cloud', async (c) => {
     .bind(projectId)
     .first<{ active_version_id: string | null }>();
   const activeVer = proj?.active_version_id
-    ? await c.env.DB.prepare('SELECT label FROM versions WHERE id = ?')
+    ? await c.env.DB.prepare('SELECT data_scope FROM versions WHERE id = ?')
         .bind(proj.active_version_id)
-        .first<{ label: string }>()
+        .first<{ data_scope: string | null }>()
     : null;
-  const targetCloudId = activeVer?.label?.includes('[方案 B]') ? `${projectId}__slotB` : projectId;
+  const scopeParam = c.req.query('scope');
+  const targetCloudId = resolveCloudScopeId(
+    projectId,
+    activeVer?.data_scope,
+    scopeParam === 'published' ? 'published' : scopeParam === 'test' ? 'test' : 'studio'
+  );
 
   const { results } = await c.env.DB.prepare(
     'SELECT collection, item_key, value_json, updated_at FROM app_kv_store WHERE project_id = ? ORDER BY collection ASC, updated_at DESC LIMIT 200'
@@ -2160,7 +2584,7 @@ app.get('/app/:slug', async (c) => {
   await ensureDefaultConnectors(c.env.DB, targetWorkspaceId, origin);
   const connectors = await listWorkspaceConnectors(c.env.DB, targetWorkspaceId);
   const version = mapVersion(verRow);
-  const cloudScopeId = version.label.includes('[方案 B]') ? `${projectRow.id}__slotB` : projectRow.id;
+  const cloudScopeId = resolveCloudScopeId(projectRow.id, version.dataScope, 'published');
   const html = assembleRunnableHtml(version.files, {
     projectId: projectRow.id,
     cloudScopeId,

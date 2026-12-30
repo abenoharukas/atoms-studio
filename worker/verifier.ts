@@ -1,5 +1,5 @@
-import * as acorn from 'acorn';
-import type { DomContractItem, VirtualFiles } from '../src/types.ts';
+import type { DomContractItem, VerificationTierStatus, VirtualFiles } from '../src/types.ts';
+import { compileVirtualProject, normalizeVirtualPath } from './compiler.ts';
 
 export interface VerificationMetrics {
   jsSyntaxOk: boolean;
@@ -10,7 +10,10 @@ export interface VerificationMetrics {
   totalQueriedDomIds: number;
   unguardedMissingIds: string[];
   missingContractIds: string[];
+  unwiredButtons: string[];
   atomsCloudBound: boolean;
+  usesReact?: boolean;
+  moduleCount?: number;
 }
 
 export interface VerificationReport {
@@ -20,6 +23,7 @@ export interface VerificationReport {
   summaryBadges: string[];
   sanitizedFiles: VirtualFiles;
   metrics: VerificationMetrics;
+  tiers: VerificationTierStatus;
 }
 
 export interface VerifyOptions {
@@ -48,53 +52,7 @@ export function sanitizeHtmlAttributes(html: string): string {
   return out;
 }
 
-function checkJsSyntax(js: string): { ok: boolean; error?: string } {
-  const trimmed = js.trim();
-  if (!trimmed) {
-    return { ok: false, error: 'app.js 为空，缺少前端交互逻辑' };
-  }
-
-  try {
-    acorn.parse(trimmed, {
-      ecmaVersion: 'latest',
-      sourceType: 'script',
-      locations: true,
-    });
-    return { ok: true };
-  } catch (scriptErr) {
-    // Check if model accidentally emitted ESM import/export syntax in classic script
-    try {
-      acorn.parse(trimmed, {
-        ecmaVersion: 'latest',
-        sourceType: 'module',
-        locations: true,
-      });
-      return {
-        ok: false,
-        error:
-          'app.js 使用了 ES Module 的 import/export 语法，但在普通 <script> 环境运行会抛 SyntaxError，请改用标准浏览器全局脚本或 IIFE。',
-      };
-    } catch {
-      const err = scriptErr as Error & { loc?: { line: number; column: number } };
-      const lineNum = err.loc?.line;
-      const colNum = err.loc?.column;
-      let snippet = '';
-      if (lineNum && lineNum >= 1) {
-        const lines = trimmed.split('\n');
-        const offending = (lines[lineNum - 1] || '').trim().slice(0, 90);
-        if (offending) snippet = ` -> \`${offending}\``;
-      }
-      const locLabel = lineNum ? ` (第 ${lineNum} 行:${colNum ?? 0})` : '';
-      return {
-        ok: false,
-        error: `app.js 存在 JavaScript 语法错误${locLabel}: ${err.message}${snippet}`,
-      };
-    }
-  }
-}
-
 function checkCssBalance(css: string): { ok: boolean; delta: number } {
-  // Strip CSS comments and quoted strings before counting braces
   const stripped = css
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '');
@@ -108,31 +66,35 @@ function checkCssBalance(css: string): { ok: boolean; delta: number } {
   return { ok: depth === 0, delta: depth };
 }
 
-function extractDeclaredIds(html: string, js: string): Set<string> {
+function extractDeclaredIds(allSources: string[]): Set<string> {
   const ids = new Set<string>();
-  const attrRegex = /\bid\s*=\s*["']([a-zA-Z0-9_-]+)["']/gi;
-  let m: RegExpExecArray | null;
-  while ((m = attrRegex.exec(html)) !== null) {
-    ids.add(m[1]);
-  }
-  // Also collect IDs dynamically rendered via template literals or DOM creation in app.js
-  while ((m = attrRegex.exec(js)) !== null) {
-    ids.add(m[1]);
-  }
+  const attrRegex = /\bid\s*=\s*(?:["']([a-zA-Z0-9_-]+)["']|\{\s*["']([a-zA-Z0-9_-]+)["']\s*\})/gi;
   const propIdRegex = /\.id\s*=\s*["']([a-zA-Z0-9_-]+)["']/g;
-  while ((m = propIdRegex.exec(js)) !== null) {
-    ids.add(m[1]);
-  }
   const setAttrRegex = /\.setAttribute\(\s*["']id["']\s*,\s*["']([a-zA-Z0-9_-]+)["']\s*\)/g;
-  while ((m = setAttrRegex.exec(js)) !== null) {
-    ids.add(m[1]);
+
+  for (const src of allSources) {
+    let m: RegExpExecArray | null;
+    attrRegex.lastIndex = 0;
+    while ((m = attrRegex.exec(src)) !== null) {
+      const id = m[1] || m[2];
+      if (id) ids.add(id);
+    }
+    propIdRegex.lastIndex = 0;
+    while ((m = propIdRegex.exec(src)) !== null) {
+      ids.add(m[1]);
+    }
+    setAttrRegex.lastIndex = 0;
+    while ((m = setAttrRegex.exec(src)) !== null) {
+      ids.add(m[1]);
+    }
   }
   return ids;
 }
 
 function analyzeDomIdBindings(
-  js: string,
-  declaredIds: Set<string>
+  jsSources: string[],
+  declaredIds: Set<string>,
+  isReactMode: boolean
 ): {
   queriedIds: string[];
   matchedCount: number;
@@ -141,54 +103,58 @@ function analyzeDomIdBindings(
 } {
   const queriedSet = new Set<string>();
   const unguardedMissing = new Set<string>();
+  const autoMountIds = new Set(['root', 'app', 'app-root']);
 
-  // 1. Direct chained access WITHOUT optional chaining, e.g. document.getElementById('foo').addEventListener(...)
-  const unguardedGetById =
-    /document\.getElementById\(\s*["']([a-zA-Z0-9_-]+)["']\s*\)\s*\.(?!\?)/g;
-  let m: RegExpExecArray | null;
-  while ((m = unguardedGetById.exec(js)) !== null) {
-    const id = m[1];
-    if (!id.startsWith('__')) {
+  for (const js of jsSources) {
+    const unguardedGetById =
+      /document\.getElementById\(\s*["']([a-zA-Z0-9_-]+)["']\s*\)\s*(?:!|\s)*\.(?!\?)/g;
+    let m: RegExpExecArray | null;
+    while ((m = unguardedGetById.exec(js)) !== null) {
+      const id = m[1];
+      if (id.startsWith('__') || (isReactMode && autoMountIds.has(id))) continue;
       queriedSet.add(id);
       if (!declaredIds.has(id)) unguardedMissing.add(id);
     }
-  }
 
-  const unguardedQuerySel =
-    /document\.querySelector\(\s*["']#([a-zA-Z0-9_-]+)["']\s*\)\s*\.(?!\?)/g;
-  while ((m = unguardedQuerySel.exec(js)) !== null) {
-    const id = m[1];
-    if (!id.startsWith('__')) {
+    const unguardedQuerySel =
+      /document\.querySelector\(\s*["']#([a-zA-Z0-9_-]+)["']\s*\)\s*(?:!|\s)*\.(?!\?)/g;
+    while ((m = unguardedQuerySel.exec(js)) !== null) {
+      const id = m[1];
+      if (id.startsWith('__') || (isReactMode && autoMountIds.has(id))) continue;
       queriedSet.add(id);
       if (!declaredIds.has(id)) unguardedMissing.add(id);
     }
-  }
 
-  // 2. Variable-assigned DOM lookups (e.g., const bar = document.getElementById('progress-fill'); bar.style.width = ...)
-  const varAssignRegex =
-    /(?:const|let|var)\s+([a-zA-Z_$][\w$]*)\s*=\s*document\.(?:getElementById\(\s*["']([a-zA-Z0-9_-]+)["']\s*\)|querySelector\(\s*["']#([a-zA-Z0-9_-]+)["']\s*\))/g;
-  while ((m = varAssignRegex.exec(js)) !== null) {
-    const varName = m[1];
-    const id = m[2] || m[3];
-    if (id && !id.startsWith('__')) {
-      queriedSet.add(id);
-      if (!declaredIds.has(id)) {
-        const directDotUse = new RegExp(`\\b${varName}\\s*\\.(?!\\?)`);
-        if (directDotUse.test(js)) {
-          unguardedMissing.add(id);
+    const varAssignRegex =
+      /(?:const|let|var)\s+([a-zA-Z_$][\w$]*)\s*=\s*document\.(?:getElementById\(\s*["']([a-zA-Z0-9_-]+)["']\s*\)|querySelector\(\s*["']#([a-zA-Z0-9_-]+)["']\s*\))/g;
+    while ((m = varAssignRegex.exec(js)) !== null) {
+      const varName = m[1];
+      const id = m[2] || m[3];
+      if (id && !id.startsWith('__') && !(isReactMode && autoMountIds.has(id))) {
+        queriedSet.add(id);
+        if (!declaredIds.has(id)) {
+          const directDotUse = new RegExp(`\\b${varName}\\s*\\.(?!\\?)`);
+          if (directDotUse.test(js)) {
+            unguardedMissing.add(id);
+          }
         }
       }
     }
-  }
 
-  // 3. All static ID queries (including optional-chained ones)
-  const allGetById = /getElementById\(\s*["']([a-zA-Z0-9_-]+)["']\s*\)/g;
-  while ((m = allGetById.exec(js)) !== null) {
-    if (!m[1].startsWith('__')) queriedSet.add(m[1]);
-  }
-  const allQueryId = /querySelector\(\s*["']#([a-zA-Z0-9_-]+)["']\s*\)/g;
-  while ((m = allQueryId.exec(js)) !== null) {
-    if (!m[1].startsWith('__')) queriedSet.add(m[1]);
+    const allGetById = /getElementById\(\s*["']([a-zA-Z0-9_-]+)["']\s*\)/g;
+    while ((m = allGetById.exec(js)) !== null) {
+      const id = m[1];
+      if (!id.startsWith('__') && !(isReactMode && autoMountIds.has(id))) {
+        queriedSet.add(id);
+      }
+    }
+    const allQueryId = /querySelector\(\s*["']#([a-zA-Z0-9_-]+)["']\s*\)/g;
+    while ((m = allQueryId.exec(js)) !== null) {
+      const id = m[1];
+      if (!id.startsWith('__') && !(isReactMode && autoMountIds.has(id))) {
+        queriedSet.add(id);
+      }
+    }
   }
 
   const queriedIds = Array.from(queriedSet);
@@ -203,43 +169,202 @@ function analyzeDomIdBindings(
   };
 }
 
-function countInteractiveControls(html: string, js: string): number {
+function extractButtonOpeningTags(source: string): string[] {
+  const tags: string[] = [];
+  const lower = source.toLowerCase();
+  let pos = 0;
+  while (pos < source.length) {
+    const idx = lower.indexOf('<button', pos);
+    if (idx === -1) break;
+    const after = source[idx + 7];
+    if (after && !/[\s>/]/.test(after)) {
+      pos = idx + 7;
+      continue;
+    }
+    let i = idx + 7;
+    let braceDepth = 0;
+    let quote: string | null = null;
+    while (i < source.length) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+      } else {
+        if (ch === '"' || ch === "'" || ch === '`') {
+          quote = ch;
+        } else if (ch === '{') {
+          braceDepth++;
+        } else if (ch === '}') {
+          if (braceDepth > 0) braceDepth--;
+        } else if (ch === '>' && braceDepth === 0) {
+          tags.push(source.slice(idx + 7, i));
+          i++;
+          break;
+        }
+      }
+      i++;
+    }
+    pos = i;
+  }
+  return tags;
+}
+
+function analyzeButtonHandlers(
+  rawHtml: string,
+  codeSources: string[],
+  combinedCode: string,
+  isReactMode: boolean
+): {
+  totalButtons: number;
+  hasClickOrSubmitHandler: boolean;
+  unwiredButtons: string[];
+} {
+  const fullSource = combinedCode + '\n' + rawHtml;
+  const hasClickOrSubmitHandler =
+    /addEventListener\s*\(\s*["'](?:click|submit|pointerdown|mousedown|touchstart|dblclick)["']|\.on(?:click|submit|mousedown|pointerdown)\s*=|\bon(?:click|submit|mousedown|pointerdown)\s*=\s*["']|\bon(?:Click|Submit|MouseDown|PointerDown|TouchStart|DoubleClick)\s*=\s*\{/i.test(
+      fullSource
+    );
+  const hasSubmitHandler =
+    /addEventListener\s*\(\s*["']submit["']|\.onsubmit\s*=|\bonsubmit\s*=\s*["']|\bonSubmit\s*=\s*\{/i.test(
+      fullSource
+    );
+  const hasGlobalButtonDelegation =
+    /closest\(\s*["'][^"']*button|querySelectorAll\(\s*["'][^"']*button|matches\(\s*["'][^"']*button|tagName\s*===?\s*["']BUTTON["']/i.test(
+      combinedCode
+    );
+
+  const unwiredButtons: string[] = [];
+  let totalButtons = 0;
+
+  // 1. Inspect HTML <button> elements
+  const htmlButtons = extractButtonOpeningTags(rawHtml);
+  for (let i = 0; i < htmlButtons.length; i++) {
+    const attrs = htmlButtons[i];
+    totalButtons++;
+    const hasInlineHandler = /\bon(?:click|mousedown|pointerdown|touchstart)\s*=/i.test(attrs);
+    const isSubmitButton =
+      /\btype\s*=\s*["']submit["']/i.test(attrs) ||
+      (!/\btype\s*=\s*["'](?:button|reset)["']/i.test(attrs) && /<form\b/i.test(rawHtml));
+    if (hasInlineHandler || (isSubmitButton && hasSubmitHandler)) continue;
+
+    const idMatch = attrs.match(/\bid\s*=\s*["']([a-zA-Z0-9_-]+)["']/i);
+    const id = idMatch ? idMatch[1] : null;
+    if (!hasClickOrSubmitHandler) {
+      unwiredButtons.push(id ? `#${id}` : `html-button#${i + 1}`);
+      continue;
+    }
+
+    if (hasGlobalButtonDelegation) continue;
+
+    const classMatch = attrs.match(/\bclass\s*=\s*["']([^"']+)["']/i);
+    const classes = classMatch ? classMatch[1].trim().split(/\s+/).filter(Boolean) : [];
+    const dataAttrs = Array.from(attrs.matchAll(/\bdata-([a-zA-Z0-9_-]+)/gi)).map((m) => m[1]);
+
+    const referencedById = id
+      ? new RegExp(`["'#]${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["'\\s)\\]]`).test(combinedCode)
+      : false;
+    const referencedByClass = classes.some((cls) => combinedCode.includes(cls));
+    const referencedByData = dataAttrs.some(
+      (d) =>
+        combinedCode.includes(`data-${d}`) ||
+        combinedCode.includes(`dataset.${d.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())}`)
+    );
+
+    if (!referencedById && !referencedByClass && !referencedByData) {
+      unwiredButtons.push(id ? `#${id}` : `html-button#${i + 1}`);
+    }
+  }
+
+  // 2. Inspect JSX/TSX <button> elements in React / module sources
+  if (isReactMode) {
+    for (const src of codeSources) {
+      const fileHasSubmit = /\bonSubmit\s*=\s*\{/i.test(src);
+      const jsxButtons = extractButtonOpeningTags(src);
+      for (let i = 0; i < jsxButtons.length; i++) {
+        const attrs = jsxButtons[i];
+        totalButtons++;
+        const hasJsxHandler =
+          /\bon(?:Click|MouseDown|PointerDown|TouchStart|DoubleClick)\s*=\s*\{/i.test(attrs) ||
+          /\{\s*\.\.\./.test(attrs);
+        const isJsxSubmit =
+          (/\btype\s*=\s*["']submit["']/i.test(attrs) ||
+            (!/\btype\s*=\s*["'](?:button|reset)["']/i.test(attrs) && /<form\b/i.test(src))) &&
+          fileHasSubmit;
+        if (hasJsxHandler || isJsxSubmit) continue;
+        const idMatch = attrs.match(/\bid\s*=\s*["']([a-zA-Z0-9_-]+)["']/i);
+        unwiredButtons.push(idMatch ? `#${idMatch[1]}` : `jsx-button#${i + 1}`);
+      }
+    }
+  }
+
+  return {
+    totalButtons,
+    hasClickOrSubmitHandler,
+    unwiredButtons,
+  };
+}
+
+function countInteractiveControls(html: string, codeCombined: string): number {
   const htmlControls =
     html.match(/<(?:button|input|select|textarea|form)\b|role=["']button["']|onclick=/gi) || [];
-  const jsControls =
-    js.match(/<(?:button|input|select|textarea)\b|createElement\(\s*["'](?:button|input|select|textarea)["']\s*\)/gi) ||
-    [];
-  return htmlControls.length + jsControls.length;
+  const codeControls =
+    codeCombined.match(
+      /<(?:button|input|select|textarea|form)\b|createElement\(\s*["'](?:button|input|select|textarea|form)["']\s*\)|role\s*=\s*["']button["']/gi
+    ) || [];
+  const windowKeyControls =
+    /addEventListener\(\s*["'](?:keydown|keyup|pointerdown|touchstart)["']/i.test(codeCombined)
+      ? 1
+      : 0;
+  return htmlControls.length + codeControls.length + windowKeyControls;
 }
 
 export function verifyGeneratedApp(
   files: VirtualFiles,
   opts: VerifyOptions = {}
 ): VerificationReport {
-  const rawHtml = sanitizeHtmlAttributes(files['index.html'] || '');
-  const rawCss = files['styles.css'] || '';
-  const rawJs = files['app.js'] || '';
-
-  const sanitizedFiles: VirtualFiles = {
-    ...files,
-    'index.html': rawHtml,
-    'styles.css': rawCss,
-    'app.js': rawJs,
-  };
-
-  const blockingErrors: string[] = [];
-  const warnings: string[] = [];
-
-  // 1. Non-empty & truncation checks
-  if (rawHtml.trim().length < 45 || rawHtml.includes('<h1>App Generated</h1>')) {
-    blockingErrors.push('index.html 页面骨架过短或退化为空白默认占位符，必须输出完整界面 DOM 结构。');
+  const sanitizedFiles: VirtualFiles = {};
+  for (const [rawPath, content] of Object.entries(files)) {
+    const normPath = normalizeVirtualPath(rawPath);
+    if (!normPath) continue;
+    sanitizedFiles[normPath] =
+      normPath === 'index.html' ? sanitizeHtmlAttributes(content || '') : (content ?? '');
   }
 
-  for (const [name, content] of [
-    ['index.html', rawHtml],
-    ['styles.css', rawCss],
-    ['app.js', rawJs],
-  ] as const) {
+  const compileRes = compileVirtualProject(sanitizedFiles);
+
+  if (!sanitizedFiles['index.html'] && compileRes.usesReact) {
+    sanitizedFiles['index.html'] = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Atoms React App</title>
+</head>
+<body>
+  <div id="root"></div>
+</body>
+</html>`;
+  }
+
+  const rawHtml = sanitizedFiles['index.html'] || '';
+  const blockingErrors: string[] = [];
+  const warnings: string[] = [...compileRes.warnings];
+
+  // 1. Non-empty & truncation checks
+  if (!compileRes.usesReact) {
+    if (rawHtml.trim().length < 45 || rawHtml.includes('<h1>App Generated</h1>')) {
+      blockingErrors.push(
+        'index.html 页面骨架过短或退化为空白默认占位符，必须输出完整界面 DOM 结构。'
+      );
+    }
+  } else if (rawHtml.includes('<h1>App Generated</h1>')) {
+    blockingErrors.push('代码解析退化为空白默认占位符，请输出完整的 React 组件与入口代码。');
+  }
+
+  for (const [name, content] of Object.entries(sanitizedFiles)) {
     for (const pat of TRUNCATION_PATTERNS) {
       if (pat.test(content)) {
         blockingErrors.push(`${name} 检测到未完成的省略占位符注释，禁止省略任何代码片段。`);
@@ -248,33 +373,49 @@ export function verifyGeneratedApp(
     }
   }
 
-  // 2. Real Acorn JS AST Syntax Check
-  const jsCheck = checkJsSyntax(rawJs);
-  if (!jsCheck.ok && jsCheck.error) {
-    blockingErrors.push(jsCheck.error);
+  // 2. Real JSX / TypeScript / ES6 Module / Classic AST Compile Check
+  if (!compileRes.ok) {
+    for (const err of compileRes.errors) {
+      blockingErrors.push(err);
+    }
   }
 
-  // 3. CSS Brace Balance Check
-  const cssCheck = checkCssBalance(rawCss);
-  if (!cssCheck.ok) {
-    blockingErrors.push(
-      `styles.css 花括号未闭合或数量不匹配 (差值 ${cssCheck.delta})，疑似样式输出截断。`
-    );
+  // 3. CSS Brace Balance Check across all stylesheets
+  let allCssBalanced = true;
+  for (const [name, content] of Object.entries(sanitizedFiles)) {
+    if (!name.toLowerCase().endsWith('.css')) continue;
+    const cssCheck = checkCssBalance(content);
+    if (!cssCheck.ok) {
+      allCssBalanced = false;
+      blockingErrors.push(
+        `${name} 花括号未闭合或数量不匹配 (差值 ${cssCheck.delta})，疑似样式输出截断。`
+      );
+    }
   }
 
-  // 4. HTML <-> JS DOM ID Cross-Contract Check
-  const declaredIds = extractDeclaredIds(rawHtml, rawJs);
-  const domAnalysis = analyzeDomIdBindings(rawJs, declaredIds);
+  // 4. HTML / JSX <-> JS DOM ID Cross-Contract Check
+  const codeSources: string[] = [];
+  for (const [name, content] of Object.entries(sanitizedFiles)) {
+    if (/\.(?:tsx|ts|jsx|mjs|js)$/i.test(name) && !name.endsWith('.d.ts')) {
+      codeSources.push(content);
+    }
+  }
+  const combinedCode = codeSources.join('\n');
+  const declaredIds = extractDeclaredIds([rawHtml, ...codeSources]);
+  if (compileRes.usesReact) {
+    declaredIds.add('root');
+  }
+  const domAnalysis = analyzeDomIdBindings(codeSources, declaredIds, compileRes.usesReact);
 
   if (domAnalysis.unguardedMissingIds.length > 0) {
     blockingErrors.push(
-      `app.js 对 index.html 中不存在的 DOM ID 进行了非可选链属性读写（如 .style / .addEventListener，运行时必抛 null TypeError）：${domAnalysis.unguardedMissingIds
+      `源码对不存在的 DOM ID 进行了非可选链属性读写（运行时必抛 null TypeError）：${domAnalysis.unguardedMissingIds
         .map((id) => `#${id}`)
-        .join(', ')}。请在 index.html 补齐对应 id 元素并使用 ?. 防护。`
+        .join(', ')}。请补齐对应 id 元素或改用 React 状态/Ref 及 ?. 防护。`
     );
-  } else if (domAnalysis.missingIds.length > 0) {
+  } else if (!compileRes.usesReact && domAnalysis.missingIds.length > 0) {
     blockingErrors.push(
-      `app.js 查询的 DOM ID (${domAnalysis.missingIds
+      `JS 查询的 DOM ID (${domAnalysis.missingIds
         .slice(0, 5)
         .map((id) => `#${id}`)
         .join(', ')}) 在 index.html 与动态模板中均不存在，会导致对应交互或状态更新失效，请统一 HTML 与 JS 的 id 命名。`
@@ -283,7 +424,7 @@ export function verifyGeneratedApp(
 
   // 5. Bob's Architectural DOM Contract Check
   const missingContractIds: string[] = [];
-  if (opts.domContracts && opts.domContracts.length > 0) {
+  if (!compileRes.usesReact && opts.domContracts && opts.domContracts.length > 0) {
     for (const item of opts.domContracts) {
       const cleanId = item.id.replace(/^#/, '').trim();
       if (cleanId && !declaredIds.has(cleanId)) {
@@ -300,32 +441,77 @@ export function verifyGeneratedApp(
     }
   }
 
-  // 6. Interactive Controls & Event Binding Check
-  const interactiveControls = countInteractiveControls(rawHtml, rawJs);
+  // 6. Interactive Controls & Event Binding Check (DOM + React JSX Synthetic Events)
+  const interactiveControls = countInteractiveControls(rawHtml, combinedCode);
   const hasEventBinding =
-    /addEventListener\s*\(|\.onclick\s*=|\.onsubmit\s*=|onclick=["']/i.test(
-      rawJs + '\n' + rawHtml
+    /addEventListener\s*\(|\.onclick\s*=|\.onsubmit\s*=|onclick=["']|\bon(?:Click|Change|Submit|Input|KeyDown|KeyUp|PointerDown|MouseDown|TouchStart|TouchEnd|DoubleClick)\s*=\s*\{/i.test(
+      combinedCode + '\n' + rawHtml
     );
   if (interactiveControls === 0 || !hasEventBinding) {
     blockingErrors.push(
-      '应用缺少可点击/可输入的交互控件或事件监听器（按钮/表单未绑定任何事件），无法完成真实交互。'
+      '应用缺少可点击/可输入的交互控件或事件处理器（如 React onClick/onChange/onSubmit 或 addEventListener），无法完成真实交互。'
     );
   }
 
-  // 7. Cloud Persistence Contract Check
-  const atomsCloudBound = /\bAtomsCloud\s*\.\s*(?:list|get|set|remove)\b/.test(rawJs);
+  // 6b. Static Trap Check: Buttons declared without click/submit handlers
+  const buttonAudit = analyzeButtonHandlers(rawHtml, codeSources, combinedCode, compileRes.usesReact);
+  if (buttonAudit.totalButtons > 0 && !buttonAudit.hasClickOrSubmitHandler) {
+    blockingErrors.push(
+      `检测到 ${buttonAudit.totalButtons} 个按钮（${buttonAudit.unwiredButtons
+        .slice(0, 4)
+        .join(', ')}），但整个项目缺少任何 click/submit/onClick/onSubmit 事件处理器，按钮点击无效。`
+    );
+  } else if (buttonAudit.unwiredButtons.length > 0) {
+    warnings.push(
+      `检测到可能未绑定点击或提交事件的按钮：${buttonAudit.unwiredButtons
+        .slice(0, 5)
+        .join(', ')}，请确认其交互逻辑已绑定。`
+    );
+  }
+
+  // 7. Cloud Persistence Contract Check across all modules
+  const atomsCloudBound = /\bAtomsCloud\s*(?:\?\.|\.)\s*(?:list|get|set|remove)\b/.test(
+    combinedCode
+  );
   if (opts.requirePersistence !== false && !atomsCloudBound) {
-    warnings.push('app.js 未检测到 window.AtomsCloud 持久化调用，刷新后状态可能无法写回 D1。');
+    warnings.push('源码未检测到 window.AtomsCloud 持久化调用，刷新后状态可能无法写回 D1。');
   }
 
   const passed = blockingErrors.length === 0;
+  const moduleCount = Object.keys(compileRes.modules).length;
+  const compilePassed = compileRes.ok && allCssBalanced;
+
+  const tierDetails: string[] = [
+    `compile: ${compilePassed ? 'pass' : 'fail'} (${compileRes.usesReact ? 'React/TSX' : compileRes.mode}, ${moduleCount} module(s))`,
+    'boot: unverified (static verifier cannot execute browser runtime)',
+    'interactive: unverified (requires browser interaction verification)',
+  ];
+  if (buttonAudit.unwiredButtons.length > 0) {
+    tierDetails.push(
+      `static-trap: ${buttonAudit.unwiredButtons.length} button(s) without detected click/submit handler (${buttonAudit.unwiredButtons.slice(0, 4).join(', ')})`
+    );
+  }
+  const tiers: VerificationTierStatus = {
+    compile: compilePassed ? 'pass' : 'fail',
+    boot: 'unverified',
+    interactive: 'unverified',
+    details: tierDetails,
+  };
 
   const summaryBadges: string[] = [
-    jsCheck.ok ? 'AST OK' : 'AST FAIL',
-    cssCheck.ok ? 'CSS OK' : 'CSS FAIL',
-    domAnalysis.queriedIds.length > 0
-      ? `DOM ${domAnalysis.matchedCount}/${domAnalysis.queriedIds.length}`
-      : `${declaredIds.size} anchors`,
+    compileRes.ok
+      ? compileRes.usesReact
+        ? `React · ${moduleCount} mod`
+        : compileRes.mode === 'module'
+          ? `ESM · ${moduleCount} mod`
+          : 'AST OK'
+      : 'COMPILE FAIL',
+    allCssBalanced ? 'CSS OK' : 'CSS FAIL',
+    compileRes.usesReact
+      ? 'JSX Mounted'
+      : domAnalysis.queriedIds.length > 0
+        ? `DOM ${domAnalysis.matchedCount}/${domAnalysis.queriedIds.length}`
+        : `${declaredIds.size} anchors`,
     `${interactiveControls} controls`,
   ];
   if (atomsCloudBound) {
@@ -339,15 +525,19 @@ export function verifyGeneratedApp(
     summaryBadges,
     sanitizedFiles,
     metrics: {
-      jsSyntaxOk: jsCheck.ok,
-      cssBalanced: cssCheck.ok,
+      jsSyntaxOk: compileRes.ok,
+      cssBalanced: allCssBalanced,
       interactiveControls,
       declaredDomIds: declaredIds.size,
       matchedDomIds: domAnalysis.matchedCount,
       totalQueriedDomIds: domAnalysis.queriedIds.length,
       unguardedMissingIds: domAnalysis.unguardedMissingIds,
       missingContractIds,
+      unwiredButtons: buttonAudit.unwiredButtons,
       atomsCloudBound,
+      usesReact: compileRes.usesReact,
+      moduleCount,
     },
+    tiers,
   };
 }

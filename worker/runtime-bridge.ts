@@ -1,4 +1,5 @@
 import type { VirtualFiles, WorkspaceConnector } from '../src/types.ts';
+import { compileVirtualProject } from './compiler.ts';
 import { sanitizeHtmlAttributes } from './verifier.ts';
 
 export interface AssembleOptions {
@@ -6,17 +7,21 @@ export interface AssembleOptions {
   cloudScopeId?: string;
   projectTitle: string;
   versionNum: number;
-  mode: 'studio' | 'published';
+  mode: 'studio' | 'published' | 'export';
   apiOrigin?: string;
   workspaceId?: string;
   connectors?: WorkspaceConnector[];
 }
 
 export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions): string {
-  const rawHtml = files['index.html'] || '<div id="app">Empty project</div>';
-  const rawCss = files['styles.css'] || '';
-  const rawJs = files['app.js'] || '';
-  const origin = opts.apiOrigin || '';
+  const compiled = compileVirtualProject(files);
+  const defaultBody = compiled.usesReact ? '<div id="root"></div>' : '<div id="app">Empty project</div>';
+  const rawHtml = files['index.html'] || defaultBody;
+  const rawCss = compiled.combinedCss || files['styles.css'] || '';
+  const rawJs = compiled.bundledScript || files['app.js'] || '';
+  const isExportMode = opts.mode === 'export';
+  const rawOrigin = opts.apiOrigin || '';
+  const origin = isExportMode ? '' : rawOrigin;
   const activeMap = new Map<string, Record<string, string>>();
   for (const c of opts.connectors || []) {
     if (c.enabled) activeMap.set(c.providerId, c.config || {});
@@ -53,6 +58,7 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
   const PROJECT_TITLE = ${JSON.stringify(opts.projectTitle)};
   const WORKSPACE_ID = ${JSON.stringify(opts.workspaceId || '')};
   const API_ORIGIN = ${JSON.stringify(origin)};
+  const RUN_MODE = ${JSON.stringify(opts.mode)};
   const ACTIVE_CONNECTORS = ${JSON.stringify(Array.from(activeMap.keys()))};
   const STRIPE_CFG = ${JSON.stringify(stripeCfg || null)};
   const ADS_CFG = ${JSON.stringify(adsCfg || null)};
@@ -61,6 +67,7 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
   const HAS_WEBHOOK = ${JSON.stringify(Boolean(webhookCfg?.webhookUrl))};
 
   function reportClientConnectorLog(providerId, event, summary, target, payload) {
+    if (RUN_MODE === 'export') return;
     fetch(API_ORIGIN + '/api/connector-logs/client-event', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -174,7 +181,7 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
 
   window.AtomsWebhook = {
     async notify(message, payload) {
-      if (!HAS_WEBHOOK) return false;
+      if (!HAS_WEBHOOK || RUN_MODE === 'export') return false;
       let normMsg = '';
       let normPayload = payload;
       if (typeof message === 'string') {
@@ -251,7 +258,14 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
   const PROJECT_ID = ${JSON.stringify(opts.projectId)};
   const CLOUD_ID = ${JSON.stringify(opts.cloudScopeId || opts.projectId)};
   const API_ORIGIN = ${JSON.stringify(origin)};
+  const RUN_MODE = ${JSON.stringify(opts.mode)};
+  const USE_CLOUD_API = RUN_MODE !== 'export';
   const LS_PREFIX = 'atoms_cloud_' + CLOUD_ID + '_';
+
+  let lastSyncStatus = 'idle';
+  let lastError = null;
+  let hasSyncedOnce = false;
+  const collectionState = Object.create(null);
 
   function readLocal(collection) {
     try {
@@ -268,36 +282,143 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
     } catch (_) {}
   }
 
+  function updateCollectionStatus(col, status, errMsg) {
+    const prev = collectionState[col] || { status: 'idle', lastError: null, hasSyncedOnce: false };
+    const nextErr = errMsg ? String(errMsg) : null;
+    const synced = prev.hasSyncedOnce || status === 'cloud';
+    collectionState[col] = {
+      status: status,
+      lastError: nextErr,
+      hasSyncedOnce: synced
+    };
+    lastSyncStatus = status;
+    lastError = nextErr;
+    if (status === 'cloud') hasSyncedOnce = true;
+  }
+
+  function postCloudStatus(payload) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(Object.assign({
+        type: 'ATOMS_CLOUD_STATUS',
+        projectId: PROJECT_ID,
+        scopeId: CLOUD_ID
+      }, payload), '*');
+    }
+  }
+
+  async function extractHttpError(res) {
+    let detail = 'HTTP ' + res.status + (res.statusText ? (' ' + res.statusText) : '');
+    try {
+      const body = await res.json();
+      if (body && typeof body.error === 'string' && body.error) {
+        detail += ': ' + body.error;
+      }
+    } catch (_) {}
+    return detail;
+  }
+
   window.AtomsCloud = {
     projectId: PROJECT_ID,
+    scopeId: CLOUD_ID,
+    getStatus(collection) {
+      if (collection) {
+        const col = String(collection);
+        const state = collectionState[col] || { status: 'idle', lastError: null, hasSyncedOnce: false };
+        return {
+          status: state.status,
+          lastError: state.lastError,
+          hasSyncedOnce: state.hasSyncedOnce,
+          scopeId: CLOUD_ID,
+          mode: RUN_MODE
+        };
+      }
+      return {
+        status: lastSyncStatus,
+        lastError: lastError,
+        hasSyncedOnce: hasSyncedOnce,
+        scopeId: CLOUD_ID,
+        mode: RUN_MODE,
+        collections: Object.assign({}, collectionState)
+      };
+    },
+    isHealthy() {
+      return lastSyncStatus !== 'error' && lastError === null;
+    },
     async list(collection) {
       const col = String(collection || 'default');
+      if (!USE_CLOUD_API) {
+        const local = readLocal(col);
+        updateCollectionStatus(col, 'local_pending', null);
+        return Object.keys(local).map(function(k) { return { key: k, value: local[k] }; });
+      }
       try {
         const res = await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(CLOUD_ID) + '/' + encodeURIComponent(col));
-        if (res.ok) {
-          const data = await res.json();
-          const items = Array.isArray(data.items) ? data.items : [];
-          const map = {};
-          for (const item of items) map[item.key] = item.value;
-          writeLocal(col, map);
-          return items;
+        if (!res.ok) {
+          throw new Error(await extractHttpError(res));
         }
-      } catch (_) {}
-      const fallback = readLocal(col);
-      return Object.keys(fallback).map((k) => ({ key: k, value: fallback[k] }));
+        const data = await res.json();
+        const items = Array.isArray(data.items) ? data.items : [];
+        const map = {};
+        for (const item of items) map[item.key] = item.value;
+        writeLocal(col, map);
+        updateCollectionStatus(col, 'cloud', null);
+        postCloudStatus({ status: 'cloud', op: 'list', collection: col, error: null });
+        return items;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err || 'Network error');
+        updateCollectionStatus(col, 'error', errMsg);
+        postCloudStatus({ status: 'error', op: 'list', collection: col, error: errMsg });
+        const fallback = readLocal(col);
+        const keys = Object.keys(fallback);
+        if (keys.length > 0) {
+          const cachedItems = keys.map(function(k) { return { key: k, value: fallback[k] }; });
+          try {
+            Object.defineProperty(cachedItems, '__atomsCloudError', {
+              value: errMsg,
+              enumerable: false,
+              configurable: true
+            });
+            Object.defineProperty(cachedItems, '__atomsFromCache', {
+              value: true,
+              enumerable: false,
+              configurable: true
+            });
+          } catch (_) {}
+          return cachedItems;
+        }
+        throw new Error('AtomsCloud list failed: ' + errMsg);
+      }
     },
     async get(collection, key) {
       const col = String(collection || 'default');
       const k = String(key);
+      if (!USE_CLOUD_API) {
+        const local = readLocal(col);
+        updateCollectionStatus(col, 'local_pending', null);
+        return Object.prototype.hasOwnProperty.call(local, k) ? local[k] : null;
+      }
       try {
         const res = await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(CLOUD_ID) + '/' + encodeURIComponent(col) + '/' + encodeURIComponent(k));
-        if (res.ok) {
-          const data = await res.json();
-          return data.value ?? null;
+        if (res.status === 404) {
+          updateCollectionStatus(col, 'cloud', null);
+          return null;
         }
-      } catch (_) {}
-      const fallback = readLocal(col);
-      return Object.prototype.hasOwnProperty.call(fallback, k) ? fallback[k] : null;
+        if (!res.ok) {
+          throw new Error(await extractHttpError(res));
+        }
+        const data = await res.json();
+        updateCollectionStatus(col, 'cloud', null);
+        return data.value ?? null;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err || 'Network error');
+        updateCollectionStatus(col, 'error', errMsg);
+        postCloudStatus({ status: 'error', op: 'get', collection: col, key: k, error: errMsg });
+        const fallback = readLocal(col);
+        if (Object.prototype.hasOwnProperty.call(fallback, k)) {
+          return fallback[k];
+        }
+        throw new Error('AtomsCloud get failed: ' + errMsg);
+      }
     },
     async set(collection, key, value) {
       const col = String(collection || 'default');
@@ -305,17 +426,38 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
       const map = readLocal(col);
       map[k] = value;
       writeLocal(col, map);
+      if (!USE_CLOUD_API) {
+        updateCollectionStatus(col, 'local_pending', null);
+        return value;
+      }
       try {
-        await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(CLOUD_ID) + '/' + encodeURIComponent(col) + '/' + encodeURIComponent(k), {
+        const res = await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(CLOUD_ID) + '/' + encodeURIComponent(col) + '/' + encodeURIComponent(k), {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ value })
+          body: JSON.stringify({ value: value })
         });
-        if (window.parent && window.parent !== window) {
-          window.parent.postMessage({ type: 'ATOMS_CLOUD_MUTATED', projectId: PROJECT_ID, collection: col, key: k }, '*');
+        if (!res.ok) {
+          throw new Error(await extractHttpError(res));
         }
-      } catch (_) {}
-      return value;
+        updateCollectionStatus(col, 'cloud', null);
+        postCloudStatus({ status: 'cloud', op: 'set', collection: col, key: k, error: null });
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({ type: 'ATOMS_CLOUD_MUTATED', projectId: PROJECT_ID, scopeId: CLOUD_ID, collection: col, key: k }, '*');
+        }
+        return value;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err || 'Network error');
+        updateCollectionStatus(col, 'local_pending', errMsg);
+        postCloudStatus({
+          status: 'error',
+          syncStatus: 'local_pending',
+          op: 'set',
+          collection: col,
+          key: k,
+          error: errMsg
+        });
+        throw new Error('AtomsCloud set failed: ' + errMsg);
+      }
     },
     async remove(collection, key) {
       const col = String(collection || 'default');
@@ -323,15 +465,36 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
       const map = readLocal(col);
       delete map[k];
       writeLocal(col, map);
+      if (!USE_CLOUD_API) {
+        updateCollectionStatus(col, 'local_pending', null);
+        return true;
+      }
       try {
-        await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(CLOUD_ID) + '/' + encodeURIComponent(col) + '/' + encodeURIComponent(k), {
+        const res = await fetch(API_ORIGIN + '/api/cloud/' + encodeURIComponent(CLOUD_ID) + '/' + encodeURIComponent(col) + '/' + encodeURIComponent(k), {
           method: 'DELETE'
         });
-        if (window.parent && window.parent !== window) {
-          window.parent.postMessage({ type: 'ATOMS_CLOUD_MUTATED', projectId: PROJECT_ID, collection: col, key: k }, '*');
+        if (!res.ok) {
+          throw new Error(await extractHttpError(res));
         }
-      } catch (_) {}
-      return true;
+        updateCollectionStatus(col, 'cloud', null);
+        postCloudStatus({ status: 'cloud', op: 'remove', collection: col, key: k, error: null });
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({ type: 'ATOMS_CLOUD_MUTATED', projectId: PROJECT_ID, scopeId: CLOUD_ID, collection: col, key: k }, '*');
+        }
+        return true;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err || 'Network error');
+        updateCollectionStatus(col, 'local_pending', errMsg);
+        postCloudStatus({
+          status: 'error',
+          syncStatus: 'local_pending',
+          op: 'remove',
+          collection: col,
+          key: k,
+          error: errMsg
+        });
+        throw new Error('AtomsCloud remove failed: ' + errMsg);
+      }
     }
   };
 })();
@@ -366,6 +529,52 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
     post({ type: 'ATOMS_RUNTIME_ERROR', message: reason, line: 0, col: 0 });
   });
 
+  function isElementVisible(el) {
+    if (!el || !window.getComputedStyle) return false;
+    var cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (cur.hasAttribute && cur.hasAttribute('hidden')) return false;
+      var st = window.getComputedStyle(cur);
+      if (
+        st.display === 'none' ||
+        st.visibility === 'hidden' ||
+        parseFloat(st.opacity || '1') <= 0.05
+      ) {
+        return false;
+      }
+      cur = cur.parentElement;
+    }
+    var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    return Boolean(el.offsetHeight > 0 || (rect && rect.height > 0 && rect.width > 0));
+  }
+
+  function detectSuspiciousInitialOverlay() {
+    try {
+      if (!document.body) return false;
+      var overlayPattern = /(?:游戏结束|game\\s*over)/i;
+      var allNodes = document.body.querySelectorAll('*');
+      for (var i = 0; i < allNodes.length; i++) {
+        var el = allNodes[i];
+        if (!el || el.id === '__atoms_inspect_box__' || el.id === '__atoms_badge__') continue;
+        var text = (el.innerText || el.textContent || '').trim();
+        if (!text || text.length > 260 || !overlayPattern.test(text)) continue;
+        var st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+        if (!st || st.display === 'none' || el.offsetHeight <= 0) continue;
+        if (!isElementVisible(el)) continue;
+        var clsAndId = String(el.className || '') + ' ' + String(el.id || '');
+        var isOverlayLike =
+          st.position === 'fixed' ||
+          st.position === 'absolute' ||
+          el.getAttribute('role') === 'dialog' ||
+          el.getAttribute('aria-modal') === 'true' ||
+          /(?:modal|overlay|game[-_]?over|dialog|gameover)/i.test(clsAndId) ||
+          el.children.length <= 4;
+        if (isOverlayLike) return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   function runSmokeProbe() {
     try {
       var allEls = document.body ? document.body.querySelectorAll('*').length : 0;
@@ -373,20 +582,39 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
         ? document.body.querySelectorAll('button, input, select, textarea, a[href], [role="button"]').length
         : 0;
       var textLen = document.body ? (document.body.innerText || '').trim().length : 0;
-      var ok = bootErrors.length === 0 && allEls > 0 && (textLen > 0 || controls > 0);
+      var bootOk = bootErrors.length === 0 && allEls > 0 && (textLen > 0 || controls > 0);
+      var suspiciousInitialOverlay = detectSuspiciousInitialOverlay();
+      var ok = bootOk && !suspiciousInitialOverlay;
+      var tiers = {
+        compile: 'pass',
+        boot: bootOk ? 'pass' : 'fail',
+        interactive: 'unverified',
+        details: [
+          'compile: pass (compiled on server)',
+          'boot: ' + (bootOk ? 'pass' : 'fail') + ' (elements=' + allEls + ', controls=' + controls + ', errors=' + bootErrors.length + ')',
+          'interactive: unverified (DOM smoke probe does not validate interaction logic)'
+        ].concat(
+          suspiciousInitialOverlay
+            ? ['warning: visible Game Over / 游戏结束 overlay detected immediately on initial boot']
+            : []
+        )
+      };
       post({
         type: 'ATOMS_SMOKE_REPORT',
         ok: ok,
         elementCount: allEls,
         interactiveCount: controls,
         textLength: textLen,
-        bootErrors: bootErrors.slice(0, 3)
+        bootErrors: bootErrors.slice(0, 3),
+        suspiciousInitialOverlay: suspiciousInitialOverlay,
+        tiers: tiers
       });
     } catch (_) {}
   }
 
   window.addEventListener('DOMContentLoaded', function() {
     setTimeout(runSmokeProbe, 380);
+    setTimeout(runSmokeProbe, 950);
   });
   window.addEventListener('load', function() {
     setTimeout(runSmokeProbe, 420);
@@ -483,11 +711,12 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
   <button onclick="this.parentElement.remove()" aria-label="Close badge" style="background:none;border:0;color:#9CA3AF;cursor:pointer;padding:0 2px;font-size:13px;">×</button>
 </div>`;
 
-  // Strip external ./styles.css and ./app.js references, make Google Fonts non-render-blocking for mainland networks & heal quote-drop typos
+  // Strip local stylesheet & module script tags (they are compiled and bundled below), make Google Fonts non-render-blocking & heal quote-drop typos
   let cleanedHtml = sanitizeHtmlAttributes(
     rawHtml
-      .replace(/<link[^>]+href=["']\.?\/?styles\.css["'][^>]*>/gi, '')
-      .replace(/<script[^>]+src=["']\.?\/?app\.js["'][^>]*><\/script>/gi, '')
+      .replace(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["'](?!https?:\/\/)[^"']+["'][^>]*>/gi, '')
+      .replace(/<link\b[^>]*href=["'](?!https?:\/\/)[^"']+\.css["'][^>]*>/gi, '')
+      .replace(/<script\b[^>]*src=["'](?!https?:\/\/)[^"']+["'][^>]*>\s*<\/script>/gi, '')
       .replace(
         /<link\b([^>]*href=["']https?:\/\/fonts\.googleapis\.com[^"']*["'][^>]*)>/gi,
         (full, attrs) =>
@@ -497,12 +726,138 @@ export function assembleRunnableHtml(files: VirtualFiles, opts: AssembleOptions)
       )
   );
 
-  const safeCss = rawCss.replace(
-    /@import\s+url\([^)]*fonts\.googleapis\.com[^)]*\)\s*;?/gi,
-    ''
-  );
+  if (
+    compiled.usesReact &&
+    !/\bid\s*=\s*["'](?:root|app|app-root)["']/i.test(cleanedHtml)
+  ) {
+    if (/<body[^>]*>/i.test(cleanedHtml)) {
+      cleanedHtml = cleanedHtml.replace(/<body([^>]*)>/i, '<body$1>\n  <div id="root"></div>');
+    } else {
+      cleanedHtml = `<div id="root"></div>\n${cleanedHtml}`;
+    }
+  }
+
+  const safeCss =
+    rawCss
+      .replace(/@import\s+url\([^)]*fonts\.googleapis\.com[^)]*\)\s*;?/gi, '')
+      .replace(/<\/?style[^>]*>/gi, '') +
+    '\n/* HTML5 hidden attribute safeguard */\n[hidden] { display: none !important; }\n';
   const styleBlock = `<style id="__atoms_styles__">\n${safeCss}\n</style>`;
-  const appScriptBlock = `<script id="__atoms_app_js__">\n${rawJs}\n</script>`;
+  const escapedBundleJs = rawJs.replace(/<\/script/gi, '<\\/script');
+  let appScriptBlock: string;
+  if (compiled.usesReact && isExportMode) {
+    const isPublicOrigin =
+      Boolean(rawOrigin) &&
+      /^https?:\/\/(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::|\/|$))/i.test(rawOrigin);
+    const publicVendorUrl = isPublicOrigin
+      ? `${rawOrigin.replace(/\/+$/, '')}/vendor/atoms-react-runtime.js`
+      : '';
+    appScriptBlock = `<script id="__atoms_app_js__">
+(function() {
+  function __runBundledApp() {
+${escapedBundleJs}
+  }
+
+  function __showOfflineReactNotice(reason) {
+    try {
+      var container =
+        document.getElementById('root') ||
+        document.getElementById('app') ||
+        document.getElementById('app-root') ||
+        document.body;
+      if (!container) return;
+      var box = document.createElement('div');
+      box.id = '__atoms_offline_react_notice__';
+      box.setAttribute('role', 'alert');
+      box.style.cssText =
+        'margin:24px auto;max-width:640px;padding:18px 20px;border-radius:12px;border:1px solid #f59e0b;background:#fffbeb;color:#78350f;font-family:system-ui,-apple-system,sans-serif;line-height:1.6;box-shadow:0 8px 24px rgba(0,0,0,0.1);';
+      box.innerHTML =
+        '<div style="font-weight:700;font-size:15px;margin-bottom:6px;">离线导出提示：未能加载 React 运行时</div>' +
+        '<div style="font-size:13px;">当前独立 HTML 文件未检测到可用网络，无法从公共 CDN（esm.sh）或运行时镜像加载 React 依赖。请连接网络后刷新页面，或使用已发布链接访问。</div>';
+      if (reason) {
+        var detail = document.createElement('div');
+        detail.style.cssText = 'margin-top:8px;font-size:12px;opacity:0.85;word-break:break-word;';
+        detail.textContent = '详情：' + String(reason);
+        box.appendChild(detail);
+      }
+      if (container === document.body) {
+        document.body.insertBefore(box, document.body.firstChild);
+      } else {
+        container.innerHTML = '';
+        container.appendChild(box);
+      }
+      if (typeof ErrorEvent === 'function') {
+        window.dispatchEvent(new ErrorEvent('error', { message: 'Offline React runtime load failed: ' + String(reason || '') }));
+      }
+    } catch (_) {}
+  }
+
+  function __loadScript(url) {
+    return new Promise(function(resolve, reject) {
+      var s = document.createElement('script');
+      s.src = url;
+      s.async = true;
+      s.onload = function() {
+        if (window.__ATOMS_VENDOR__ && window.__ATOMS_VENDOR__['react']) resolve();
+        else reject(new Error('Runtime script loaded without __ATOMS_VENDOR__'));
+      };
+      s.onerror = function() { reject(new Error('Failed to load ' + url)); };
+      document.head.appendChild(s);
+    });
+  }
+
+  function __loadReactFromEsmCdn() {
+    return Promise.all([
+      import('https://esm.sh/react@19'),
+      import('https://esm.sh/react@19/jsx-runtime'),
+      import('https://esm.sh/react-dom@19'),
+      import('https://esm.sh/react-dom@19/client'),
+      import('https://esm.sh/lucide-react').catch(function() { return {}; }),
+      import('https://esm.sh/clsx').catch(function() { return { default: function() { return Array.prototype.slice.call(arguments).filter(Boolean).join(' '); } }; })
+    ]).then(function(mods) {
+      var reactMod = mods[0];
+      var jsxMod = mods[1];
+      var reactDomMod = mods[2];
+      var reactDomClientMod = mods[3];
+      var lucideMod = mods[4];
+      var clsxMod = mods[5];
+      var reactObj = Object.assign({ __esModule: true, default: reactMod.default || reactMod }, reactMod);
+      var jsxObj = Object.assign({ __esModule: true, default: jsxMod.default || jsxMod }, jsxMod);
+      var domObj = Object.assign({ __esModule: true, default: reactDomMod.default || reactDomMod }, reactDomMod);
+      var clientObj = Object.assign({ __esModule: true, default: reactDomClientMod.default || reactDomClientMod }, reactDomClientMod);
+      var clsxFn = clsxMod.default || clsxMod.clsx || function() { return Array.prototype.slice.call(arguments).filter(Boolean).join(' '); };
+      window.__ATOMS_VENDOR__ = {
+        'react': reactObj,
+        'react/jsx-runtime': jsxObj,
+        'react/jsx-dev-runtime': jsxObj,
+        'react-dom': domObj,
+        'react-dom/client': clientObj,
+        'lucide-react': Object.assign({ __esModule: true, default: lucideMod.default || lucideMod }, lucideMod),
+        'clsx': Object.assign(clsxFn, { __esModule: true, default: clsxFn, clsx: clsxFn }),
+        'classnames': Object.assign(clsxFn, { __esModule: true, default: clsxFn })
+      };
+    });
+  }
+
+  if (window.__ATOMS_VENDOR__ && window.__ATOMS_VENDOR__['react']) {
+    __runBundledApp();
+  } else {
+    var publicVendor = ${JSON.stringify(publicVendorUrl)};
+    var loader = publicVendor
+      ? __loadScript(publicVendor).catch(function() { return __loadReactFromEsmCdn(); })
+      : __loadReactFromEsmCdn();
+    loader.then(__runBundledApp).catch(function(err) {
+      __showOfflineReactNotice(err && err.message ? err.message : String(err || 'Offline'));
+    });
+  }
+})();
+</script>`;
+  } else {
+    const reactVendorTag = compiled.usesReact
+      ? `<script id="__atoms_react_vendor__" src="${origin}/vendor/atoms-react-runtime.js"></script>\n`
+      : '';
+    appScriptBlock = `${reactVendorTag}<script id="__atoms_app_js__">\n${escapedBundleJs}\n</script>`;
+  }
 
   const headExtras = `${connectorHeadTags.join('\n  ')}\n${styleBlock}\n${sandboxStorageShim}\n${cloudSdkScript}\n${connectorsRuntimeScript}\n${opts.mode === 'studio' ? studioBridgeScript : ''}`;
 

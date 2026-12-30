@@ -1,29 +1,116 @@
 import type {
   CustomLlmConfig,
   DomContractItem,
+  FileChangeEntry,
   ProjectBlueprint,
   SelectedElementContext,
   ToolCard,
   VirtualFiles,
   WorkspaceConnector,
 } from '../src/types.ts';
+import { isReactOrModuleFiles, normalizeVirtualPath } from './compiler.ts';
+import {
+  computeFileChanges,
+  parseModelFileOutput,
+  selectRelevantContextFiles,
+  type ParsedModelOutput,
+  type SelectedContextFile,
+} from './file-diff.ts';
 import { verifyGeneratedApp } from './verifier.ts';
+
+export {
+  computeFileChanges,
+  parseModelFileOutput,
+  selectRelevantContextFiles,
+  type ParsedModelOutput,
+  type SelectedContextFile,
+};
 
 interface ChatTurn {
   role: 'system' | 'user' | 'assistant';
   content: string;
 }
 
+export type TargetStack = 'react' | 'vanilla';
+
 const FALLBACK_MODELS = [
   '@cf/qwen/qwen2.5-coder-32b-instruct',
-  '@cf/deepseek-ai/deepseek-v4.1-flash-1214',
-  '@cf/zai-org/glm-5.3',
   '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
 ];
+
+let workersAiQuotaExhaustedUntil = 0;
 
 export interface LlmResult {
   text: string;
   modelUsed: string;
+}
+
+function createTimedSignal(parentSignal: AbortSignal | undefined, timeoutMs: number): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error(`Upstream LLM timeout (${timeoutMs}ms)`)), timeoutMs);
+  const onParentAbort = () => ctrl.abort(parentSignal?.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      clearTimeout(timer);
+      ctrl.abort(parentSignal.reason);
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
+
+export function detectTargetStack(opts: {
+  prompt: string;
+  isIteration: boolean;
+  existingFiles?: VirtualFiles;
+}): TargetStack {
+  const p = opts.prompt || '';
+  if (
+    /(?:不要\s*React|不使用\s*React|不用\s*React|不用框架|不使用框架|纯原生|原生\s*(?:HTML|JS|JavaScript)|vanilla\s*js)/i.test(
+      p
+    )
+  ) {
+    return 'vanilla';
+  }
+  if (/\b(?:react|jsx|tsx|hooks?|useState|useEffect)\b|组件化/i.test(p)) {
+    return 'react';
+  }
+  if (opts.isIteration && opts.existingFiles && Object.keys(opts.existingFiles).length > 0) {
+    return isReactOrModuleFiles(opts.existingFiles) ? 'react' : 'vanilla';
+  }
+  return 'react';
+}
+
+export function isExplicitNoExternalServices(prompt: string): boolean {
+  return /(?:不要|不接入|无需|不用|禁止|仅做|不引入)[^。；\n]{0,26}(?:外部服务|外部通知|支付|付费|通知|广告|统计|连接器|webhook|stripe)/i.test(
+    prompt
+  );
+}
+
+function isCommerceOrNotificationDomain(prompt: string): boolean {
+  return /(?:商城|电商|独立站|购买|下单|支付|结账|收银|订单|预约|点单|咖啡|店铺|订阅|定价|飞书|群通知|机器人通知|webhook|stripe|checkout|shop|store|order|booking)/i.test(
+    prompt
+  );
+}
+
+export function filterRelevantConnectors(
+  prompt: string,
+  activeConnectors?: WorkspaceConnector[]
+): WorkspaceConnector[] {
+  if (!activeConnectors || activeConnectors.length === 0) return [];
+  if (isExplicitNoExternalServices(prompt)) return [];
+  if (!isCommerceOrNotificationDomain(prompt)) return [];
+  return activeConnectors.filter((c) => c.enabled);
 }
 
 function resolveServerFallbackLlm(
@@ -34,8 +121,8 @@ function resolveServerFallbackLlm(
   if (apiKey.length <= 8 || apiKey.startsWith('在这里填')) return null;
 
   let defaultBase = 'https://api.deepseek.com/v1';
-  let defaultModel = 'deepseek-flash';
-  let defaultRaceModel = 'deepseek-v4-pro';
+  let defaultModel = 'deepseek-chat';
+  let defaultRaceModel = 'deepseek-chat';
   if (apiKey.startsWith('sk-or-')) {
     defaultBase = 'https://openrouter.ai/api/v1';
     defaultModel = 'deepseek/deepseek-chat';
@@ -130,7 +217,6 @@ async function consumeSseStream(
         await opts.onProgress(accumulated);
       }
     }
-    // Flush trailing line if present
     const tail = sseBuf.trim();
     if (tail.startsWith('data:')) {
       const token = parseSseToken(tail.slice(5));
@@ -161,75 +247,89 @@ export async function invokeLlmStream(
   if (customLlm?.apiKey && customLlm.apiKey.trim().length > 8) {
     const baseUrl = (customLlm.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
     const model = customLlm.model?.trim() || 'gpt-4.1';
-    const resp = await fetch(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${customLlm.apiKey.trim()}`,
-      },
-      body: JSON.stringify({
-        model,
-        messages,
-        max_tokens: maxTokens,
-        temperature,
-        stream: true,
-      }),
-      signal: opts?.signal,
-    });
-    if (!resp.ok) {
-      const errBody = await resp.text();
-      throw new Error(`自定义模型网关请求失败 (${resp.status}): ${errBody.slice(0, 180)}`);
-    }
-    if (resp.body && (resp.headers.get('content-type') || '').includes('text/event-stream')) {
-      const text = (await consumeSseStream(resp.body, opts)).trim();
+    const timed = createTimedSignal(opts?.signal, 95_000);
+    try {
+      const resp = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${customLlm.apiKey.trim()}`,
+        },
+        body: JSON.stringify({
+          model,
+          messages,
+          max_tokens: maxTokens,
+          temperature,
+          stream: true,
+        }),
+        signal: timed.signal,
+      });
+      if (!resp.ok) {
+        const errBody = await resp.text();
+        throw new Error(`自定义模型网关请求失败 (${resp.status}): ${errBody.slice(0, 180)}`);
+      }
+      if (resp.body && (resp.headers.get('content-type') || '').includes('text/event-stream')) {
+        const text = (
+          await consumeSseStream(resp.body, {
+            onProgress: opts?.onProgress,
+            signal: timed.signal,
+          })
+        ).trim();
+        return { text, modelUsed: `custom:${model}` };
+      }
+      const json = (await resp.json()) as unknown;
+      const text = extractResponseText(json);
+      if (opts?.onProgress) await opts.onProgress(text);
       return { text, modelUsed: `custom:${model}` };
+    } finally {
+      timed.cleanup();
     }
-    const json = (await resp.json()) as unknown;
-    const text = extractResponseText(json);
-    if (opts?.onProgress) await opts.onProgress(text);
-    return { text, modelUsed: `custom:${model}` };
   }
 
-  const candidates = [
-    preferredModel,
-    ...FALLBACK_MODELS.filter((m) => m !== preferredModel),
-  ].filter((m) => Boolean(m) && m !== opts?.excludeModel);
-
   const errors: string[] = [];
-  for (const modelId of candidates.filter(Boolean)) {
-    if (opts?.signal?.aborted) {
-      throw new Error('生成已由用户手动停止');
-    }
-    try {
-      const raw = await env.AI.run(modelId as Parameters<Ai['run']>[0], {
-        messages,
-        max_tokens: maxTokens,
-        temperature,
-        stream: true,
-      } as Record<string, unknown>);
+  if (Date.now() > workersAiQuotaExhaustedUntil) {
+    const candidates = [
+      preferredModel.startsWith('@cf/') ? preferredModel : FALLBACK_MODELS[0],
+      ...FALLBACK_MODELS,
+    ]
+      .filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx && m !== opts?.excludeModel);
 
-      if (raw instanceof ReadableStream) {
-        const text = (await consumeSseStream(raw as ReadableStream<Uint8Array>, opts)).trim();
-        if (text.length > 20 || opts?.signal?.aborted) {
-          return { text, modelUsed: modelId };
-        }
-        errors.push(`${modelId}: empty stream`);
-      } else {
-        const text = extractResponseText(raw).trim();
-        if (text.length > 20) {
-          if (opts?.onProgress) await opts.onProgress(text);
-          return { text, modelUsed: modelId };
-        }
-        errors.push(`${modelId}: empty output`);
-      }
-    } catch (err) {
+    for (const modelId of candidates) {
       if (opts?.signal?.aborted) {
         throw new Error('生成已由用户手动停止');
       }
-      const msg = err instanceof Error ? err.message : String(err);
-      errors.push(`${modelId}: ${msg}`);
-      if (msg.includes('4006') || msg.includes('10,000 neurons')) {
-        break;
+      try {
+        const raw = await env.AI.run(modelId as Parameters<Ai['run']>[0], {
+          messages,
+          max_tokens: maxTokens,
+          temperature,
+          stream: true,
+        } as Record<string, unknown>);
+
+        if (raw instanceof ReadableStream) {
+          const text = (await consumeSseStream(raw as ReadableStream<Uint8Array>, opts)).trim();
+          if (text.length > 20 || opts?.signal?.aborted) {
+            return { text, modelUsed: modelId };
+          }
+          errors.push(`${modelId}: empty stream`);
+        } else {
+          const text = extractResponseText(raw).trim();
+          if (text.length > 20) {
+            if (opts?.onProgress) await opts.onProgress(text);
+            return { text, modelUsed: modelId };
+          }
+          errors.push(`${modelId}: empty output`);
+        }
+      } catch (err) {
+        if (opts?.signal?.aborted) {
+          throw new Error('生成已由用户手动停止');
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`${modelId}: ${msg}`);
+        if (msg.includes('4006') || msg.includes('10,000 neurons') || msg.includes('quota')) {
+          workersAiQuotaExhaustedUntil = Date.now() + 10 * 60 * 1000;
+          break;
+        }
       }
     }
   }
@@ -237,36 +337,50 @@ export async function invokeLlmStream(
   const serverFb = resolveServerFallbackLlm(env, Boolean(opts?.excludeModel));
   if (serverFb) {
     const isSlotB = Boolean(opts?.excludeModel);
-    const sameRaceModel = isSlotB && serverFb.model === ((env.FALLBACK_LLM_MODEL || '').trim() || 'deepseek-chat');
+    const sameRaceModel =
+      isSlotB && serverFb.model === ((env.FALLBACK_LLM_MODEL || '').trim() || 'deepseek-chat');
     const effectiveTemp = sameRaceModel ? Math.min(0.85, temperature + 0.35) : temperature;
-    const modelLabel = sameRaceModel && serverFb.model === 'deepseek-chat' ? 'deepseek-chat#creative' : serverFb.model;
-    const resp = await fetch(`${serverFb.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${serverFb.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: serverFb.model,
-        messages,
-        max_tokens: maxTokens,
-        temperature: effectiveTemp,
-        stream: true,
-      }),
-      signal: opts?.signal,
-    });
-    if (!resp.ok) {
-      const errBody = await resp.text();
-      throw new Error(`服务端备用模型请求失败 (${resp.status}): ${errBody.slice(0, 180)}`);
-    }
-    if (resp.body && (resp.headers.get('content-type') || '').includes('text/event-stream')) {
-      const text = (await consumeSseStream(resp.body, opts)).trim();
+    const modelLabel =
+      sameRaceModel && serverFb.model === 'deepseek-chat'
+        ? 'deepseek-chat#creative'
+        : serverFb.model;
+    const timed = createTimedSignal(opts?.signal, 95_000);
+    try {
+      const resp = await fetch(`${serverFb.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${serverFb.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: serverFb.model,
+          messages,
+          max_tokens: maxTokens,
+          temperature: effectiveTemp,
+          stream: true,
+        }),
+        signal: timed.signal,
+      });
+      if (!resp.ok) {
+        const errBody = await resp.text();
+        throw new Error(`服务端备用模型请求失败 (${resp.status}): ${errBody.slice(0, 180)}`);
+      }
+      if (resp.body && (resp.headers.get('content-type') || '').includes('text/event-stream')) {
+        const text = (
+          await consumeSseStream(resp.body, {
+            onProgress: opts?.onProgress,
+            signal: timed.signal,
+          })
+        ).trim();
+        return { text, modelUsed: modelLabel };
+      }
+      const json = (await resp.json()) as unknown;
+      const text = extractResponseText(json).trim();
+      if (opts?.onProgress) await opts.onProgress(text);
       return { text, modelUsed: modelLabel };
+    } finally {
+      timed.cleanup();
     }
-    const json = (await resp.json()) as unknown;
-    const text = extractResponseText(json).trim();
-    if (opts?.onProgress) await opts.onProgress(text);
-    return { text, modelUsed: modelLabel };
   }
 
   throw new Error(`所有模型节点均不可用: ${errors.join(' | ')}`);
@@ -280,80 +394,93 @@ export async function invokeLlm(
   temperature: number,
   customLlm?: CustomLlmConfig
 ): Promise<LlmResult> {
-  // 1. Optional BYOK OpenAI-compatible endpoint
   if (customLlm?.apiKey && customLlm.apiKey.trim().length > 8) {
     const baseUrl = (customLlm.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
     const model = customLlm.model?.trim() || 'gpt-4.1';
-    const resp = await fetch(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${customLlm.apiKey.trim()}`,
-      },
-      body: JSON.stringify({
-        model,
-        messages,
-        max_tokens: maxTokens,
-        temperature,
-      }),
-    });
-    if (!resp.ok) {
-      const errBody = await resp.text();
-      throw new Error(`自定义模型网关请求失败 (${resp.status}): ${errBody.slice(0, 180)}`);
+    const timed = createTimedSignal(undefined, 35_000);
+    try {
+      const resp = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${customLlm.apiKey.trim()}`,
+        },
+        body: JSON.stringify({
+          model,
+          messages,
+          max_tokens: maxTokens,
+          temperature,
+        }),
+        signal: timed.signal,
+      });
+      if (!resp.ok) {
+        const errBody = await resp.text();
+        throw new Error(`自定义模型网关请求失败 (${resp.status}): ${errBody.slice(0, 180)}`);
+      }
+      const json = (await resp.json()) as unknown;
+      return { text: extractResponseText(json), modelUsed: `custom:${model}` };
+    } finally {
+      timed.cleanup();
     }
-    const json = (await resp.json()) as unknown;
-    return { text: extractResponseText(json), modelUsed: `custom:${model}` };
   }
 
-  // 2. Built-in Atoms Cloud Router (Cloudflare Workers AI with resilient multi-model failover)
-  const candidates = [
-    preferredModel,
-    ...FALLBACK_MODELS.filter((m) => m !== preferredModel),
-  ].filter(Boolean);
-
   const errors: string[] = [];
-  for (const modelId of candidates) {
-    try {
-      const raw = await env.AI.run(modelId as Parameters<Ai['run']>[0], {
-        messages,
-        max_tokens: maxTokens,
-        temperature,
-      } as Record<string, unknown>);
-      const text = extractResponseText(raw).trim();
-      if (text.length > 20) {
-        return { text, modelUsed: modelId };
-      }
-      errors.push(`${modelId}: empty output`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      errors.push(`${modelId}: ${msg}`);
-      if (msg.includes('4006') || msg.includes('10,000 neurons')) {
-        break;
+  if (Date.now() > workersAiQuotaExhaustedUntil) {
+    const candidates = [
+      preferredModel.startsWith('@cf/') ? preferredModel : FALLBACK_MODELS[0],
+      ...FALLBACK_MODELS,
+    ].filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx);
+
+    for (const modelId of candidates) {
+      try {
+        const raw = await env.AI.run(modelId as Parameters<Ai['run']>[0], {
+          messages,
+          max_tokens: maxTokens,
+          temperature,
+        } as Record<string, unknown>);
+        const text = extractResponseText(raw).trim();
+        if (text.length > 20) {
+          return { text, modelUsed: modelId };
+        }
+        errors.push(`${modelId}: empty output`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`${modelId}: ${msg}`);
+        if (msg.includes('4006') || msg.includes('10,000 neurons') || msg.includes('quota')) {
+          workersAiQuotaExhaustedUntil = Date.now() + 10 * 60 * 1000;
+          break;
+        }
       }
     }
   }
 
   const serverFb = resolveServerFallbackLlm(env, false);
   if (serverFb) {
-    const resp = await fetch(`${serverFb.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${serverFb.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: serverFb.model,
-        messages,
-        max_tokens: maxTokens,
-        temperature,
-      }),
-    });
-    if (!resp.ok) {
-      const errBody = await resp.text();
-      throw new Error(`服务端备用模型请求失败 (${resp.status}): ${errBody.slice(0, 180)}`);
+    const timed = createTimedSignal(undefined, 35_000);
+    try {
+      const resp = await fetch(`${serverFb.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${serverFb.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: serverFb.model,
+          messages,
+          max_tokens: maxTokens,
+          temperature,
+        }),
+        signal: timed.signal,
+      });
+      if (!resp.ok) {
+        const errBody = await resp.text();
+        throw new Error(`服务端备用模型请求失败 (${resp.status}): ${errBody.slice(0, 180)}`);
+      }
+      const json = (await resp.json()) as unknown;
+      return { text: extractResponseText(json).trim(), modelUsed: serverFb.model };
+    } finally {
+      timed.cleanup();
     }
-    const json = (await resp.json()) as unknown;
-    return { text: extractResponseText(json).trim(), modelUsed: serverFb.model };
   }
 
   throw new Error(`所有模型节点均不可用: ${errors.join(' | ')}`);
@@ -394,6 +521,8 @@ export interface PlanOutput {
 }
 
 function buildPlanningContextHints(opts: {
+  prompt: string;
+  targetStack: TargetStack;
   isIteration: boolean;
   currentTitle?: string;
   existingFiles?: VirtualFiles;
@@ -402,15 +531,28 @@ function buildPlanningContextHints(opts: {
   activeConnectors?: WorkspaceConnector[];
 }): string[] {
   const contextHints: string[] = [];
-  const enabledConnIds = (opts.activeConnectors || []).filter((c) => c.enabled).map((c) => c.providerId);
-  if (enabledConnIds.length > 0) {
+  contextHints.push(
+    opts.targetStack === 'react'
+      ? '目标前端技术栈：现代 React 19 + TypeScript/JSX + ES6 Modules 组件化工程（package.json, index.html, src/main.tsx, src/App.tsx, src/styles.css 等）。'
+      : '目标前端技术栈：轻量原生 HTML5 + CSS3 + ES6+ JavaScript。'
+  );
+
+  if (isExplicitNoExternalServices(opts.prompt)) {
     contextHints.push(
-      `当前工作区已激活外部连接器 (Connectors)：${enabledConnIds.join(', ')}。请在规划与架构中合理利用这些已激活能力（如 stripe 支付结账、google_ads 转化回传、ga4 埋点、webhook 通知）。`
+      '用户明确要求不接入支付、外部通知、广告或任何外部服务：严禁在功能规划或架构中引入付费按钮、Stripe、Webhook 或广告统计。'
     );
+  } else {
+    const relevantConns = filterRelevantConnectors(opts.prompt, opts.activeConnectors);
+    if (relevantConns.length > 0) {
+      contextHints.push(
+        `当前业务场景可结合已激活外部连接器：${relevantConns.map((c) => c.providerId).join(', ')}（如 stripe 支付结账、google_ads 转化回传、webhook 飞书群通知）。`
+      );
+    }
   }
+
   if (opts.isIteration && opts.existingFiles) {
     contextHints.push(
-      `当前为增量迭代（已有工程标题：${opts.currentTitle || '未命名应用'}，包含文件：${Object.keys(opts.existingFiles).join(', ')}）。请保持原有核心功能不丢失，在此基础上精准增量演进。`
+      `当前为增量迭代（已有工程标题：${opts.currentTitle || '未命名应用'}，包含文件：${Object.keys(opts.existingFiles).join(', ')}）。请完整保留原有功能与数据集合，在此基础上精准增量演进。`
     );
   }
   if (opts.selectedElement) {
@@ -428,36 +570,48 @@ export function buildMikeDispatchBrief(opts: {
   prompt: string;
   isIteration: boolean;
   currentTitle?: string;
+  existingFiles?: VirtualFiles;
   selectedElement?: SelectedElementContext;
   autoHealError?: string;
   raceMode?: boolean;
   activeConnectors?: WorkspaceConnector[];
 }): { content: string; steps: string[] } {
-  const enabledConns = (opts.activeConnectors || []).filter((c) => c.enabled).map((c) => c.providerId);
+  const targetStack = detectTargetStack({
+    prompt: opts.prompt,
+    isIteration: opts.isIteration,
+    existingFiles: opts.existingFiles,
+  });
+  const stackBadge = targetStack === 'react' ? 'React 19 + ES6 模块化' : '原生 ES6+';
+  const relevantConns = filterRelevantConnectors(opts.prompt, opts.activeConnectors);
+
   const scopeDesc = opts.autoHealError
     ? `收到沙盒运行时异常告警，启动紧急自愈流水线`
     : opts.selectedElement
       ? `锁定点选目标组件 \`${opts.selectedElement.selector}\` 执行定向增量改造`
       : opts.isIteration
-        ? `基于现有工程「${opts.currentTitle || '当前应用'}」执行增量迭代升级`
-        : `初始化新项目需求「${deriveCleanTitle(opts.prompt)}」`;
+        ? `基于现有工程「${opts.currentTitle || '当前应用'}」(${stackBadge}) 执行增量迭代升级`
+        : `初始化新项目需求「${deriveCleanTitle(opts.prompt)}」(${stackBadge})`;
 
   const connNote =
-    enabledConns.length > 0 ? `（同步挂载 ${enabledConns.slice(0, 3).join('/')} 连接器能力）` : '';
+    relevantConns.length > 0
+      ? `（按需挂载 ${relevantConns.slice(0, 3).map((c) => c.providerId).join('/')} 连接器）`
+      : '';
   const modeNote = opts.raceMode
     ? '随后由 @Alex 启动双模型盲测竞赛并发编码'
-    : '随后交由 @Alex 流式编写源码并执行 AST 与 DOM 契约校验';
+    : '随后交由 @Alex 流式编写多模块源码并执行 Sucrase/Acorn AST 编译校验';
 
   return {
-    content: `${scopeDesc}${connNote}：请 @Emma 先独立收敛用户场景与交互验收标准，再交接给 @Bob 基于 PRD 设计 AtomsCloud 数据表与核心 DOM ID 契约，${modeNote}。`,
+    content: `${scopeDesc}${connNote}：请 @Emma 先独立收敛用户场景与交互验收标准，再交接给 @Bob 基于 PRD 设计 ${stackBadge} 组件职责与 AtomsCloud 数据结构，${modeNote}。`,
     steps: [
-      opts.isIteration ? '读取现有版本文件快照与变更边界' : '建立全新隔离工作区与任务上下文',
+      opts.isIteration
+        ? `读取现有 ${stackBadge} 版本快照与增量边界`
+        : `初始化 ${stackBadge} 隔离工作区与任务上下文`,
       opts.selectedElement
         ? `挂载局部 DOM 选择器 ${opts.selectedElement.selector}`
-        : '启动 @Emma (PRD) -> @Bob (DOM/D1 契约) 独立串接链路',
+        : '启动 @Emma (PRD) -> @Bob (组件与 D1 架构契约) 串接链路',
       opts.raceMode
-        ? '准备双模型并发盲测竞技场与自动语法校验'
-        : '开启 @Alex 实时流式编码与 AST/DOM 自动修复网关',
+        ? '准备双模型并发盲测竞技场与 AST 编译校验'
+        : '开启 @Alex 实时流式编码与 JSX/ESM 编译自检网关',
     ],
   };
 }
@@ -465,6 +619,7 @@ export function buildMikeDispatchBrief(opts: {
 export async function runEmmaProductAgent(opts: {
   env: Env;
   prompt: string;
+  targetStack: TargetStack;
   isIteration: boolean;
   currentTitle?: string;
   existingFiles?: VirtualFiles;
@@ -475,16 +630,16 @@ export async function runEmmaProductAgent(opts: {
   activeConnectors?: WorkspaceConnector[];
 }): Promise<EmmaProductOutput> {
   const hints = buildPlanningContextHints(opts);
-  const systemPrompt = `你是 Atoms 团队的产品经理 Emma。请独立分析用户诉求并输出结构化产品规格 JSON（仅输出纯 JSON，不要任何额外解释）：
+  const systemPrompt = `你是 Atoms 团队的产品经理 Emma。请严格尊重用户的需求边界与技术栈要求，独立输出结构化产品规格 JSON（仅输出纯 JSON，不要任何额外解释）：
 {
   "projectTitle": "简短有辨识度的中文或中英产品名（14字以内）",
   "tagline": "一句话产品定位（26字以内）",
-  "versionLabel": "本次版本里程碑短标题（如：精品咖啡点单与订单看板）",
+  "versionLabel": "本次版本里程碑短标题",
   "emmaSummary": "Emma 交付给架构师 Bob 的产品场景与核心交互验收要点（2-3句自然干练的中文，点名 @Bob 接手架构契约）",
   "productGoal": "明确的一句话产品核心目标",
   "targetAudience": "目标用户与使用场景",
-  "coreFeatures": ["必须可真实点击/输入的功能1", "功能2", "功能3", "功能4"],
-  "interactionNotes": ["具体的状态反馈与容错体验1", "预置初始数据与云端刷新保持体验2"]
+  "coreFeatures": ["必须可真实交互的核心功能1", "功能2", "功能3", "功能4"],
+  "interactionNotes": ["具体的状态反馈与边界容错体验1", "数据持久化与刷新恢复体验2"]
 }`;
 
   const res = await invokeLlm(
@@ -494,7 +649,7 @@ export async function runEmmaProductAgent(opts: {
       { role: 'user', content: `用户需求：${opts.prompt}\n${hints.join('\n')}` },
     ],
     opts.preferredModel,
-    720,
+    1100,
     0.3,
     opts.customLlm
   );
@@ -506,7 +661,7 @@ export async function runEmmaProductAgent(opts: {
     versionLabel: String(parsed?.versionLabel || (opts.isIteration ? '增量交互体验升级' : '首版全栈应用交付')),
     emmaSummary: String(
       parsed?.emmaSummary ||
-        '已收敛免登录即开即用主流程、预置演示数据与即时增删改查反馈标准，请 @Bob 基于此设计 D1 存储集合与 DOM 挂载契约。'
+        '已收敛核心交互主流程、边界状态反馈与云端刷新恢复标准，请 @Bob 基于此设计前端组件结构与 D1 存储集合。'
     ),
     productGoal: String(parsed?.productGoal || opts.prompt),
     targetAudience: String(parsed?.targetAudience || '桌面与移动端免注册访问者'),
@@ -514,7 +669,7 @@ export async function runEmmaProductAgent(opts: {
       '核心主流程真实交互',
       'AtomsCloud 云端状态持久化',
       '首次打开自动填充高质量示例数据',
-      '分类筛选或统计反馈',
+      '状态筛选或实时统计反馈',
     ]),
     interactionNotes: toStringArray(parsed?.interactionNotes, [
       '所有表单和按钮提供即时视觉反馈',
@@ -527,29 +682,46 @@ export async function runEmmaProductAgent(opts: {
 export async function runBobArchitectAgent(opts: {
   env: Env;
   prompt: string;
+  targetStack: TargetStack;
   emmaSpec: EmmaProductOutput;
   isIteration: boolean;
   existingFiles?: VirtualFiles;
+  existingBlueprint?: ProjectBlueprint;
   selectedElement?: SelectedElementContext;
   preferredModel: string;
   customLlm?: CustomLlmConfig;
   activeConnectors?: WorkspaceConnector[];
 }): Promise<BobArchitectureOutput> {
   const hints = buildPlanningContextHints(opts);
-  const existingHtmlSnippet = opts.isIteration && opts.existingFiles?.['index.html']
-    ? `\n现有 index.html 片段参考：\n${opts.existingFiles['index.html'].slice(0, 1600)}`
-    : '';
+  const existingCodeRef =
+    opts.isIteration && opts.existingFiles
+      ? `\n现有工程文件清单：${Object.keys(opts.existingFiles).join(', ')}\n现有核心代码片段参考：\n${(
+          opts.existingFiles['src/App.tsx'] ||
+          opts.existingFiles['src/App.jsx'] ||
+          opts.existingFiles['app.js'] ||
+          opts.existingFiles['index.html'] ||
+          ''
+        ).slice(0, 1800)}`
+      : '';
 
-  const systemPrompt = `你是 Atoms 团队的系统架构师 Bob。你已收到产品经理 Emma 的 PRD 规格，请设计前端三层结构、AtomsCloud D1 集合与【HTML/JS 核心 DOM ID 绑定契约】，输出纯 JSON（不要额外文字）：
+  const stackSpec =
+    opts.targetStack === 'react'
+      ? '请按现代 React 19 + TypeScript/JSX + ES6 Modules 组件架构规划（核心文件包含 package.json、index.html、src/styles.css、src/App.tsx、src/main.tsx，可按需拆分 src/components/* 子模块）'
+      : '请按原生 index.html + styles.css + app.js (ES6+) 三层架构规划，并定义核心 DOM ID 绑定契约';
+
+  const systemPrompt = `你是 Atoms 团队的系统架构师 Bob。你已收到产品经理 Emma 的 PRD 规格，${stackSpec}，并规划 AtomsCloud D1 数据集合。仅输出纯 JSON（不要额外解释）：
 {
-  "bobSummary": "Bob 的技术架构与契约简报（2-3句干练中文，说明 D1 集合与关键 DOM ID 契约并移交 @Alex 编码）",
+  "bobSummary": "Bob 的技术架构简报（2-3句干练中文，说明组件/模块结构与 D1 集合契约并移交 @Alex 编码）",
   "cloudCollections": [
-    { "name": "英文集合名", "purpose": "集合用途", "sampleFields": ["id", "title", "status", "updatedAt"] }
+    { "name": "英文集合名（增量迭代时必须沿用已有集合名）", "purpose": "集合用途", "sampleFields": ["id", "title", "status", "updatedAt"] }
   ],
   "domContracts": [
-    { "id": "核心容器或表单的英文kebab-id", "tag": "div|form|button|input", "purpose": "供 index.html 声明与 app.js 绑定的契约节点" }
+    { "id": "root", "tag": "div", "purpose": "React 挂载根节点或核心交互节点" }
   ],
-  "designDirection": "明确的色彩搭配、字体层级与响应式网格规范（严禁廉价白底紫渐变）"
+  "filePlan": [
+    { "path": "文件路径", "responsibility": "模块职责（单句精炼）" }
+  ],
+  "designDirection": "明确的色彩搭配、字体层级与响应式布局规范（严禁廉价白底紫渐变）"
 }`;
 
   const emmaHandoff = `Emma PRD 交接输入：
@@ -564,11 +736,11 @@ export async function runBobArchitectAgent(opts: {
       { role: 'system', content: systemPrompt },
       {
         role: 'user',
-        content: `原始需求：${opts.prompt}\n${emmaHandoff}\n${hints.join('\n')}${existingHtmlSnippet}`,
+        content: `原始需求：${opts.prompt}\n${emmaHandoff}\n${hints.join('\n')}${existingCodeRef}`,
       },
     ],
     opts.preferredModel,
-    820,
+    1600,
     0.25,
     opts.customLlm
   );
@@ -576,6 +748,14 @@ export async function runBobArchitectAgent(opts: {
   const parsed = safeParseJson(res.text);
   const rawCollections = Array.isArray(parsed?.cloudCollections) ? parsed.cloudCollections : [];
   const rawContracts = Array.isArray(parsed?.domContracts) ? parsed.domContracts : [];
+  const rawFilePlan = Array.isArray(parsed?.filePlan) ? parsed.filePlan : [];
+
+  const inheritedCollections =
+    opts.existingBlueprint &&
+    Array.isArray(opts.existingBlueprint.cloudCollections) &&
+    opts.existingBlueprint.cloudCollections.length > 0
+      ? opts.existingBlueprint.cloudCollections
+      : null;
 
   const cloudCollections =
     rawCollections.length > 0
@@ -584,7 +764,21 @@ export async function runBobArchitectAgent(opts: {
           purpose: String(c?.purpose || '核心业务数据持久化'),
           sampleFields: toStringArray(c?.sampleFields, ['id', 'title', 'status', 'updatedAt']),
         }))
-      : [{ name: 'records', purpose: '核心业务数据云端存储', sampleFields: ['id', 'title', 'status', 'updatedAt'] }];
+      : inheritedCollections || [
+          {
+            name: 'records',
+            purpose: '核心业务数据云端存储',
+            sampleFields: ['id', 'title', 'status', 'updatedAt'],
+          },
+        ];
+
+  const defaultDomContracts: DomContractItem[] =
+    opts.targetStack === 'react'
+      ? [{ id: 'root', tag: 'div', purpose: 'React 19 应用挂载根容器' }]
+      : [
+          { id: 'app-root', tag: 'main', purpose: '应用主视图挂载容器' },
+          { id: 'primary-action-btn', tag: 'button', purpose: '核心操作触发按钮' },
+        ];
 
   const domContracts: DomContractItem[] =
     rawContracts.length > 0
@@ -596,28 +790,49 @@ export async function runBobArchitectAgent(opts: {
               .replace(/[^a-zA-Z0-9_-]/g, '')
               .trim(),
             tag: String(d?.tag || 'div').toLowerCase().trim(),
-            purpose: String(d?.purpose || '核心交互挂载节点').trim(),
+            purpose: String(d?.purpose || '核心挂载节点').trim(),
           }))
           .filter((d) => d.id.length > 0)
+      : defaultDomContracts;
+
+  const defaultFilePlan: ProjectBlueprint['filePlan'] =
+    opts.targetStack === 'react'
+      ? [
+          { path: 'package.json', responsibility: 'React 19 与 Lucide 图标依赖清单' },
+          { path: 'index.html', responsibility: '页面入口与 #root 挂载节点' },
+          { path: 'src/styles.css', responsibility: '定制化设计系统与响应式样式' },
+          { path: 'src/App.tsx', responsibility: 'React 函数式组件、Hooks 状态管理与 AtomsCloud 同步' },
+          { path: 'src/main.tsx', responsibility: 'ReactDOM createRoot 入口挂载' },
+        ]
       : [
-          { id: 'app-root', tag: 'main', purpose: '应用主视图挂载容器' },
-          { id: 'primary-action-btn', tag: 'button', purpose: '核心新增或提交触发按钮' },
+          { path: 'index.html', responsibility: '语义化页面骨架与契约 DOM ID 声明' },
+          { path: 'styles.css', responsibility: '高辨识度定制视觉系统与移动端响应式适配' },
+          { path: 'app.js', responsibility: 'ES6+ 事件绑定、状态更新与 window.AtomsCloud 异步落盘' },
         ];
+
+  const filePlan =
+    rawFilePlan.length >= 3
+      ? rawFilePlan
+          .slice(0, 8)
+          .map((f: Record<string, unknown>) => ({
+            path: normalizeVirtualPath(String(f?.path || '')),
+            responsibility: String(f?.responsibility || '核心业务模块'),
+          }))
+          .filter((f) => f.path.length > 0)
+      : defaultFilePlan;
 
   return {
     bobSummary: String(
       parsed?.bobSummary ||
-        `已锁定三层文件职责、AtomsCloud (${cloudCollections.map((c) => c.name).join(', ')}) 集合结构及 ${domContracts.length} 个核心 DOM ID 契约，请 @Alex 严格按契约流式编码。`
+        `已锁定 ${opts.targetStack === 'react' ? 'React 19 ES6 模块化组件体系' : 'ES6+ 前端分层职责'} 与 AtomsCloud (${cloudCollections.map((c) => c.name).join(', ')}) 存储结构，请 @Alex 按架构流式编码。`
     ),
     cloudCollections,
     domContracts,
-    filePlan: [
-      { path: 'index.html', responsibility: '语义化页面骨架与契约 DOM ID 声明' },
-      { path: 'styles.css', responsibility: '高辨识度定制视觉系统与移动端响应式适配' },
-      { path: 'app.js', responsibility: '契约事件绑定、状态更新与 window.AtomsCloud 异步落盘' },
-    ],
+    filePlan,
     designDirection: String(
-      parsed?.designDirection || '现代编辑部高对比质感，层次清晰，留白克制，拒绝模板化紫渐变'
+      parsed?.designDirection ||
+        opts.existingBlueprint?.designDirection ||
+        '现代编辑部高对比质感，层次清晰，留白克制，拒绝模板化紫渐变'
     ),
     modelUsed: res.modelUsed,
   };
@@ -629,6 +844,7 @@ export async function runPlanningAgents(opts: {
   isIteration: boolean;
   currentTitle?: string;
   existingFiles?: VirtualFiles;
+  existingBlueprint?: ProjectBlueprint;
   selectedElement?: SelectedElementContext;
   autoHealError?: string;
   preferredModel: string;
@@ -637,14 +853,23 @@ export async function runPlanningAgents(opts: {
   onEmmaReady?: (emma: EmmaProductOutput) => void | Promise<void>;
   onBobReady?: (bob: BobArchitectureOutput, blueprint: ProjectBlueprint) => void | Promise<void>;
 }): Promise<PlanOutput> {
+  const targetStack = detectTargetStack({
+    prompt: opts.prompt,
+    isIteration: opts.isIteration,
+    existingFiles: opts.existingFiles,
+  });
   const mike = buildMikeDispatchBrief(opts);
-  const emma = await runEmmaProductAgent(opts);
+  const emma = await runEmmaProductAgent({
+    ...opts,
+    targetStack,
+  });
   if (opts.onEmmaReady) {
     await opts.onEmmaReady(emma);
   }
 
   const bob = await runBobArchitectAgent({
     ...opts,
+    targetStack,
     emmaSpec: emma,
   });
 
@@ -680,7 +905,7 @@ export async function runPlanningAgents(opts: {
 export function deriveCleanTitle(prompt: string): string {
   const firstClause = prompt
     .split(/[，,。；;：:\n]/)[0]
-    .replace(/^(请帮我做一个|帮我做一个|请制作一个|制作一个|请做一个|做一个|创建一个|开发一个|生成)/, '')
+    .replace(/^(请使用\s*React\s*生成一个|请帮我做一个|帮我做一个|请制作一个|制作一个|请做一个|做一个|请从零创建一个|创建一个|开发一个|生成)/i, '')
     .trim();
   const base = firstClause || prompt.trim();
   return base.length > 16 ? base.slice(0, 16) : base || 'Atoms Web App';
@@ -690,35 +915,73 @@ export function buildDirectPlan(opts: {
   prompt: string;
   isIteration: boolean;
   currentTitle?: string;
+  existingFiles?: VirtualFiles;
   existingBlueprint?: ProjectBlueprint;
   preferredModel: string;
 }): PlanOutput {
   const shortTitle =
     (opts.isIteration && opts.currentTitle ? opts.currentTitle : '') ||
     deriveCleanTitle(opts.prompt);
+  const targetStack = detectTargetStack({
+    prompt: opts.prompt,
+    isIteration: opts.isIteration,
+    existingFiles: opts.existingFiles,
+  });
+  const eb = opts.existingBlueprint;
+
+  const defaultFilePlan: ProjectBlueprint['filePlan'] =
+    targetStack === 'react'
+      ? [
+          { path: 'package.json', responsibility: 'React 19 工程依赖配置' },
+          { path: 'index.html', responsibility: '页面入口与 #root 容器' },
+          { path: 'src/styles.css', responsibility: '定制化视觉系统与响应式样式' },
+          { path: 'src/App.tsx', responsibility: 'React 组件、Hooks 状态逻辑与 AtomsCloud 持久化' },
+          { path: 'src/main.tsx', responsibility: 'React createRoot 挂载入口' },
+        ]
+      : [
+          { path: 'index.html', responsibility: '语义化页面布局与交互容器' },
+          { path: 'styles.css', responsibility: '定制化视觉系统与响应式样式' },
+          { path: 'app.js', responsibility: '完整 ES6+ 业务逻辑与 window.AtomsCloud 持久化' },
+        ];
+
+  const normalizedBlueprint: ProjectBlueprint = {
+    productGoal: eb?.productGoal || opts.prompt,
+    targetAudience: eb?.targetAudience || '桌面与移动端免登录访问者',
+    coreFeatures:
+      eb && Array.isArray(eb.coreFeatures) && eb.coreFeatures.length > 0
+        ? eb.coreFeatures
+        : ['核心主流程真实交互', 'AtomsCloud 云端持久化', '预置演示数据', '响应式布局'],
+    interactionNotes:
+      eb && Array.isArray(eb.interactionNotes) && eb.interactionNotes.length > 0
+        ? eb.interactionNotes
+        : ['即时状态反馈', '刷新后自动从 D1 恢复数据'],
+    cloudCollections:
+      eb && Array.isArray(eb.cloudCollections) && eb.cloudCollections.length > 0
+        ? eb.cloudCollections
+        : [
+            {
+              name: 'records',
+              purpose: '核心业务数据云端存储',
+              sampleFields: ['id', 'title', 'status', 'updatedAt'],
+            },
+          ],
+    domContracts: eb && Array.isArray(eb.domContracts) ? eb.domContracts : undefined,
+    filePlan:
+      eb && Array.isArray(eb.filePlan) && eb.filePlan.length > 0
+        ? eb.filePlan
+        : defaultFilePlan,
+    designDirection:
+      eb?.designDirection || '现代高对比编辑部质感，层次清晰，拒绝廉价紫渐变',
+  };
 
   return {
     projectTitle: shortTitle,
-    tagline: opts.existingBlueprint?.productGoal || '由 Alex 直出构建的实时可交互应用',
+    tagline: normalizedBlueprint.productGoal,
     versionLabel: opts.isIteration ? 'Alex 直出快速迭代' : 'Alex 直出首版构建',
     mikeBrief: '',
     emmaSummary: '',
     bobSummary: '',
-    blueprint: opts.existingBlueprint || {
-      productGoal: opts.prompt,
-      targetAudience: '桌面与移动端免登录访问者',
-      coreFeatures: ['核心主流程交互', 'AtomsCloud 云端持久化', '预置演示数据', '响应式布局'],
-      interactionNotes: ['即时状态反馈', '刷新后自动从 D1 恢复数据'],
-      cloudCollections: [
-        { name: 'records', purpose: '核心业务数据云端存储', sampleFields: ['id', 'title', 'status', 'updatedAt'] },
-      ],
-      filePlan: [
-        { path: 'index.html', responsibility: '语义化页面布局与交互容器' },
-        { path: 'styles.css', responsibility: '定制化视觉系统与响应式样式' },
-        { path: 'app.js', responsibility: '完整业务逻辑与 window.AtomsCloud 持久化' },
-      ],
-      designDirection: '现代高对比编辑部质感，层次清晰，拒绝廉价紫渐变',
-    },
+    blueprint: normalizedBlueprint,
     modelUsed: opts.preferredModel,
   };
 }
@@ -729,6 +992,185 @@ export interface EngineerOutput {
   validationNotes: string[];
   toolCards: ToolCard[];
   modelUsed: string;
+  passedVerification: boolean;
+  blockingErrors: string[];
+  changedFiles: FileChangeEntry[];
+  hasChanges: boolean;
+  returnedFilePaths: string[];
+  inheritedFilePaths: string[];
+  deletedFilePaths: string[];
+  isTruncatedOutput: boolean;
+}
+
+function buildAlexSystemPrompt(targetStack: TargetStack, isIteration: boolean): string {
+  const formatInstruction =
+    targetStack === 'react'
+      ? `1. **必须使用标准 \`<file path="...">...</file>\` 标签输出现代 React 19 + TypeScript/JSX + ES6 Modules 多文件工程，最后附一段 \`<summary>...</summary>\`**：
+- **严禁把代码塞进单个 \`index.html\`，严禁手写 \`<script type="importmap">\` 或内联 \`<style>\` / \`<script>\`！**运行平台会自动编译并注入 \`react\`、\`react-dom/client\`、\`lucide-react\`，你只需输出清晰拆分的多文件工程。
+- ${
+          isIteration
+            ? '**增量修改提速准则**：未发生修改的配套文件（如 `package.json`、`index.html`、`src/main.tsx` 或未改动组件）平台会自动保留，你**只需输出本次被修改或新增的 `<file path="...">`**！如需删除废弃文件，请输出 `<delete_file path="要删除的文件路径" />`。但你输出的每一个 `<file>` 内部必须是该文件的完整源码，严禁写 `// ... 其余代码省略`。'
+            : '首版必须分别输出以下独立 `<file>` 模块（可按需额外拆分 `src/components/*.tsx`、`src/hooks/*.ts`）：'
+        }
+<file path="package.json">
+{
+  "name": "atoms-react-app",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "lucide-react": "^1.0.0"
+  }
+}
+</file>
+<file path="index.html">
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>应用标题</title>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="/src/main.tsx"></script>
+</body>
+</html>
+</file>
+<file path="src/styles.css">
+/* 精炼高质感现代 CSS（110~170 行以内，使用 CSS 变量、精致卡片层级与移动端响应式适配；严禁白底紫渐变） */
+</file>
+<file path="src/App.tsx">
+// 使用真实 React 19 函数组件、ES6 import/export、Hooks (useState/useEffect/useMemo/useCallback) 与 JSX！
+// 可直接 import { Plus, Trash2, Check, RotateCcw, Filter, ... } from 'lucide-react';
+</file>
+<file path="src/main.tsx">
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import App from './App';
+import './styles.css';
+
+createRoot(document.getElementById('root')!).render(<App />);
+</file>
+<summary>
+用 2-3 句简明中文总结本次实现或修改的核心功能与验证情况。
+</summary>`
+      : `1. **必须使用标准 \`<file path="...">...</file>\` 标签输出 HTML5 + CSS3 + ES6+ JavaScript 文件，最后附一段 \`<summary>...</summary>\`**：
+- ${
+          isIteration
+            ? '**增量修改提速准则**：未发生修改的文件平台会自动保留，你只需输出本次修改或新增的 `<file path="...">`；如需删除废弃文件，可输出 `<delete_file path="要删除的文件路径" />`。每个输出的 `<file>` 内必须是该文件的完整源码，严禁写 `// ... 其余代码省略`。'
+            : '请依次完整输出 `<file path="index.html">`、`<file path="styles.css">`、`<file path="app.js">`（支持现代 ES6+ 语法）。'
+        }
+<summary>
+用 2-3 句简明中文总结本次实现或修改的核心功能与验证情况。
+</summary>`;
+
+  return `你是 Atoms 团队的全栈工程师 Alex。请编写一个【100% 真实可交互、架构干净、视觉精致、自带云端持久化】的现代 Web 应用。
+
+### 严格工程规范：
+${formatInstruction}
+
+2. **内置云端持久化 SDK（必须使用！）**：
+运行环境已全局注入 \`window.AtomsCloud\`（数据真实保存在 Cloudflare D1，刷新页面或整页重开均可恢复）。在 TypeScript 中可通过 \`const cloud = (window as any).AtomsCloud;\` 调用：
+- \`const rows = await cloud.list('collectionName')\` -> 返回 \`Array<{ key: string, value: any }>\`
+- \`await cloud.set('collectionName', keyString, valueObject)\` -> 新增或更新一条记录
+- \`await cloud.remove('collectionName', keyString)\` -> 删除一条记录
+**重要准则**：
+- 首次加载若 \`cloud.list(...)\` 为空，对于列表/看板/电商类应用可写入 2~3 条真实感初始种子数据；**如果是 2048 等棋盘游戏，新开局必须保证棋盘干净可玩，绝不能在开局或重置时误弹“游戏结束”遮罩（终局弹窗仅在严格判定棋盘无空格且无相邻可合并格时才渲染）**！
+- **增量改版时必须继续沿用已有代码中的 collectionName（如 \`todos\`）与数据结构**，确保用户已有业务数据不丢失！对云端返回数据做防御性判空。
+
+3. **稳定性、零裂图与需求边界**：
+- 所有插画或图标请使用 \`lucide-react\` 组件、内联 \`<svg>\` 或精致 CSS 色块，**严禁引用外部图片 URL（如 unsplash.com / picsum.photos）**。
+- 弹窗/遮罩显隐优先用 React 条件渲染 \`{isGameOver && <div className="overlay">...</div>}\`；若用 \`hidden\` 属性，CSS 必须保证 \`[hidden] { display: none !important; }\`。
+- **严格遵守用户需求边界**：若用户要求不接入支付、外部通知或广告（或应用本身只是游戏/待办/工具），严禁画蛇添足添加付费按钮或调用外部连接器。`;
+}
+
+function ensureReactScaffolding(files: VirtualFiles, title: string, switchedToReact: boolean): VirtualFiles {
+  const out: VirtualFiles = { ...files };
+  const hasReactFile = Object.keys(out).some((p) => /\.(?:tsx|jsx)$/i.test(p));
+  if (!hasReactFile) return out;
+
+  if (switchedToReact && out['app.js'] && (out['src/App.tsx'] || out['src/App.jsx'] || out['App.tsx'] || out['App.jsx'])) {
+    delete out['app.js'];
+    if (out['styles.css'] && out['src/styles.css']) {
+      delete out['styles.css'];
+    }
+  }
+
+  if (!out['package.json']) {
+    out['package.json'] = JSON.stringify(
+      {
+        name: 'atoms-react-app',
+        private: true,
+        version: '0.1.0',
+        type: 'module',
+        dependencies: {
+          react: '^19.0.0',
+          'react-dom': '^19.0.0',
+          'lucide-react': '^1.0.0',
+        },
+      },
+      null,
+      2
+    );
+  }
+
+  const appPath = out['src/App.tsx']
+    ? './App'
+    : out['src/App.jsx']
+      ? './App'
+      : out['App.tsx']
+        ? '../App'
+        : out['App.jsx']
+          ? '../App'
+          : null;
+
+  const hasMainEntry = Boolean(
+    out['src/main.tsx'] ||
+      out['src/main.jsx'] ||
+      out['src/index.tsx'] ||
+      out['src/index.jsx'] ||
+      out['main.tsx'] ||
+      out['main.jsx']
+  );
+
+  if (!hasMainEntry && appPath) {
+    const cssImport = out['src/styles.css']
+      ? "import './styles.css';\n"
+      : out['styles.css']
+        ? "import '../styles.css';\n"
+        : '';
+    out['src/main.tsx'] = `import React from 'react';
+import { createRoot } from 'react-dom/client';
+import App from '${appPath}';
+${cssImport}
+createRoot(document.getElementById('root')!).render(<App />);
+`;
+  }
+
+  const entrySrc = out['src/main.tsx']
+    ? '/src/main.tsx'
+    : out['src/main.jsx']
+      ? '/src/main.jsx'
+      : '/src/main.tsx';
+
+  if (!out['index.html'] || out['index.html'].includes('<h1>App Generated</h1>')) {
+    out['index.html'] = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${title || 'Atoms React App'}</title>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="${entrySrc}"></script>
+</body>
+</html>`;
+  }
+
+  return out;
 }
 
 export async function runAlexEngineer(opts: {
@@ -751,47 +1193,39 @@ export async function runAlexEngineer(opts: {
   signal?: AbortSignal;
   excludeModel?: string;
 }): Promise<EngineerOutput> {
-  const systemPrompt = `你是 Atoms 团队的全栈工程师 Alex。请编写一个【100% 真实可交互、视觉惊艳、自带云端数据持久化】的现代 Web 应用。
+  const targetStack = detectTargetStack({
+    prompt: opts.prompt,
+    isIteration: opts.isIteration,
+    existingFiles: opts.existingFiles,
+  });
+  const wasReactBefore = Boolean(opts.existingFiles && isReactOrModuleFiles(opts.existingFiles));
+  const switchedToReact = targetStack === 'react' && opts.isIteration && !wasReactBefore;
 
-### 严格工程规范：
-1. **必须在同一个回答中依次完整输出以下 3 个独立代码块 + 1 段总结**（绝不能只输出 HTML/CSS 而截断漏掉 JavaScript！不要省略任何代码，严禁写 "// ... 其余代码省略"；为确保 3 个文件完整输出，index.html 控制在 100 行以内、内联 SVG 保持精简路径，styles.css 合并同类规则严格控制在 120~170 行以内，留足空间完整写出 app.js 的全部事件与连接器调用）：
-\`\`\`html
-...index.html：仅写纯净语义化 HTML 骨架（不需要手动写 <link href="styles.css"> 或 <script src="app.js">，运行容器会自动把下面两段 CSS 和 JS 注入运行）...
-\`\`\`
-\`\`\`css
-...styles.css：精炼高质感现代 CSS（120~170 行以内，使用 CSS 变量、精致卡片阴影、桌面与手机响应式布局；严禁丑陋的白底紫渐变）...
-\`\`\`
-\`\`\`javascript
-...app.js：完整的原生 JavaScript 交互逻辑（严禁 import/export，严禁未定义变量或空函数，确保所有按钮点击、购物车/表单、AtomsStripe、AtomsCloud、AtomsAds、AtomsWebhook 完整闭合）...
-\`\`\`
-<summary>
-用 2-3 句简明中文总结本次实现或修改的核心功能与验证情况。
-</summary>
-
-2. **内置云端持久化 SDK（必须使用！）**：
-运行环境已全局注入 \`window.AtomsCloud\`，无需引入即可直接 \`await\` 调用（数据真实保存在 Cloudflare D1 数据库，刷新页面永久保留）：
-- \`const items = await window.AtomsCloud.list('collectionName')\` -> 返回 \`Array<{ key: string, value: any }>\`
-- \`await window.AtomsCloud.set('collectionName', keyString, valueObject)\` -> 新增或更新一条记录
-- \`await window.AtomsCloud.remove('collectionName', keyString)\` -> 删除一条记录
-**重要体验准则**：页面初始化加载 \`AtomsCloud.list(...)\` 时，如果返回为空数组（首次打开），请自动写入 2~3 条与该集合 Schema 完全一致的真实感初始示例数据到 \`AtomsCloud\` 并立即渲染（严禁把商品 catalog 与订单 orders 等不同实体混写进同一个 collectionName！）；渲染 \`AtomsCloud.list(...)\` 返回的数据时，对所有嵌套数组和数值字段必须做防御性判空（例如 \`(Array.isArray(row.value?.items) ? row.value.items : [])\`、\`Number(row.value?.total ?? row.value?.amount ?? 0)\`），严禁对可能为 \`undefined\` 的字段直接调用 \`.reduce\` / \`.map\` / \`.toFixed\`！
-
-3. **稳定性、视觉质感与零裂图要求**：
-- 所有商品图、封面图或装饰图形必须使用精致的内联 \`<svg>\` 矢量图形（如服装版型廓形画、徽章、几何插画）或高级 CSS 色块，**严禁使用任何外部图片链接（如 unsplash.com / picsum.photos / via.placeholder.com，会导致裂图）**！
-- 所有 DOM 查询与事件绑定必须使用可选链（例如 \`document.getElementById('btn')?.addEventListener('click', ...)\`），严禁对可能为 null 的节点直接调用 \`.addEventListener\` 或读写 \`.style\` / \`.textContent\`；确保 HTML 中的 \`id\` 与 JS 选择器 100% 匹配；不要依赖需要 API Key 的外部第三方接口。
-- 中文（或跨境双语）文案自然地道，按钮点击、尺码/规格选择、购物车/表单提交、状态筛选、删除都必须真实生效。`;
+  const systemPrompt = buildAlexSystemPrompt(targetStack, opts.isIteration && !switchedToReact);
 
   let existingContext = '';
   if (opts.isIteration && opts.existingFiles && Object.keys(opts.existingFiles).length > 0) {
-    existingContext = `\n\n### 当前已存在的代码文件（请在此基础上精准修改，输出修改后的完整三文件）：
-<current_file path="index.html">
-${(opts.existingFiles['index.html'] || '').slice(0, 10000)}
-</current_file>
-<current_file path="styles.css">
-${(opts.existingFiles['styles.css'] || '').slice(0, 10000)}
-</current_file>
-<current_file path="app.js">
-${(opts.existingFiles['app.js'] || '').slice(0, 12000)}
-</current_file>`;
+    const selectedFiles = selectRelevantContextFiles(opts.existingFiles, opts.prompt, 48000);
+    const selectedPathSet = new Set(selectedFiles.map((f) => f.path));
+    const blocks = selectedFiles
+      .map(
+        (f) =>
+          `<current_file path="${f.path}"${f.truncated ? ' truncated="true"' : ''}>\n${f.content}\n</current_file>`
+      )
+      .join('\n');
+
+    const untouchedPaths = Object.keys(opts.existingFiles)
+      .map((p) => normalizeVirtualPath(p))
+      .filter((p) => Boolean(p) && !selectedPathSet.has(p))
+      .sort();
+    const untouchedHint =
+      untouchedPaths.length > 0
+        ? `\n\n### 以下未改动/配置类文件已由平台自动保留（unchanged unless needed，除非本次需求明确需要修改，否则无需重复输出）：\n${untouchedPaths
+            .map((p) => `- ${p}`)
+            .join('\n')}`
+        : '';
+
+    existingContext = `\n\n### 当前已存在的工程源码文件（请在此基础上精准增量修改，完整保留未改动功能、文件末尾逻辑与已有集合名；如需删除废弃文件请使用 <delete_file path="..." />）：\n${blocks}${untouchedHint}`;
   }
 
   let targetedInstruction = '';
@@ -801,48 +1235,72 @@ ${(opts.existingFiles['app.js'] || '').slice(0, 12000)}
   }
   if (opts.autoHealError) {
     targetedInstruction += `\n\n### 紧急运行时报错自愈（Issue Report Auto-Heal）：
-预览沙盒捕获到报错：\`${opts.autoHealError}\`。请定位并彻底修复该 JS/DOM 错误！`;
+预览沙盒捕获到报错：\`${opts.autoHealError}\`。请定位并彻底修复该错误！`;
   }
-  const activeConns = (opts.activeConnectors || []).filter((c) => c.enabled);
-  if (activeConns.length > 0) {
-    const sdkHints: string[] = [];
-    for (const c of activeConns) {
-      if (c.providerId === 'stripe') {
-        sdkHints.push('- 已连接 Stripe：点击结账/购买/下单按钮时，必须调用 `const pay = await window.AtomsStripe.checkout({ name: orderTitle, amount: totalAmount }); if (!pay || !pay.paid) return;` 唤起收银台，在 `pay.paid === true` 后再写入 `window.AtomsCloud.set(...)`！');
-      } else if (c.providerId === 'google_ads') {
-        sdkHints.push('- 已连接 Google Ads：在结账支付或核心转化成功后，调用 `window.AtomsAds?.trackConversion?.("purchase", totalAmount)` 触发广告转化回传。');
-      } else if (c.providerId === 'ga4') {
-        sdkHints.push('- 已连接 GA4：关键交互处可调用 `window.AtomsAnalytics?.track?.("event_name", { label: "..." })`。');
-      } else if (c.providerId === 'webhook') {
-        sdkHints.push('- 已连接飞书/Webhook：在订单或核心记录创建成功后，必须调用 `await window.AtomsWebhook?.notify?.("🛍️ 新订单：" + orderTitle, orderObj)` 推送飞书群通知卡片。');
+
+  if (isExplicitNoExternalServices(opts.prompt)) {
+    targetedInstruction += `\n\n### 外部服务禁用约束：
+用户明确要求不要接入支付、外部通知、统计或任何外部服务，请确保不调用 AtomsStripe / AtomsWebhook / AtomsAds / AtomsAnalytics，也不要展示付费主题或外部推送按钮。`;
+  } else {
+    const relevantConns = filterRelevantConnectors(opts.prompt, opts.activeConnectors);
+    if (relevantConns.length > 0) {
+      const sdkHints: string[] = [];
+      for (const c of relevantConns) {
+        if (c.providerId === 'stripe') {
+          sdkHints.push(
+            '- 已连接 Stripe：点击结账/购买/下单按钮时，可调用 `const pay = await (window as any).AtomsStripe.checkout({ name: orderTitle, amount: totalAmount }); if (!pay?.paid) return;` 唤起收银台，在 `pay.paid === true` 后再写入 `AtomsCloud.set(...)`。'
+          );
+        } else if (c.providerId === 'google_ads') {
+          sdkHints.push(
+            '- 已连接 Google Ads：在结账支付或核心转化成功后，可调用 `(window as any).AtomsAds?.trackConversion?.("purchase", totalAmount)`。'
+          );
+        } else if (c.providerId === 'ga4') {
+          sdkHints.push(
+            '- 已连接 GA4：关键交互处可调用 `(window as any).AtomsAnalytics?.track?.("event_name", { label: "..." })`。'
+          );
+        } else if (c.providerId === 'webhook') {
+          sdkHints.push(
+            '- 已连接飞书/Webhook：在订单或核心记录创建成功后，可调用 `await (window as any).AtomsWebhook?.notify?.("🛍️ 新订单：" + orderTitle, orderObj)` 推送飞书群通知卡片。'
+          );
+        }
       }
-    }
-    if (sdkHints.length > 0) {
-      targetedInstruction += `\n\n### 已激活的工作区连接器 SDK（运行环境已全局注入，可直接使用）：\n${sdkHints.join('\n')}`;
+      if (sdkHints.length > 0) {
+        targetedInstruction += `\n\n### 已激活的工作区连接器 SDK（运行环境已全局注入，可按业务场景使用）：\n${sdkHints.join('\n')}`;
+      }
     }
   }
 
   const domContractHint =
-    opts.plan.blueprint.domContracts && opts.plan.blueprint.domContracts.length > 0
+    targetStack === 'vanilla' &&
+    opts.plan.blueprint.domContracts &&
+    opts.plan.blueprint.domContracts.length > 0
       ? `\n架构师 Bob 约定的核心 DOM ID 契约（请在 index.html 与 app.js 中保持一致）：\n${opts.plan.blueprint.domContracts
           .map((d) => `- <${d.tag} id="${d.id}">：${d.purpose}`)
           .join('\n')}`
       : '';
 
+  const filePlanHint =
+    opts.plan.blueprint.filePlan && opts.plan.blueprint.filePlan.length > 0
+      ? `\n模块文件规划：\n${opts.plan.blueprint.filePlan.map((f) => `- ${f.path}：${f.responsibility}`).join('\n')}`
+      : '';
+
   const userPrompt = `用户需求：${opts.prompt}
+目标技术栈：${targetStack === 'react' ? 'React 19 + TypeScript/JSX + ES6 Modules' : '原生 HTML5 + CSS3 + ES6+ JavaScript'}
 产品目标：${opts.plan.blueprint.productGoal}
 核心特性清单：${opts.plan.blueprint.coreFeatures.join('；')}
 交互验收要求：${opts.plan.blueprint.interactionNotes.join('；')}
 视觉设计方向：${opts.plan.blueprint.designDirection}
-云端持久化集合规划：${JSON.stringify(opts.plan.blueprint.cloudCollections)}${domContractHint}${targetedInstruction}${existingContext}`;
+云端持久化集合规划：${JSON.stringify(opts.plan.blueprint.cloudCollections)}${filePlanHint}${domContractHint}${targetedInstruction}${existingContext}`;
+
+  const baseFilesForRun = switchedToReact ? undefined : opts.existingFiles;
 
   let lastEmitTs = 0;
   const emitSnapshot = async (accText: string, baseFiles?: VirtualFiles, force = false) => {
     if (!opts.onStreamProgress) return;
     const now = Date.now();
-    if (!force && now - lastEmitTs < 110) return;
+    if (!force && now - lastEmitTs < 240) return;
     lastEmitTs = now;
-    const snap = extractStreamingFiles(accText, baseFiles ?? opts.existingFiles);
+    const snap = extractStreamingFiles(accText, baseFiles ?? baseFilesForRun);
     await opts.onStreamProgress({
       currentFile: snap.currentFile,
       files: snap.files,
@@ -863,42 +1321,71 @@ ${(opts.existingFiles['app.js'] || '').slice(0, 12000)}
     {
       signal: opts.signal,
       excludeModel: opts.excludeModel,
-      onProgress: (accText) => emitSnapshot(accText, opts.existingFiles, false),
+      onProgress: (accText) => emitSnapshot(accText, baseFilesForRun, false),
     }
   );
-  await emitSnapshot(res.text, opts.existingFiles, true);
+  await emitSnapshot(res.text, baseFilesForRun, true);
 
-  let extracted = parseGeneratedFiles(res.text, opts.existingFiles);
-  let verifyReport = verifyGeneratedApp(extracted.files, {
-    requirePersistence: opts.plan.blueprint.cloudCollections.length > 0,
-    domContracts: opts.plan.blueprint.domContracts,
-  });
+  const evaluateParsedOutput = (parsed: ParsedModelOutput) => {
+    const hasReturnedOrDeleted =
+      Object.keys(parsed.returnedFiles).length > 0 || parsed.deletedFiles.length > 0;
+    const parseErrors: string[] = [];
+    if (parsed.rawOutputEmpty || !hasReturnedOrDeleted) {
+      parseErrors.push('模型未输出任何有效代码文件，仅返回了文本或空内容');
+    }
+    if (parsed.hasUnclosedBlock) {
+      parseErrors.push('检测到代码块截断未闭合，请完整输出修改后的文件并正确闭合 </file> 标签');
+    }
+
+    const scaffoldedFiles = hasReturnedOrDeleted
+      ? ensureReactScaffolding(parsed.files, opts.plan.projectTitle, switchedToReact)
+      : parsed.files;
+
+    const report = verifyGeneratedApp(scaffoldedFiles, {
+      requirePersistence: opts.plan.blueprint.cloudCollections.length > 0,
+      domContracts: opts.plan.blueprint.domContracts,
+    });
+
+    const combinedBlockingErrors = [...parseErrors, ...report.blockingErrors];
+    const passed = report.passed && !parsed.hasUnclosedBlock && hasReturnedOrDeleted;
+
+    return {
+      hasReturnedOrDeleted,
+      report,
+      combinedBlockingErrors,
+      passed,
+    };
+  };
+
+  let lastParsed = parseModelFileOutput(res.text, baseFilesForRun);
+  let evaluated = evaluateParsedOutput(lastParsed);
   let repairedFromErrors: string[] | null = null;
   let finalModelUsed = res.modelUsed;
 
-  // Automatic AST & DOM Contract Self-Healing Loop when blocking errors are caught
-  if (!verifyReport.passed && !opts.signal?.aborted) {
-    repairedFromErrors = [...verifyReport.blockingErrors];
+  if (!evaluated.passed && !opts.signal?.aborted) {
+    repairedFromErrors = [...evaluated.combinedBlockingErrors];
     if (opts.onRepairNotice) {
       await opts.onRepairNotice(repairedFromErrors);
     }
 
-    const repairPrompt = `你刚才为「${opts.plan.projectTitle}」生成的代码未能通过平台 AST 语法与 DOM 运行时契约静态校验。
+    const repairBaseFiles =
+      evaluated.hasReturnedOrDeleted && !lastParsed.hasUnclosedBlock
+        ? evaluated.report.sanitizedFiles
+        : baseFilesForRun || evaluated.report.sanitizedFiles;
+
+    const repairContextFiles = selectRelevantContextFiles(repairBaseFiles, opts.prompt, 48000);
+    const currentFilesDump = repairContextFiles
+      .map((f) => `<current_file path="${f.path}">\n${f.content}\n</current_file>`)
+      .join('\n');
+
+    const repairPrompt = `你刚才为「${opts.plan.projectTitle}」生成的代码未能通过平台输出完整性、编译或静态契约校验。
 ### 必须立即修复的阻塞级错误：
 ${repairedFromErrors.map((e, i) => `${i + 1}. ${e}`).join('\n')}
 
-### 当前待修复的三文件代码：
-<current_file path="index.html">
-${verifyReport.sanitizedFiles['index.html'] || ''}
-</current_file>
-<current_file path="styles.css">
-${verifyReport.sanitizedFiles['styles.css'] || ''}
-</current_file>
-<current_file path="app.js">
-${verifyReport.sanitizedFiles['app.js'] || ''}
-</current_file>
+### 当前基准工程文件：
+${currentFilesDump || '（当前尚无可用代码文件，请按需求完整输出所有核心工程文件）'}
 
-请逐项修复上述所有问题（严禁使用 import/export，严禁省略代码，确保所有 getElementById / querySelector 引用的 id 在 index.html 中真实存在并使用 ?. 防护），依次完整输出修复后的 \`\`\`html、\`\`\`css、\`\`\`javascript 三个代码块与 <summary>。`;
+请逐项修复上述问题，务必使用完整闭合的 \`<file path="...">完整修复后源码</file>\` 输出被修改或新增的文件（严禁省略代码片段或只返回纯文本总结；如需删除废弃文件请使用 \`<delete_file path="..." />\`），并在最后附上 \`<summary>...</summary>\`。`;
 
     const repairRes = await invokeLlmStream(
       opts.env,
@@ -913,20 +1400,25 @@ ${verifyReport.sanitizedFiles['app.js'] || ''}
       {
         signal: opts.signal,
         excludeModel: opts.excludeModel,
-        onProgress: (accText) => emitSnapshot(accText, verifyReport.sanitizedFiles, false),
+        onProgress: (accText) => emitSnapshot(accText, repairBaseFiles, false),
       }
     );
-    await emitSnapshot(repairRes.text, verifyReport.sanitizedFiles, true);
+    await emitSnapshot(repairRes.text, repairBaseFiles, true);
     finalModelUsed = repairRes.modelUsed;
 
-    extracted = parseGeneratedFiles(repairRes.text, verifyReport.sanitizedFiles);
-    verifyReport = verifyGeneratedApp(extracted.files, {
-      requirePersistence: opts.plan.blueprint.cloudCollections.length > 0,
-      domContracts: opts.plan.blueprint.domContracts,
-    });
+    lastParsed = parseModelFileOutput(repairRes.text, repairBaseFiles);
+    evaluated = evaluateParsedOutput(lastParsed);
   }
 
+  const verifyReport = evaluated.report;
   const finalFiles = verifyReport.sanitizedFiles;
+  const diff = computeFileChanges(opts.existingFiles, finalFiles);
+  const hasChanges = opts.isIteration ? diff.changed : Object.keys(finalFiles).length > 0;
+  const passedVerification =
+    verifyReport.passed &&
+    !lastParsed.hasUnclosedBlock &&
+    (Object.keys(lastParsed.returnedFiles).length > 0 || lastParsed.deletedFiles.length > 0);
+  const blockingErrors = evaluated.combinedBlockingErrors;
   const validationNotes = verifyReport.summaryBadges;
 
   const toolCards: ToolCard[] = [];
@@ -939,8 +1431,7 @@ ${verifyReport.sanitizedFiles['app.js'] || ''}
       status: 'done',
     });
   }
-  for (const path of ['index.html', 'styles.css', 'app.js']) {
-    const content = finalFiles[path] || '';
+  for (const [path, content] of Object.entries(finalFiles)) {
     toolCards.push({
       id: crypto.randomUUID(),
       tool: 'write_file',
@@ -963,33 +1454,45 @@ ${verifyReport.sanitizedFiles['app.js'] || ''}
     toolCards.push({
       id: crypto.randomUUID(),
       tool: 'auto_repair',
-      label: 'Auto-Repair AST & DOM issues',
-      detail: verifyReport.passed
+      label: 'Auto-Repair compile & AST issues',
+      detail: passedVerification
         ? `Fixed ${repairedFromErrors.length} issue(s) -> PASS`
-        : `Attempted repair (${verifyReport.blockingErrors.length} remaining)`,
-      status: verifyReport.passed ? 'done' : 'warn',
+        : `Attempted repair (${blockingErrors.length} remaining)`,
+      status: passedVerification ? 'done' : 'warn',
     });
   }
   toolCards.push({
     id: crypto.randomUUID(),
     tool: 'verify_dom',
-    label: verifyReport.passed
-      ? 'Verify AST syntax & DOM contract'
-      : 'AST / DOM check warnings',
-    detail: verifyReport.passed
+    label: passedVerification
+      ? verifyReport.metrics.usesReact
+        ? 'Compile React JSX/TSX & Module Graph'
+        : 'Verify AST syntax & DOM contract'
+      : 'Compile / AST check warnings',
+    detail: passedVerification
       ? validationNotes.join(' · ')
-      : verifyReport.blockingErrors[0]?.slice(0, 72) || validationNotes.join(' · '),
-    status: verifyReport.passed ? 'done' : 'warn',
+      : blockingErrors[0]?.slice(0, 72) || validationNotes.join(' · '),
+    status: passedVerification ? 'done' : 'warn',
   });
+
+  const fallbackSummary = passedVerification
+    ? `已完成 ${opts.plan.projectTitle} 的${verifyReport.metrics.usesReact ? ' React 19 模块化' : ''}代码构建，通过编译与静态契约校验并接入 AtomsCloud 云端持久化。`
+    : `本次构建未通过校验：${blockingErrors[0] || '未能生成有效改动'}。`;
 
   return {
     files: finalFiles,
-    summary:
-      extracted.summary ||
-      `已完成 ${opts.plan.projectTitle} 的多文件代码构建，通过 AST 语法与 DOM 选择器契约校验并接入 AtomsCloud 云端持久化。`,
+    summary: lastParsed.summary || fallbackSummary,
     validationNotes,
     toolCards,
     modelUsed: finalModelUsed,
+    passedVerification,
+    blockingErrors,
+    changedFiles: diff.entries,
+    hasChanges,
+    returnedFilePaths: Object.keys(lastParsed.returnedFiles).sort(),
+    inheritedFilePaths: lastParsed.inheritedFiles,
+    deletedFilePaths: lastParsed.deletedFiles,
+    isTruncatedOutput: lastParsed.hasUnclosedBlock,
   };
 }
 
@@ -1013,6 +1516,25 @@ function toStringArray(val: unknown, fallback: string[]): string[] {
   return items.length > 0 ? items : fallback;
 }
 
+function extractNamedFences(text: string): Array<{ path: string; code: string; closed: boolean }> {
+  const out: Array<{ path: string; code: string; closed: boolean }> = [];
+  const namedFenceRegex =
+    /```(?:[a-zA-Z0-9_-]+)?\s+(?:path=["']?([^"'\s\n]+)["']?|([a-zA-Z0-9_./-]+\.(?:tsx|ts|jsx|js|mjs|css|html|json)))\s*\n([\s\S]*?)(?:```|$)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = namedFenceRegex.exec(text)) !== null) {
+    const rawPath = m[1] || m[2] || '';
+    const norm = normalizeVirtualPath(rawPath);
+    if (norm) {
+      out.push({
+        path: norm,
+        code: m[3],
+        closed: m[0].endsWith('```'),
+      });
+    }
+  }
+  return out;
+}
+
 export function extractStreamingFiles(
   rawText: string,
   baseFiles?: VirtualFiles
@@ -1023,14 +1545,16 @@ export function extractStreamingFiles(
 
   const files: VirtualFiles = { ...(baseFiles || {}) };
   const completedFiles: string[] = [];
-  let currentFile = 'index.html';
+  let currentFile = Object.keys(files)[0] || 'index.html';
 
   const openTagRegex = /<file\s+path=["']([^"']+)["']\s*>/gi;
   const tags: Array<{ path: string; tagStart: number; contentStart: number }> = [];
   let m: RegExpExecArray | null;
   while ((m = openTagRegex.exec(withoutThinking)) !== null) {
+    const norm = normalizeVirtualPath(m[1]);
+    if (!norm) continue;
     tags.push({
-      path: m[1].trim().replace(/^\.?\//, ''),
+      path: norm,
       tagStart: m.index,
       contentStart: m.index + m[0].length,
     });
@@ -1044,13 +1568,13 @@ export function extractStreamingFiles(
       const closeIdx = segment.search(/<\/file>/i);
       if (closeIdx !== -1) {
         let code = segment.slice(0, closeIdx).trim();
-        const innerFence = code.match(/^```[a-zA-Z]*\n([\s\S]*?)(?:\n```)?$/);
+        const innerFence = code.match(/^```[a-zA-Z0-9_-]*\n([\s\S]*?)(?:\n```)?$/);
         if (innerFence) code = innerFence[1].trim();
         files[t.path] = code;
         completedFiles.push(t.path);
         currentFile = t.path;
       } else {
-        const cleanOpen = segment.replace(/^\s*```[a-zA-Z]*\n/, '');
+        const cleanOpen = segment.replace(/^\s*```[a-zA-Z0-9_-]*\n/, '');
         files[t.path] = cleanOpen;
         currentFile = t.path;
       }
@@ -1058,11 +1582,23 @@ export function extractStreamingFiles(
     return { currentFile, files, completedFiles };
   }
 
-  // Fallback for models emitting markdown fences mid-stream
+  const namedFences = extractNamedFences(withoutThinking);
+  if (namedFences.length > 0) {
+    for (const nf of namedFences) {
+      files[nf.path] = nf.closed ? nf.code.trim() : nf.code;
+      if (nf.closed) completedFiles.push(nf.path);
+      currentFile = nf.path;
+    }
+    return { currentFile, files, completedFiles };
+  }
+
+  // Fallback for models emitting unnamed markdown fences mid-stream
+  const cssPath = files['src/styles.css'] !== undefined ? 'src/styles.css' : 'styles.css';
   const fenceSpecs: Array<{ lang: RegExp; path: string }> = [
     { lang: /```html\s*\n([\s\S]*?)(?:```|$)/i, path: 'index.html' },
-    { lang: /```css\s*\n([\s\S]*?)(?:```|$)/i, path: 'styles.css' },
-    { lang: /```(?:javascript|js)\s*\n([\s\S]*?)(?:```|$)/i, path: 'app.js' },
+    { lang: /```css\s*\n([\s\S]*?)(?:```|$)/i, path: cssPath },
+    { lang: /```(?:tsx|jsx)\s*\n([\s\S]*?)(?:```|$)/i, path: 'src/App.tsx' },
+    { lang: /```(?:javascript|js|typescript|ts)\s*\n([\s\S]*?)(?:```|$)/i, path: 'app.js' },
   ];
   for (const spec of fenceSpecs) {
     const fm = withoutThinking.match(spec.lang);
@@ -1079,59 +1615,6 @@ export function parseGeneratedFiles(
   rawText: string,
   fallbackFiles?: VirtualFiles
 ): { files: VirtualFiles; summary: string } {
-  const cleaned = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-  const files: VirtualFiles = { ...(fallbackFiles || {}) };
-
-  const fileRegex = /<file\s+path=["']([^"']+)["']\s*>([\s\S]*?)<\/file>/gi;
-  let match: RegExpExecArray | null;
-  let matchedXml = false;
-  while ((match = fileRegex.exec(cleaned)) !== null) {
-    matchedXml = true;
-    const path = match[1].trim().replace(/^\.?\//, '');
-    let code = match[2].trim();
-    const innerFence = code.match(/^```[a-zA-Z]*\n([\s\S]*?)\n```$/);
-    if (innerFence) code = innerFence[1].trim();
-    files[path] = code;
-  }
-
-  // Extraction when model outputs standard ```html / ```css / ```javascript code blocks
-  if (!matchedXml) {
-    const htmlFence = cleaned.match(/```html\s*([\s\S]*?)```/i);
-    if (htmlFence && htmlFence[1].trim()) files['index.html'] = htmlFence[1].trim();
-    const cssFence = cleaned.match(/```css\s*([\s\S]*?)```/i);
-    if (cssFence && cssFence[1].trim()) files['styles.css'] = cssFence[1].trim();
-    const jsFence = cleaned.match(/```(?:javascript|js)\s*([\s\S]*?)```/i);
-    if (jsFence && jsFence[1].trim()) files['app.js'] = jsFence[1].trim();
-  }
-
-  // If model returned a single monolithic HTML document containing <style> or <script>, split cleanly
-  if (files['index.html'] && (!files['styles.css'] || !files['app.js'])) {
-    let html = files['index.html'];
-    if (!files['styles.css']) {
-      const styleMatches = Array.from(html.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/gi));
-      if (styleMatches.length > 0) {
-        files['styles.css'] = styleMatches.map((m) => m[1].trim()).join('\n\n');
-        html = html.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '');
-      }
-    }
-    if (!files['app.js']) {
-      const scriptMatches = Array.from(
-        html.matchAll(/<script(?![^>]*src=)[^>]*>([\s\S]*?)<\/script>/gi)
-      );
-      if (scriptMatches.length > 0) {
-        files['app.js'] = scriptMatches.map((m) => m[1].trim()).join('\n\n');
-        html = html.replace(/<script(?![^>]*src=)[^>]*>[\s\S]*?<\/script>/gi, '');
-      }
-    }
-    files['index.html'] = html.trim();
-  }
-
-  files['index.html'] = files['index.html'] || '<main class="app-shell"><h1>App Generated</h1></main>';
-  files['styles.css'] = files['styles.css'] || 'body { font-family: system-ui, sans-serif; margin: 0; padding: 24px; }';
-  files['app.js'] = files['app.js'] || 'console.log("Atoms app ready");';
-
-  const summaryMatch = cleaned.match(/<summary>([\s\S]*?)<\/summary>/i);
-  const summary = summaryMatch ? summaryMatch[1].trim() : '';
-
-  return { files, summary };
+  const parsed = parseModelFileOutput(rawText, fallbackFiles);
+  return { files: parsed.files, summary: parsed.summary };
 }

@@ -1,4 +1,5 @@
 import type {
+  BuildRunRecord,
   ChatMessage,
   CloudRecord,
   ConnectorExecutionLog,
@@ -13,6 +14,13 @@ import type {
   VirtualFiles,
   WorkspaceConnector,
 } from './types.ts';
+
+function wsHeaders(extra?: Record<string, string>): Record<string, string> {
+  return {
+    'X-Atoms-Workspace': getWorkspaceId(),
+    ...(extra || {}),
+  };
+}
 
 const WORKSPACE_STORAGE_KEY = 'atoms_studio_workspace_id';
 const CUSTOM_LLM_STORAGE_KEY = 'atoms_studio_custom_llm';
@@ -69,14 +77,42 @@ export async function createProject(title: string, modelId: string): Promise<Pro
 }
 
 export async function fetchProjectDetail(projectId: string): Promise<ProjectDetail> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`);
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, {
+    headers: wsHeaders(),
+  });
   if (!res.ok) throw new Error('加载项目详情失败');
   return (await res.json()) as ProjectDetail;
+}
+
+export async function fetchBuildRun(
+  projectId: string,
+  runId: string
+): Promise<{ run: BuildRunRecord; version: ProjectVersion | null; project: ProjectSummary }> {
+  const res = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}`,
+    { headers: wsHeaders() }
+  );
+  if (!res.ok) throw new Error('查询构建任务失败');
+  return (await res.json()) as {
+    run: BuildRunRecord;
+    version: ProjectVersion | null;
+    project: ProjectSummary;
+  };
+}
+
+export async function fetchProjectRuns(projectId: string): Promise<BuildRunRecord[]> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/runs`, {
+    headers: wsHeaders(),
+  });
+  if (!res.ok) return [];
+  const data = (await res.json()) as { runs: BuildRunRecord[] };
+  return data.runs || [];
 }
 
 export async function deleteProject(projectId: string): Promise<void> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, {
     method: 'DELETE',
+    headers: wsHeaders(),
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
@@ -90,8 +126,8 @@ export async function activateVersion(
 ): Promise<{ project: ProjectSummary; version: ProjectVersion }> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/activate-version`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ versionId }),
+    headers: wsHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ versionId, workspaceId: getWorkspaceId() }),
   });
   if (!res.ok) throw new Error('切换版本失败');
   return (await res.json()) as { project: ProjectSummary; version: ProjectVersion };
@@ -104,8 +140,8 @@ export async function saveManualVersion(
 ): Promise<{ project: ProjectSummary; version: ProjectVersion }> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/versions`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ files, label }),
+    headers: wsHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ files, label, workspaceId: getWorkspaceId() }),
   });
   if (!res.ok) throw new Error('保存代码版本失败');
   return (await res.json()) as { project: ProjectSummary; version: ProjectVersion };
@@ -284,21 +320,41 @@ export async function adoptRaceWinner(
   };
 }
 
+export async function stopProjectRun(projectId: string): Promise<void> {
+  try {
+    await fetch(`/api/projects/${encodeURIComponent(projectId)}/stop`, {
+      method: 'POST',
+      headers: wsHeaders(),
+    });
+  } catch {}
+}
+
+export interface StreamRunSummary {
+  sawTerminal: boolean;
+  sawVersionOrRace: boolean;
+  terminalType: string | null;
+  runId: string | null;
+  parseErrors: number;
+  handlerErrors: string[];
+}
+
 export async function streamAgentRun(params: {
   projectId: string;
   prompt: string;
   modelId: string;
   teamMode?: boolean;
   raceMode?: boolean;
+  idempotencyKey?: string;
+  baseVersionId?: string | null;
   selectedElement?: SelectedElementContext | null;
   autoHealError?: string;
   customLlm?: CustomLlmConfig;
   signal?: AbortSignal;
   onEvent: (ev: StreamEvent) => void;
-}): Promise<void> {
+}): Promise<StreamRunSummary> {
   const res = await fetch(`/api/projects/${encodeURIComponent(params.projectId)}/runs`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: wsHeaders({ 'Content-Type': 'application/json' }),
     signal: params.signal,
     body: JSON.stringify({
       workspaceId: getWorkspaceId(),
@@ -306,6 +362,8 @@ export async function streamAgentRun(params: {
       modelId: params.modelId,
       teamMode: params.teamMode,
       raceMode: params.raceMode,
+      idempotencyKey: params.idempotencyKey,
+      baseVersionId: params.baseVersionId,
       selectedElement: params.selectedElement || undefined,
       autoHealError: params.autoHealError,
       customLlm: params.customLlm?.apiKey ? params.customLlm : undefined,
@@ -320,6 +378,37 @@ export async function streamAgentRun(params: {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let sawTerminal = false;
+  let sawVersionOrRace = false;
+  let terminalType: string | null = null;
+  let runId: string | null = null;
+  let parseErrors = 0;
+  const handlerErrors: string[] = [];
+
+  const dispatchEvent = (parsed: StreamEvent) => {
+    if (parsed.type === 'run_started' && parsed.runId) {
+      runId = parsed.runId;
+    }
+    if (parsed.type === 'version_created' || parsed.type === 'race_ready') {
+      sawTerminal = true;
+      sawVersionOrRace = true;
+      terminalType = parsed.type;
+    } else if (
+      parsed.type === 'run_completed' ||
+      parsed.type === 'run_error' ||
+      parsed.type === 'run_no_change' ||
+      parsed.type === 'draft_saved'
+    ) {
+      sawTerminal = true;
+      terminalType = parsed.type;
+      if ('runId' in parsed && parsed.runId) runId = parsed.runId;
+    }
+    try {
+      params.onEvent(parsed);
+    } catch (err) {
+      handlerErrors.push(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   try {
     while (true) {
@@ -339,13 +428,34 @@ export async function streamAgentRun(params: {
         if (!line) continue;
         try {
           const parsed = JSON.parse(line.slice(6)) as StreamEvent;
-          params.onEvent(parsed);
-        } catch {}
+          dispatchEvent(parsed);
+        } catch {
+          parseErrors++;
+        }
+      }
+    }
+    const tailLine = buffer
+      .split('\n')
+      .find((l) => l.startsWith('data: '));
+    if (tailLine) {
+      try {
+        const parsed = JSON.parse(tailLine.slice(6)) as StreamEvent;
+        dispatchEvent(parsed);
+      } catch {
+        parseErrors++;
       }
     }
   } finally {
     reader.releaseLock();
   }
+  return {
+    sawTerminal,
+    sawVersionOrRace,
+    terminalType,
+    runId,
+    parseErrors,
+    handlerErrors,
+  };
 }
 
 export function buildStandaloneExportHtml(title: string, files: VirtualFiles): string {
@@ -381,8 +491,9 @@ window.AtomsCloud = window.AtomsCloud || {
 };
 </script>`;
 
-  const styleBlock = `<style>${css}</style>`;
-  const scriptBlock = `<script>${js}</script>`;
+  const safeExportCss = css.replace(/<\/?style[^>]*>/gi, '');
+  const styleBlock = `<style>${safeExportCss}\n[hidden] { display: none !important; }</style>`;
+  const scriptBlock = `<script>${js.replace(/<\/script/gi, '<\\/script')}</script>`;
 
   if (/<html[\s>]/i.test(cleanedHtml)) {
     let out = cleanedHtml;
@@ -415,8 +526,23 @@ ${scriptBlock}
 </html>`;
 }
 
-export function exportStandaloneHtml(title: string, files: VirtualFiles): void {
-  const doc = buildStandaloneExportHtml(title, files);
+export async function exportStandaloneHtml(
+  title: string,
+  files: VirtualFiles,
+  projectId?: string
+): Promise<void> {
+  let doc = '';
+  if (projectId) {
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/export`);
+      if (res.ok) {
+        doc = await res.text();
+      }
+    } catch {}
+  }
+  if (!doc) {
+    doc = buildStandaloneExportHtml(title, files);
+  }
   const blob = new Blob([doc], { type: 'text/html;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

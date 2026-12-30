@@ -134,6 +134,47 @@ export interface ChatMessage {
 
 export type VirtualFiles = Record<string, string>;
 
+export type BuildRunStatus =
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'no_change'
+  | 'draft_saved'
+  | 'stopped';
+
+export interface FileChangeEntry {
+  path: string;
+  kind: 'added' | 'modified' | 'deleted';
+  beforeLines: number;
+  afterLines: number;
+}
+
+export interface VerificationTierStatus {
+  compile: 'pass' | 'fail' | 'unverified';
+  boot: 'pass' | 'fail' | 'unverified';
+  interactive: 'pass' | 'fail' | 'unverified';
+  details: string[];
+}
+
+export interface BuildRunRecord {
+  id: string;
+  projectId: string;
+  workspaceId: string;
+  idempotencyKey?: string | null;
+  baseVersionId: string | null;
+  prompt: string;
+  teamMode: boolean;
+  raceMode: boolean;
+  stage: string;
+  status: BuildRunStatus;
+  errorMessage?: string | null;
+  resultVersionId?: string | null;
+  draftFiles?: VirtualFiles | null;
+  diagnostics?: string[] | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ProjectVersion {
   id: string;
   projectId: string;
@@ -142,6 +183,8 @@ export interface ProjectVersion {
   summary: string;
   blueprint: ProjectBlueprint;
   files: VirtualFiles;
+  dataScope?: string;
+  isDraft?: boolean;
   createdAt: string;
 }
 
@@ -181,7 +224,7 @@ export interface CustomLlmConfig {
 }
 
 export type StreamEvent =
-  | { type: 'run_started'; runId: string; userMessage: ChatMessage }
+  | { type: 'run_started'; runId: string; userMessage: ChatMessage; baseVersionId?: string | null }
   | { type: 'agent_stage'; agentId: AgentId; statusText: string; steps?: string[]; toolCard?: ToolCard }
   | { type: 'message_committed'; message: ChatMessage }
   | {
@@ -192,7 +235,7 @@ export type StreamEvent =
       charsGenerated: number;
     }
   | { type: 'file_progress'; path: string; bytes: number }
-  | { type: 'version_created'; version: ProjectVersion; project: ProjectSummary }
+  | { type: 'version_created'; version: ProjectVersion; project: ProjectSummary; changedFiles?: FileChangeEntry[] }
   | {
       type: 'race_ready';
       raceId: string;
@@ -201,8 +244,10 @@ export type StreamEvent =
       versions: [ProjectVersion, ProjectVersion];
       project: ProjectSummary;
     }
-  | { type: 'run_completed'; projectId: string; versionId: string }
-  | { type: 'run_error'; error: string };
+  | { type: 'run_no_change'; runId: string; reason: string; diagnostics?: string[] }
+  | { type: 'draft_saved'; runId: string; reason: string; draftFiles: VirtualFiles; diagnostics: string[] }
+  | { type: 'run_completed'; runId?: string; projectId: string; versionId: string }
+  | { type: 'run_error'; runId?: string; error: string };
 
 export const AVAILABLE_MODELS = [
   {

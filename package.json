@@ -6,8 +6,11 @@
   "scripts": {
     "dev": "pnpm run build && wrangler dev --port 8787",
     "dev:client": "vite",
-    "build": "tsc -b && vite build",
-    "test": "node --test tests/core.test.ts",
+    "build:vendor": "node scripts/build-react-runtime.mjs",
+    "build": "node scripts/build-react-runtime.mjs && tsc -b && vite build",
+    "test": "node --test tests/core.test.ts tests/t1-regression.test.ts",
+    "test:browser": "node tests/browser/run-browser-tests.mjs",
+    "test:sandbox": "node sandbox/verify-t8.mjs",
     "lint": "oxlint",
     "preview": "pnpm run build && wrangler dev --port 8787",
     "cf-typegen": "wrangler types",
@@ -20,7 +23,8 @@
     "hono": "^5.0.6",
     "lucide-react": "^1.96.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "sucrase": "^3.35.1"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "^2.2.3",
@@ -30,6 +34,7 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "oxlint": "^1.98.0",
+    "playwright-core": "^1.66.1",
     "typescript": "~7.1.2",
     "vite": "^8.4.5",
     "wrangler": "^4.177.0"
