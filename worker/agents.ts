@@ -1345,6 +1345,7 @@ ${formatInstruction}
 **重要准则**：
 - 首次加载若 \`cloud.list(...)\` 为空，对于列表/看板/电商类应用可写入 2~3 条真实感初始种子数据；**如果是 2048 等棋盘游戏，新开局必须保证棋盘干净可玩，绝不能在开局或重置时误弹“游戏结束”遮罩（终局弹窗仅在严格判定棋盘无空格且无相邻可合并格时才渲染）**！
 - **增量改版时必须继续沿用已有代码中的 collectionName（如 \`todos\`）与数据结构**，确保用户已有业务数据不丢失！对云端返回数据做防御性判空。
+- **React 19 状态更新与落盘顺序（严禁踩坑）**：严禁写 \`let updated = null; setItems(prev => { updated = ...; return ... }); if (updated) await cloud.set(...)\`——React 19 的 \`setState\` updater 回调不会同步执行，外部 \`updated\` 仍为 \`null\` 会导致点击修改根本不落盘！必须先根据当前状态或 \`ref\` 算出 \`nextItem\`，再分别调用 \`setItems(...)\` 更新视图和 \`await cloud.set(collection, nextItem.id, nextItem)\` 持久化。
 
 3. **稳定性、零裂图与需求边界**：
 - 所有插画或图标请使用 \`lucide-react\` 组件、内联 \`<svg>\` 或精致 CSS 色块，**严禁引用外部图片 URL（如 unsplash.com / picsum.photos）**。
