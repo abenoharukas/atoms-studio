@@ -10,7 +10,7 @@
     "dev:client": "vite",
     "build:vendor": "node scripts/build-react-runtime.mjs",
     "build": "node scripts/build-react-runtime.mjs && tsc -b && vite build",
-    "test": "node --test tests/core.test.ts tests/t1-regression.test.ts",
+    "test": "node --test tests/core.test.ts tests/t1-regression.test.ts tests/sandbox-failure-paths.test.mjs tests/agent-iteration.test.mjs",
     "test:browser": "node tests/browser/run-browser-tests.mjs",
     "test:sandbox": "node sandbox/verify-t8.mjs",
     "test:sandbox-e2e": "node tests/sandbox-e2e.test.mjs",

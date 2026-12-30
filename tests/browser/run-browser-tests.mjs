@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import { readdirSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import worker from '../../worker/index.ts';
 import { assembleRunnableHtml } from '../../worker/runtime-bridge.ts';
 import {
   DEAD_BUTTON_TRAP_FILES,
@@ -665,6 +668,249 @@ async function suite5_CloudSaveFailureHonesty(browser, baseUrl, faultState) {
   }
 }
 
+async function suite6_DualTabConflictAndUnsavedSwitchGuard(browser) {
+  const sql = new DatabaseSync(':memory:');
+  const migrationsDir = path.join(ROOT_DIR, 'migrations');
+  for (const file of readdirSync(migrationsDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort()) {
+    sql.exec(readFileSync(path.join(migrationsDir, file), 'utf8'));
+  }
+  const DB = {
+    prepare(query) {
+      let args = [];
+      return {
+        bind(...values) {
+          args = values;
+          return this;
+        },
+        async first() {
+          return sql.prepare(query).get(...args) ?? null;
+        },
+        async all() {
+          return { results: sql.prepare(query).all(...args) };
+        },
+        async run() {
+          return { meta: sql.prepare(query).run(...args), success: true };
+        },
+      };
+    },
+    async batch(items) {
+      sql.exec('BEGIN');
+      try {
+        const results = await Promise.all(items.map((s) => s.run()));
+        sql.exec('COMMIT');
+        return results;
+      } catch (err) {
+        sql.exec('ROLLBACK');
+        throw err;
+      }
+    },
+  };
+
+  const wsId = 'ws_p02_dual_tab';
+  const projectId = 'proj_p02_dual';
+  const v1Files = {
+    'index.html':
+      '<!doctype html><html><body><h1>Initial Title</h1><p>Initial Body</p></body></html>',
+  };
+  sql
+    .prepare(
+      `INSERT INTO projects (id, workspace_id, title, tagline, status, active_version_id, model_id, is_featured, created_at, updated_at)
+       VALUES (?, ?, 'Dual Tab Concurrency', 'P0-2 test', 'ready', 'ver_p02_v1', '@cf/qwen/qwen2.5-coder-32b-instruct', 0, 'now', 'now')`
+    )
+    .run(projectId, wsId);
+  sql
+    .prepare(
+      `INSERT INTO versions (id, project_id, version_num, label, summary, blueprint_json, files_json, data_scope, is_draft, created_at)
+       VALUES ('ver_p02_v1', ?, 1, 'Version 1 · 初始版本', 'v1', '{}', ?, 'default', 0, 'now')`
+    )
+    .run(projectId, JSON.stringify(v1Files));
+
+  const distDir = path.join(ROOT_DIR, 'dist');
+  const distIndexHtml = await fs.readFile(path.join(distDir, 'index.html'));
+  const env = { DB };
+
+  const mimeFor = (filePath) => {
+    if (filePath.endsWith('.js')) return 'application/javascript; charset=utf-8';
+    if (filePath.endsWith('.css')) return 'text/css; charset=utf-8';
+    if (filePath.endsWith('.svg')) return 'image/svg+xml';
+    if (filePath.endsWith('.html')) return 'text/html; charset=utf-8';
+    return 'application/octet-stream';
+  };
+
+  let studioUrl = '';
+  const server = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url || '/', studioUrl || 'http://127.0.0.1');
+      if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/app/')) {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const bodyBuf = Buffer.concat(chunks);
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (typeof v === 'string') headers.set(k, v);
+          else if (Array.isArray(v)) headers.set(k, v.join(', '));
+        }
+        const workerRes = await worker.fetch(
+          new Request(url.toString(), {
+            method: req.method,
+            headers,
+            body: ['GET', 'HEAD'].includes(req.method || 'GET') ? undefined : bodyBuf,
+          }),
+          env
+        );
+        const respBuf = Buffer.from(await workerRes.arrayBuffer());
+        res.writeHead(workerRes.status, Object.fromEntries(workerRes.headers));
+        res.end(respBuf);
+        return;
+      }
+
+      const relPath = url.pathname.replace(/^\/+/, '');
+      if (relPath && !relPath.includes('..')) {
+        const candidate = path.join(distDir, relPath);
+        try {
+          const stat = await fs.stat(candidate);
+          if (stat.isFile()) {
+            const content = await fs.readFile(candidate);
+            res.writeHead(200, { 'Content-Type': mimeFor(candidate) });
+            res.end(content);
+            return;
+          }
+        } catch {}
+      }
+
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(distIndexHtml);
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(String(err));
+    }
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  studioUrl = `http://127.0.0.1:${addr.port}`;
+
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 860 },
+    permissions: ['clipboard-read', 'clipboard-write'],
+  });
+  await context.addInitScript((id) => {
+    try {
+      localStorage.setItem('atoms_studio_workspace_id', id);
+    } catch {}
+  }, wsId);
+
+  try {
+    const pageA = await context.newPage();
+    const pageB = await context.newPage();
+    const targetUrl = `${studioUrl}/zh/chat/${projectId}`;
+
+    // Both tabs open V1 simultaneously
+    await Promise.all([
+      pageA.goto(targetUrl, { waitUntil: 'networkidle' }),
+      pageB.goto(targetUrl, { waitUntil: 'networkidle' }),
+    ]);
+
+    for (const p of [pageA, pageB]) {
+      p.on('pageerror', (err) => console.error('[Suite 6 pageerror]', err));
+      await p.locator('button.tab-btn:has-text("Code")').waitFor({ timeout: 10000 });
+      await p.locator('button.tab-btn:has-text("Code")').click();
+      await p.locator('textarea.code-textarea').waitFor({ timeout: 10000 });
+      const val = await p.locator('textarea.code-textarea').inputValue();
+      assert.match(val, /Initial Title/);
+      assert.match(val, /Initial Body/);
+    }
+
+    // Tab A edits Title and saves -> creates V2
+    const tabAContent =
+      '<!doctype html><html><body><h1>Title From Tab A</h1><p>Initial Body</p></body></html>';
+    await pageA.locator('textarea.code-textarea').fill(tabAContent);
+    const [saveARes] = await Promise.all([
+      pageA.waitForResponse(
+        (r) => r.url().includes(`/api/projects/${projectId}/versions`) && r.request().method() === 'POST'
+      ),
+      pageA.locator('[data-testid="save-manual-code-btn"]').click(),
+    ]);
+    assert.equal(saveARes.status(), 200, 'Tab A save on V1 must succeed');
+
+    // Tab B edits Body (still based on V1) and tries to save -> MUST receive 409 and preserve draft!
+    const tabBContent =
+      '<!doctype html><html><body><h1>Initial Title</h1><p>Body From Tab B</p></body></html>';
+    await pageB.locator('textarea.code-textarea').fill(tabBContent);
+    const [saveBRes] = await Promise.all([
+      pageB.waitForResponse(
+        (r) => r.url().includes(`/api/projects/${projectId}/versions`) && r.request().method() === 'POST'
+      ),
+      pageB.locator('[data-testid="save-manual-code-btn"]').click(),
+    ]);
+    assert.equal(saveBRes.status(), 409, 'Tab B stale save must be rejected with 409');
+
+    // Verify conflict banner shown, draft body STILL intact, dirty indicator STILL shown
+    await pageB.locator('[data-testid="save-conflict-banner"]').waitFor();
+    assert.equal(
+      await pageB.locator('textarea.code-textarea').inputValue(),
+      tabBContent,
+      'Tab B draft must NOT be overwritten on 409'
+    );
+    assert.ok(
+      await pageB.locator('button.tab-btn:has-text("Code ●")').isVisible(),
+      'Dirty indicator must remain visible after 409'
+    );
+
+    // Tab B copies draft & inspects latest server version without losing draft
+    await pageB.locator('[data-testid="conflict-copy-draft-btn"]').click();
+    await pageB.locator('[data-testid="conflict-view-latest-btn"]').click();
+    const latestPreviewText = await pageB.locator('[data-testid="conflict-latest-preview"]').innerText();
+    assert.match(latestPreviewText, /Title From Tab A/);
+    assert.equal(await pageB.locator('textarea.code-textarea').inputValue(), tabBContent);
+
+    // Tab B merges both Title From Tab A + Body From Tab B, adopts latest base, and saves V3
+    const mergedContent =
+      '<!doctype html><html><body><h1>Title From Tab A</h1><p>Body From Tab B</p></body></html>';
+    await pageB.locator('textarea.code-textarea').fill(mergedContent);
+    await pageB.locator('[data-testid="conflict-adopt-base-btn"]').click();
+    const [saveMergedRes] = await Promise.all([
+      pageB.waitForResponse(
+        (r) => r.url().includes(`/api/projects/${projectId}/versions`) && r.request().method() === 'POST'
+      ),
+      pageB.locator('[data-testid="save-manual-code-btn"]').click(),
+    ]);
+    assert.equal(saveMergedRes.status(), 200, 'Merged save based on latest version must succeed');
+
+    // Reload Tab B and confirm BOTH Title From Tab A and Body From Tab B persisted
+    await pageB.reload({ waitUntil: 'networkidle' });
+    await pageB.locator('button.tab-btn:has-text("Code")').waitFor({ timeout: 10000 });
+    await pageB.locator('button.tab-btn:has-text("Code")').click();
+    const reloadedVal = await pageB.locator('textarea.code-textarea').inputValue();
+    assert.match(reloadedVal, /Title From Tab A/);
+    assert.match(reloadedVal, /Body From Tab B/);
+
+    // Verify unsaved draft protection during version rollback + cancel keeps edits
+    const unsavedEdit = reloadedVal + '\n<!-- UNSAVED_DRAFT_KEEP -->';
+    await pageB.locator('textarea.code-textarea').fill(unsavedEdit);
+    await pageB.locator('select[aria-label="切换版本"]').selectOption('ver_p02_v1');
+    await pageB.locator('[data-testid="unsaved-switch-guard"]').waitFor();
+    await pageB.locator('[data-testid="switch-guard-cancel"]').click();
+    await pageB.locator('[data-testid="unsaved-switch-guard"]').waitFor({ state: 'hidden' });
+    assert.equal(
+      await pageB.locator('textarea.code-textarea').inputValue(),
+      unsavedEdit,
+      'Cancelling rollback guard must preserve unsaved draft edits'
+    );
+    assert.notEqual(
+      await pageB.locator('select[aria-label="切换版本"]').inputValue(),
+      'ver_p02_v1',
+      'Cancelling rollback guard must keep current active version'
+    );
+  } finally {
+    await context.close();
+    await new Promise((resolve) => server.close(resolve));
+    sql.close();
+  }
+}
+
 async function main() {
   const vendorJsBuffer = await fs.readFile(VENDOR_RUNTIME_PATH);
   const testServer = createTestServer(vendorJsBuffer);
@@ -690,6 +936,10 @@ async function main() {
     {
       name: '5. Cloud Save Failure Honesty (T5 rejects false "已保存" on HTTP 500)',
       fn: (b, url) => suite5_CloudSaveFailureHonesty(b, url, testServer.faultState),
+    },
+    {
+      name: '6. Dual-Tab Optimistic Concurrency (409 Merge) & Unsaved Draft Switch Guard (P0-2)',
+      fn: (b) => suite6_DualTabConflictAndUnsavedSwitchGuard(b),
     },
   ];
 

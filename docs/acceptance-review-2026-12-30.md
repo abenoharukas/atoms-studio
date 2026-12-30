@@ -13,23 +13,31 @@
 | 真后端、数据和隔离 | Node、Python、Go、React、Vue、双预览、数据库读写、短期凭证续期和多文件 Go 通过 | 本地管理服务、Seatbelt、Wrangler 本地 D1 和预制工程。没有验证任意第三方库和线上执行环境 |
 | 源码交付 | GitHub 匿名访问成功，默认分支是 a51351d。在线工作台加载 index-7aDBtajY.js，本地构建为 index-C8cujeyx.js | 公开仓库没有当前完整改动。文件名差异不能推断线上具体提交 |
 
-## 需要修复的故障
+## 本地待办修复与验收结果（P0-1 / P0-2 / P0-3 已闭环）
 
-故障测试调用实际 Worker 路由，使用内存 SQLite 和模拟的沙箱响应。9 项中 2 项通过，7 项断言失败。其中 5 项涉及版本一致性，另 2 项涉及启动期间的写权限。
+已按 [TODO.md](../TODO.md) 完成 P0-1（版本切换与运行记录单批次原子提交、条件提交标记与清理队列迁移 `migrations/0004_atomic_commits_and_cleanup.sql`）、P0-2（编辑器基准版本校验、409 草稿保留与手动合并、未保存切换拦截与仅重试预览）和 P0-3（离线故障/AI 预览失败/双标签页浏览器测试及 `pnpm test` 接入）。
 
-| 场景 | 结果 | 对应位置 |
+### 1. 模拟故障与离线测试结果
+
+| 测试项 | 实测结果 | 覆盖范围 |
 | --- | --- | --- |
-| 保存或发布收到明确的启动失败 | 两项都保留旧版 | worker/index.ts 的 versions 和 publish |
-| 回退时启动失败或离线 | 两项都把当前源码改为 V1，实际运行记录仍是 V2 | activate-version 在启动前更新 active_version_id |
-| 保存或发布时离线 | 两项都更新了版本记录。发布还会把流量指向没有启动的新实例 | 检查 daemonAvailable 和 ok 的组合条件 |
-| 保存期间另一个请求重启服务 | 运行记录更新冲突后，源码已经切换 | commitVersionAtomically 和 switchActiveRunAtomically 分两步执行 |
-| 候选启动期主动写入后失败 | 预览和发布各有一项写入被保留 | 测试要求切换前不得写目标环境。它没有模拟用户正常写入，也不能证明 AI 测试数据实际混入。需单独判断业务启动写入是否允许 |
+| `pnpm run build && pnpm run lint` | 通过（0 errors, 0 warnings） | 前端构建、React 运行时构建、TypeScript 与 oxlint |
+| `pnpm test`（50/50 通过） | 全部通过，已包含 `tests/sandbox-failure-paths.test.mjs`（16 项）和 `tests/agent-iteration.test.mjs`（3 项） | 回退/保存/发布启动失败（422）与离线（503、不发发布通知）；并发重启与双写 409 不裂开且只回收落败候选；同项目重复 `request_id` 幂等且跨项目同 `request_id` 互不干扰；D1 batch 响应丢失按 `(project_id, request_id)` 核实恢复且不误杀胜出实例；沙箱切内置预览同步解绑并阻断旧 token 续期；首次发布正式库为空、再次发布保留正式库数据、发布失败不动正式库、回退仅切代码且与 AI `test` scope 隔离；AI 正式预览启动失败留草稿、不发完成事件、下轮读原生效版本且首次生成失败允许重试 |
+| `pnpm run test:sandbox` | 10/10 通过 | 本地沙箱构建、启动、校验、持久化、重启与资源清理 |
+| `pnpm run test:sandbox-e2e` | 9/9 通过 | 真实 Wrangler + 沙箱全栈隔离、改版、失败回退与 Seatbelt 防护 |
+| `pnpm run test:polyglot` | 11/11 通过 | React/Vue/Python/Go 多栈、双预览、短期凭证自动续期与多文件 Go |
 
-建议先在沙箱离线时阻止激活和发布。新版本通过验证后，再一次性更新源码版本和运行记录。用户已经保存的业务数据应保留。AI 自动测试使用独立数据范围。不要用回滚数据库解决代码版本冲突。
+### 2. 实际浏览器与本机真实服务（`wrangler dev` + `sandbox/daemon.mjs`）验证结果
+
+| 场景 | 实测结果 | 范围 |
+| --- | --- | --- |
+| `pnpm run test:browser`（6/6 通过） | 全部通过（含新增 Suite 6） | 2048、陷阱检测、React 待办 V1–V3、云端失败诚实提示，以及真实构建前端 + 真实 Worker 下的双标签页 409 冲突合并刷新保留与带草稿回退取消保护 |
+| `BROWSER_CHECK=1 node --test tests/agent-iteration.test.mjs` | 3/3 通过 | 团队/单 Agent 连续三轮浏览器预览交互与正式预览启动失败用例 |
+| 本机真实全栈进程验证（`wrangler dev` + `sandbox/daemon.mjs` + 无头 Chrome） | 3/3 全部通过 | ① 真实后端 V3 写入待办后回退 V2 读写正常、再切回 V3 且发布版仍为 V1；② 停止真实 `sandbox/daemon.mjs` 触发 503 且版本不变，重启 daemon 后重试回退成功且旧业务数据完整；③ 双标签页同开 V1，A 改标题保存、B 改正文保存收 409 且正文仍在，合并保存刷新后标题与正文俱在，带草稿回退取消未丢修改 |
 
 ## 复测命令
 
-在项目根目录执行。最后一条用于重现故障，当前会返回失败。
+在项目根目录执行。以下全部命令当前均已实测通过。
 
 ```sh
 pnpm run build
@@ -40,7 +48,6 @@ pnpm run test:sandbox
 pnpm run test:sandbox-e2e
 pnpm run test:polyglot
 BROWSER_CHECK=1 node --test tests/agent-iteration.test.mjs
-node --test tests/sandbox-failure-paths.test.mjs
 ```
 
 ## 尚未闭环

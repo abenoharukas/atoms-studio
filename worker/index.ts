@@ -28,8 +28,15 @@ import {
 import {
   commitVersionAtomically,
   createOrGetBuildRun,
+  enqueueSandboxCleanup,
+  ensureAtomicCommitTables,
   getBuildRun,
+  getVersionSwitchCommitByRequestId,
+  isInstanceActiveInAnyEnv,
+  listDueSandboxCleanups,
   listProjectRuns,
+  markSandboxCleanupDone,
+  recordSandboxCleanupFailure,
   redactForLog,
   updateBuildRun,
 } from './run-store.ts';
@@ -68,6 +75,8 @@ app.use(
       'Content-Type',
       'X-Atoms-Workspace',
       'X-Atoms-Data-Scope',
+      'X-Request-Id',
+      'Idempotency-Key',
       'Authorization',
       'Accept',
     ],
@@ -79,7 +88,137 @@ const pendingCandidatePreviews = new Map<
   { projectId: string; files: VirtualFiles; workspaceId: string; title: string; expiresAt: number }
 >();
 
-let sandboxTokenTableReady = false;
+const initializedTokenDbs = new WeakSet<object>();
+
+// Track in-flight proxied requests per sandbox instance so retiring an old instance
+// waits for in-flight requests to finish before revoking credentials and stopping it.
+const inFlightRequestsByInstance = new Map<string, number>();
+const drainWaitersByInstance = new Map<string, Set<() => void>>();
+
+async function withTrackedSandboxProxy<T>(
+  instanceId: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  inFlightRequestsByInstance.set(
+    instanceId,
+    (inFlightRequestsByInstance.get(instanceId) || 0) + 1
+  );
+  try {
+    return await fn();
+  } finally {
+    const nextCount = (inFlightRequestsByInstance.get(instanceId) || 1) - 1;
+    if (nextCount <= 0) {
+      inFlightRequestsByInstance.delete(instanceId);
+      const waiters = drainWaitersByInstance.get(instanceId);
+      if (waiters) {
+        drainWaitersByInstance.delete(instanceId);
+        for (const resolve of waiters) resolve();
+      }
+    } else {
+      inFlightRequestsByInstance.set(instanceId, nextCount);
+    }
+  }
+}
+
+async function waitForInstanceDrain(
+  instanceId: string,
+  timeoutMs = 3_000
+): Promise<void> {
+  if ((inFlightRequestsByInstance.get(instanceId) || 0) <= 0) return;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const set = drainWaitersByInstance.get(instanceId);
+      if (set) {
+        set.delete(done);
+        if (set.size === 0) drainWaitersByInstance.delete(instanceId);
+      }
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    let set = drainWaitersByInstance.get(instanceId);
+    if (!set) {
+      set = new Set();
+      drainWaitersByInstance.set(instanceId, set);
+    }
+    set.add(done);
+  });
+}
+
+function resolveRequestId(
+  headerReqId?: string | null,
+  headerIdem?: string | null,
+  bodyReqId?: string | null
+): string {
+  const candidate = (bodyReqId || headerReqId || headerIdem || '').trim();
+  if (candidate) return candidate.slice(0, 128);
+  return `req_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+}
+
+async function retireSandboxInstanceSafely(
+  db: D1Database,
+  env: Env,
+  origin: string,
+  opts: {
+    projectId: string;
+    environment: 'preview' | 'published';
+    instanceId: string | null | undefined;
+    reason: string;
+    drainMs?: number;
+  }
+): Promise<void> {
+  const instanceId = opts.instanceId?.trim();
+  if (!instanceId) return;
+  // Never touch an instance that is currently serving any active environment
+  if (await isInstanceActiveInAnyEnv(db, instanceId)) return;
+  await waitForInstanceDrain(instanceId, opts.drainMs ?? 3_000);
+  // Re-check after drain in case another request reused/bound it
+  if (await isInstanceActiveInAnyEnv(db, instanceId)) return;
+  await revokeSandboxDataTokens(db, instanceId).catch(() => {});
+  const destroyed = await destroyProjectSandbox(env, origin, instanceId);
+  if (!destroyed.ok) {
+    await enqueueSandboxCleanup(db, {
+      projectId: opts.projectId,
+      environment: opts.environment,
+      instanceId,
+      reason: opts.reason,
+      lastError: destroyed.error || 'destroy failed',
+    }).catch(() => {});
+  }
+}
+
+async function drainPendingSandboxCleanups(
+  db: D1Database,
+  env: Env,
+  origin: string
+): Promise<void> {
+  const due = await listDueSandboxCleanups(db, 5).catch(() => []);
+  for (const item of due) {
+    if (await isInstanceActiveInAnyEnv(db, item.instance_id)) {
+      await markSandboxCleanupDone(db, item.id).catch(() => {});
+      continue;
+    }
+    await waitForInstanceDrain(item.instance_id, 1_500);
+    if (await isInstanceActiveInAnyEnv(db, item.instance_id)) {
+      await markSandboxCleanupDone(db, item.id).catch(() => {});
+      continue;
+    }
+    await revokeSandboxDataTokens(db, item.instance_id).catch(() => {});
+    const res = await destroyProjectSandbox(env, origin, item.instance_id);
+    if (res.ok) {
+      await markSandboxCleanupDone(db, item.id).catch(() => {});
+    } else {
+      await recordSandboxCleanupFailure(
+        db,
+        item.id,
+        res.error || 'retry destroy failed'
+      ).catch(() => {});
+    }
+  }
+}
 
 interface ActiveRunRow {
   project_id: string;
@@ -92,7 +231,8 @@ interface ActiveRunRow {
 }
 
 async function ensureSandboxTokenTable(db: D1Database): Promise<void> {
-  if (sandboxTokenTableReady) return;
+  if (initializedTokenDbs.has(db as unknown as object)) return;
+  await ensureAtomicCommitTables(db);
   await db
     .prepare(
       `CREATE TABLE IF NOT EXISTS sandbox_data_tokens (
@@ -124,7 +264,7 @@ async function ensureSandboxTokenTable(db: D1Database): Promise<void> {
       )`
     )
     .run();
-  sandboxTokenTableReady = true;
+  initializedTokenDbs.add(db as unknown as object);
 }
 
 async function getActiveRunRecord(
@@ -147,59 +287,6 @@ async function resolveLiveInstanceId(
   const row = await getActiveRunRecord(db, projectId, environment);
   if (row?.instance_id) return row.instance_id;
   return environment === 'published' ? `${projectId}__published` : projectId;
-}
-
-async function switchActiveRunAtomically(
-  db: D1Database,
-  opts: {
-    projectId: string;
-    environment: 'preview' | 'published';
-    expectedRevision: number | null;
-    versionId: string;
-    runId: string;
-    instanceId: string;
-  }
-): Promise<{ ok: true; revision: number } | { ok: false; conflict: true }> {
-  await ensureSandboxTokenTable(db);
-  const now = new Date().toISOString();
-  if (opts.expectedRevision === null) {
-    try {
-      await db
-        .prepare(
-          `INSERT INTO project_active_runs (project_id, environment, version_id, run_id, instance_id, revision, updated_at)
-           VALUES (?, ?, ?, ?, ?, 1, ?)`
-        )
-        .bind(opts.projectId, opts.environment, opts.versionId, opts.runId, opts.instanceId, now)
-        .run();
-      return { ok: true, revision: 1 };
-    } catch {
-      return { ok: false, conflict: true };
-    }
-  }
-
-  const nextRev = opts.expectedRevision + 1;
-  const upd = await db
-    .prepare(
-      `UPDATE project_active_runs
-       SET version_id = ?, run_id = ?, instance_id = ?, revision = ?, updated_at = ?
-       WHERE project_id = ? AND environment = ? AND revision = ?`
-    )
-    .bind(
-      opts.versionId,
-      opts.runId,
-      opts.instanceId,
-      nextRev,
-      now,
-      opts.projectId,
-      opts.environment,
-      opts.expectedRevision
-    )
-    .run();
-
-  if (!upd.meta || upd.meta.changes === 0) {
-    return { ok: false, conflict: true };
-  }
-  return { ok: true, revision: nextRev };
 }
 
 async function sha256Hex(input: string): Promise<string> {
@@ -1191,7 +1278,7 @@ app.post('/api/projects/:id/runs', async (c) => {
     c.executionCtx.waitUntil(
       (async () => {
         try {
-          if (buildRun.resultVersionId) {
+          if (buildRun.status === 'completed' && buildRun.resultVersionId) {
             const [uProj, cVer] = await Promise.all([
               c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>(),
               c.env.DB.prepare('SELECT * FROM versions WHERE id = ?')
@@ -1219,6 +1306,18 @@ app.post('/api/projects/:id/runs', async (c) => {
                 )
               );
             }
+          } else if (buildRun.status === 'draft_saved') {
+            await writer.write(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  type: 'draft_saved',
+                  runId: buildRun.id,
+                  reason: buildRun.errorMessage || '该请求上次校验或启动未通过，已保留草稿与原生效版本',
+                  draftFiles: buildRun.draftFiles || {},
+                  diagnostics: buildRun.diagnostics || [],
+                } satisfies StreamEvent)}\n\n`
+              )
+            );
           } else if (buildRun.status === 'no_change') {
             await writer.write(
               encoder.encode(
@@ -1255,6 +1354,7 @@ app.post('/api/projects/:id/runs', async (c) => {
   }
 
   const abortController = new AbortController();
+  const requestOrigin = new URL(c.req.url).origin;
   activeRunControllers.set(projectId, abortController);
 
   let sseClosed = false;
@@ -1523,38 +1623,164 @@ app.post('/api/projects/:id/runs', async (c) => {
             const nextTagline = activePlan.tagline || projectRow.tagline;
             const raceId = `race_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
 
-            const committedA = await commitVersionAtomically(c.env.DB, {
+            // Save slot A as draft first, verify formal preview if sandbox is required, then commit atomically
+            const draftA = await commitVersionAtomically(c.env.DB, {
               projectId,
               expectedBaseVersionId: buildRun.baseVersionId,
-              label: `[方案 A] ${activePlan.versionLabel}`,
+              label: `[草稿·方案 A] ${activePlan.versionLabel}`,
               summary: resA.value.out.summary,
               blueprint: activePlan.blueprint,
               files: resA.value.out.files,
               dataScope: 'default',
-              isDraft: false,
+              isDraft: true,
               nextTitle,
               nextTagline,
               modelId: preferredModel,
-              switchActive: true,
+              switchActive: false,
               statusAfter: 'building',
             });
 
+            const prevLiveRunA = await getActiveRunRecord(c.env.DB, projectId, 'preview');
+            const needsSbxA = needsSandboxExecution(resA.value.out.files);
+            const nextRunIdA = buildRun.id;
+            const nextInstA = `${projectId}__run_${nextRunIdA.slice(-10)}`;
+
+            if (needsSbxA) {
+              const dataEnvA = await buildSandboxDataApiEnv(
+                c.env.DB,
+                c.env,
+                requestOrigin,
+                projectId,
+                'default',
+                nextInstA,
+                nextRunIdA
+              );
+              const liveSyncA = await syncAndVerifySandbox(c.env, requestOrigin, {
+                projectId: nextInstA,
+                logicalProjectId: projectId,
+                files: resA.value.out.files,
+                entryFile: detectBackendEntryFile(resA.value.out.files) || undefined,
+                versionId: draftA.versionId,
+                runId: nextRunIdA,
+                studioOrigin: requestOrigin,
+                ...dataEnvA,
+                rollbackOnFailure: false,
+              });
+              if (!liveSyncA.daemonAvailable || !liveSyncA.ok) {
+                const reason = !liveSyncA.daemonAvailable
+                  ? '沙箱管理服务离线，无法启动竞赛方案 A 正式预览，已保留草稿与原生效版本。'
+                  : `竞赛方案 A 正式预览启动失败（${liveSyncA.error || liveSyncA.stage}），已保留草稿与原生效版本。`;
+                await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
+                  projectId,
+                  environment: 'preview',
+                  instanceId: nextInstA,
+                  reason: 'race_live_preview_failed',
+                });
+                await c.env.DB.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?')
+                  .bind('ready', new Date().toISOString(), projectId)
+                  .run();
+                await updateBuildRun(c.env.DB, buildRun.id, {
+                  stage: 'failed',
+                  status: 'draft_saved',
+                  errorMessage: reason,
+                  resultVersionId: draftA.versionId,
+                  draftFiles: resA.value.out.files,
+                  diagnostics: [reason],
+                });
+                await sendEvent({
+                  type: 'draft_saved',
+                  runId: buildRun.id,
+                  reason,
+                  draftFiles: resA.value.out.files,
+                  diagnostics: [reason],
+                });
+                return;
+              }
+            }
+
+            // Save slot B without touching active_version_id
             const committedB = await commitVersionAtomically(c.env.DB, {
-              runId: buildRun.id,
               projectId,
-              expectedBaseVersionId: committedA.versionId,
+              expectedBaseVersionId: buildRun.baseVersionId,
               label: `[方案 B] ${activePlan.versionLabel}`,
               summary: resB.value.out.summary,
               blueprint: activePlan.blueprint,
               files: resB.value.out.files,
               dataScope: 'race_b',
-              isDraft: false,
+              isDraft: true,
               nextTitle,
               nextTagline,
               modelId: preferredModel,
               switchActive: false,
+              statusAfter: 'building',
+            });
+
+            const committedA = await commitVersionAtomically(c.env.DB, {
+              requestId: `race_commit_${buildRun.id}`,
+              runId: buildRun.id,
+              projectId,
+              environment: 'preview',
+              promoteDraftVersionId: draftA.versionId,
+              expectedBaseVersionId: buildRun.baseVersionId,
+              expectedRunRevision: prevLiveRunA ? prevLiveRunA.revision : null,
+              nextRun: needsSbxA ? { runId: nextRunIdA, instanceId: nextInstA } : null,
+              prevInstanceId: prevLiveRunA?.instance_id ?? null,
+              label: `[方案 A] ${activePlan.versionLabel}`,
+              summary: resA.value.out.summary,
+              nextTitle,
+              nextTagline,
+              modelId: preferredModel,
+              switchActive: true,
               statusAfter: 'ready',
             });
+
+            if (!committedA.committed) {
+              if (needsSbxA) {
+                await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
+                  projectId,
+                  environment: 'preview',
+                  instanceId: nextInstA,
+                  reason: 'race_commit_conflict',
+                });
+              }
+              const reason = '竞赛构建期间项目版本或运行状态已变更，已保存草稿并保留当前生效版本。';
+              await c.env.DB.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?')
+                .bind('ready', new Date().toISOString(), projectId)
+                .run();
+              await updateBuildRun(c.env.DB, buildRun.id, {
+                stage: 'failed',
+                status: 'draft_saved',
+                errorMessage: reason,
+                resultVersionId: draftA.versionId,
+                draftFiles: resA.value.out.files,
+                diagnostics: [reason],
+              });
+              await sendEvent({
+                type: 'draft_saved',
+                runId: buildRun.id,
+                reason,
+                draftFiles: resA.value.out.files,
+                diagnostics: [reason],
+              });
+              return;
+            }
+
+            if (
+              !committedA.deduplicated &&
+              prevLiveRunA?.instance_id &&
+              prevLiveRunA.instance_id !== committedA.targetInstanceId
+            ) {
+              await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
+                projectId,
+                environment: 'preview',
+                instanceId: prevLiveRunA.instance_id,
+                reason: 'race_superseded',
+              });
+            }
+
+            await c.env.DB.prepare('UPDATE versions SET is_draft = 0 WHERE id = ? AND project_id = ?')
+              .bind(committedB.versionId, projectId)
+              .run();
 
             const verIdA = committedA.versionId;
             const verIdB = committedB.versionId;
@@ -1626,20 +1852,158 @@ app.post('/api/projects/:id/runs', async (c) => {
           if (!survivor) {
             throw new Error('竞赛模式两个候选节点均未返回有效代码');
           }
-          const committedSurvivor = await commitVersionAtomically(c.env.DB, {
-            runId: buildRun.id,
+          if (!survivor.passedVerification) {
+            const draftSurvivor = await commitVersionAtomically(c.env.DB, {
+              runId: buildRun.id,
+              projectId,
+              expectedBaseVersionId: buildRun.baseVersionId,
+              label: `[草稿] ${activePlan.versionLabel}`,
+              summary: survivor.summary,
+              blueprint: activePlan.blueprint,
+              files: survivor.files,
+              dataScope: 'default',
+              isDraft: true,
+              modelId: preferredModel,
+              switchActive: false,
+              statusAfter: 'ready',
+            });
+            await sendEvent({
+              type: 'draft_saved',
+              runId: buildRun.id,
+              reason: survivor.blockingErrors[0] || '竞赛候选未通过阻断校验，已存为草稿。',
+              draftFiles: survivor.files,
+              diagnostics: survivor.blockingErrors,
+            });
+            void draftSurvivor;
+            return;
+          }
+          const prevSurvRun = await getActiveRunRecord(c.env.DB, projectId, 'preview');
+          const needsSbxSurv = needsSandboxExecution(survivor.files);
+          const survDraft = await commitVersionAtomically(c.env.DB, {
             projectId,
             expectedBaseVersionId: buildRun.baseVersionId,
-            label: activePlan.versionLabel,
+            label: `[草稿] ${activePlan.versionLabel}`,
             summary: survivor.summary,
             blueprint: activePlan.blueprint,
             files: survivor.files,
             dataScope: 'default',
-            isDraft: !survivor.passedVerification,
+            isDraft: true,
             modelId: preferredModel,
-            switchActive: survivor.passedVerification,
+            switchActive: false,
+            statusAfter: 'building',
+          });
+          const survRunId = buildRun.id;
+          const survInstId = `${projectId}__run_${survRunId.slice(-10)}`;
+          if (needsSbxSurv) {
+            const survDataEnv = await buildSandboxDataApiEnv(
+              c.env.DB,
+              c.env,
+              requestOrigin,
+              projectId,
+              'default',
+              survInstId,
+              survRunId
+            );
+            const survSync = await syncAndVerifySandbox(c.env, requestOrigin, {
+              projectId: survInstId,
+              logicalProjectId: projectId,
+              files: survivor.files,
+              entryFile: detectBackendEntryFile(survivor.files) || undefined,
+              versionId: survDraft.versionId,
+              runId: survRunId,
+              studioOrigin: requestOrigin,
+              ...survDataEnv,
+              rollbackOnFailure: false,
+            });
+            if (!survSync.daemonAvailable || !survSync.ok) {
+              const reason = !survSync.daemonAvailable
+                ? '沙箱管理服务离线，无法启动正式预览，已保留草稿与原生效版本。'
+                : `正式预览启动失败（${survSync.error || survSync.stage}），已保留草稿与原生效版本。`;
+              await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
+                projectId,
+                environment: 'preview',
+                instanceId: survInstId,
+                reason: 'race_survivor_preview_failed',
+              });
+              await c.env.DB.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?')
+                .bind('ready', new Date().toISOString(), projectId)
+                .run();
+              await updateBuildRun(c.env.DB, buildRun.id, {
+                stage: 'failed',
+                status: 'draft_saved',
+                errorMessage: reason,
+                resultVersionId: survDraft.versionId,
+                draftFiles: survivor.files,
+                diagnostics: [reason],
+              });
+              await sendEvent({
+                type: 'draft_saved',
+                runId: buildRun.id,
+                reason,
+                draftFiles: survivor.files,
+                diagnostics: [reason],
+              });
+              return;
+            }
+          }
+          const committedSurvivor = await commitVersionAtomically(c.env.DB, {
+            requestId: `race_surv_${buildRun.id}`,
+            runId: buildRun.id,
+            projectId,
+            environment: 'preview',
+            promoteDraftVersionId: survDraft.versionId,
+            expectedBaseVersionId: buildRun.baseVersionId,
+            expectedRunRevision: prevSurvRun ? prevSurvRun.revision : null,
+            nextRun: needsSbxSurv ? { runId: survRunId, instanceId: survInstId } : null,
+            prevInstanceId: prevSurvRun?.instance_id ?? null,
+            label: activePlan.versionLabel,
+            summary: survivor.summary,
+            modelId: preferredModel,
+            switchActive: true,
             statusAfter: 'ready',
           });
+          if (!committedSurvivor.committed) {
+            if (needsSbxSurv) {
+              await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
+                projectId,
+                environment: 'preview',
+                instanceId: survInstId,
+                reason: 'race_survivor_conflict',
+              });
+            }
+            const reason = '并发切换冲突，已保留草稿与当前生效版本。';
+            await c.env.DB.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?')
+              .bind('ready', new Date().toISOString(), projectId)
+              .run();
+            await updateBuildRun(c.env.DB, buildRun.id, {
+              stage: 'failed',
+              status: 'draft_saved',
+              errorMessage: reason,
+              resultVersionId: survDraft.versionId,
+              draftFiles: survivor.files,
+              diagnostics: [reason],
+            });
+            await sendEvent({
+              type: 'draft_saved',
+              runId: buildRun.id,
+              reason,
+              draftFiles: survivor.files,
+              diagnostics: [reason],
+            });
+            return;
+          }
+          if (
+            !committedSurvivor.deduplicated &&
+            prevSurvRun?.instance_id &&
+            prevSurvRun.instance_id !== committedSurvivor.targetInstanceId
+          ) {
+            await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
+              projectId,
+              environment: 'preview',
+              instanceId: prevSurvRun.instance_id,
+              reason: 'race_survivor_superseded',
+            });
+          }
           const versionId = committedSurvivor.versionId;
           const nextVerNum = committedSurvivor.versionNum;
           const versionFullLabel = committedSurvivor.label;
@@ -1689,7 +2053,6 @@ app.post('/api/projects/:id/runs', async (c) => {
           },
         });
 
-        const requestOrigin = new URL(c.req.url).origin;
         const eng = await runAlexEngineer({
           env: c.env,
           prompt,
@@ -1964,35 +2327,33 @@ app.post('/api/projects/:id/runs', async (c) => {
           return;
         }
 
-        // Atomic Version Commit (T2 + T3: version row + project active switch + build_runs completed in one D1 batch)
+        // P0-1: Boot & verify formal preview BEFORE marking ready or committing active_version_id!
         const nextTitle = !isIteration ? activePlan.projectTitle : projectRow.title;
         const nextTagline = activePlan.tagline || projectRow.tagline;
-        const committed = await commitVersionAtomically(c.env.DB, {
-          runId: buildRun.id,
+        const needsSbx = needsSandboxExecution(eng.files);
+        const prevLiveRun = await getActiveRunRecord(c.env.DB, projectId, 'preview');
+        const nextRunId = buildRun.id;
+        const nextInstanceId = `${projectId}__run_${nextRunId.slice(-10)}`;
+
+        // Save candidate as draft first so failure preserves draft files & logs without switching active version
+        const candidateDraft = await commitVersionAtomically(c.env.DB, {
           projectId,
           expectedBaseVersionId: buildRun.baseVersionId,
-          label: activePlan.versionLabel,
+          label: `[草稿] ${activePlan.versionLabel}`,
           summary: eng.summary,
           blueprint: activePlan.blueprint,
           files: eng.files,
           dataScope: 'default',
-          isDraft: false,
+          isDraft: true,
           nextTitle,
           nextTagline,
           modelId: preferredModel,
-          switchActive: true,
-          statusAfter: 'ready',
+          switchActive: false,
+          statusAfter: 'building',
         });
 
-        const versionId = committed.versionId;
-        const nextVerNum = committed.versionNum;
-        const versionFullLabel = committed.label;
-
-        if (needsSandboxExecution(eng.files)) {
+        if (needsSbx) {
           const committedBackendEntry = detectBackendEntryFile(eng.files);
-          const prevLiveRun = await getActiveRunRecord(c.env.DB, projectId, 'preview');
-          const nextRunId = buildRun.id;
-          const nextInstanceId = `${projectId}__run_${nextRunId.slice(-10)}`;
           const dataEnv = await buildSandboxDataApiEnv(
             c.env.DB,
             c.env,
@@ -2007,27 +2368,169 @@ app.post('/api/projects/:id/runs', async (c) => {
             logicalProjectId: projectId,
             files: eng.files,
             entryFile: committedBackendEntry || undefined,
-            versionId,
+            versionId: candidateDraft.versionId,
             runId: nextRunId,
             studioOrigin: requestOrigin,
             ...dataEnv,
             rollbackOnFailure: false,
-          }).catch(() => null);
-          if (liveSync?.ok) {
-            await switchActiveRunAtomically(c.env.DB, {
+          });
+          if (!liveSync.daemonAvailable || !liveSync.ok) {
+            const reason = !liveSync.daemonAvailable
+              ? '沙箱管理服务离线，无法启动正式预览，已保留草稿与原生效版本。'
+              : `正式预览实例启动失败（${liveSync.error || liveSync.stage}），已保留草稿与原生效版本。`;
+            await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
               projectId,
               environment: 'preview',
-              expectedRevision: prevLiveRun ? prevLiveRun.revision : null,
-              versionId,
-              runId: nextRunId,
               instanceId: nextInstanceId,
+              reason: 'ai_live_preview_failed',
             });
-            if (prevLiveRun?.instance_id && prevLiveRun.instance_id !== nextInstanceId) {
-              await revokeSandboxDataTokens(c.env.DB, prevLiveRun.instance_id);
-              await destroyProjectSandbox(c.env, requestOrigin, prevLiveRun.instance_id);
-            }
+            await c.env.DB.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?')
+              .bind('ready', new Date().toISOString(), projectId)
+              .run();
+            const diagList = [
+              reason,
+              ...(Array.isArray(liveSync.diagnostics)
+                ? liveSync.diagnostics.map((d) =>
+                    typeof d === 'string' ? d : JSON.stringify(d)
+                  )
+                : []),
+            ];
+            await updateBuildRun(c.env.DB, buildRun.id, {
+              stage: 'failed',
+              status: 'draft_saved',
+              errorMessage: reason,
+              resultVersionId: candidateDraft.versionId,
+              draftFiles: eng.files,
+              diagnostics: diagList,
+            });
+            const failMsg = await insertMessage(c.env.DB, {
+              projectId,
+              seq: seq++,
+              role: 'agent',
+              agentId: 'alex',
+              content: `${reason} 下一轮修改将继续基于当前生效版本进行。`,
+              meta: {
+                teamMode,
+                toolCards: eng.toolCards,
+                modelUsed: eng.modelUsed,
+                durationMs: Date.now() - startedAt,
+              },
+            });
+            await sendEvent({ type: 'message_committed', message: failMsg });
+            await sendEvent({
+              type: 'draft_saved',
+              runId: buildRun.id,
+              reason,
+              draftFiles: eng.files,
+              diagnostics: diagList,
+            });
+            return;
           }
         }
+
+        // Single atomic D1 batch: promote draft + switch active_version_id + update/unbind preview run + mark build_run completed
+        let committed;
+        try {
+          committed = await commitVersionAtomically(c.env.DB, {
+            requestId: `build_commit_${buildRun.id}`,
+            runId: buildRun.id,
+            projectId,
+            environment: 'preview',
+            promoteDraftVersionId: candidateDraft.versionId,
+            expectedBaseVersionId: buildRun.baseVersionId,
+            expectedRunRevision: prevLiveRun ? prevLiveRun.revision : null,
+            nextRun: needsSbx
+              ? { runId: nextRunId, instanceId: nextInstanceId }
+              : null,
+            prevInstanceId: prevLiveRun?.instance_id ?? null,
+            label: activePlan.versionLabel,
+            summary: eng.summary,
+            nextTitle,
+            nextTagline,
+            modelId: preferredModel,
+            switchActive: true,
+            statusAfter: 'ready',
+          });
+        } catch (commitErr) {
+          const verified = await getVersionSwitchCommitByRequestId(
+            c.env.DB,
+            projectId,
+            `build_commit_${buildRun.id}`
+          ).catch(() => null);
+          if (!verified && needsSbx) {
+            await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
+              projectId,
+              environment: 'preview',
+              instanceId: nextInstanceId,
+              reason: 'ai_commit_error',
+            });
+          }
+          throw commitErr;
+        }
+
+        if (!committed.committed) {
+          if (needsSbx) {
+            await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
+              projectId,
+              environment: 'preview',
+              instanceId: nextInstanceId,
+              reason: 'ai_commit_conflict',
+            });
+          }
+          const reason =
+            '检测到并发版本或运行实例变更，本次修改已保留为草稿，未覆盖当前生效版本。';
+          await c.env.DB.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?')
+            .bind('ready', new Date().toISOString(), projectId)
+            .run();
+          await updateBuildRun(c.env.DB, buildRun.id, {
+            stage: 'failed',
+            status: 'draft_saved',
+            errorMessage: reason,
+            resultVersionId: candidateDraft.versionId,
+            draftFiles: eng.files,
+            diagnostics: [reason],
+          });
+          const conflictMsg = await insertMessage(c.env.DB, {
+            projectId,
+            seq: seq++,
+            role: 'agent',
+            agentId: 'alex',
+            content: reason,
+            meta: {
+              teamMode,
+              toolCards: eng.toolCards,
+              modelUsed: eng.modelUsed,
+              durationMs: Date.now() - startedAt,
+            },
+          });
+          await sendEvent({ type: 'message_committed', message: conflictMsg });
+          await sendEvent({
+            type: 'draft_saved',
+            runId: buildRun.id,
+            reason,
+            draftFiles: eng.files,
+            diagnostics: [reason],
+          });
+          return;
+        }
+
+        if (
+          !committed.deduplicated &&
+          prevLiveRun?.instance_id &&
+          prevLiveRun.instance_id !== committed.targetInstanceId
+        ) {
+          await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
+            projectId,
+            environment: 'preview',
+            instanceId: prevLiveRun.instance_id,
+            reason: 'ai_build_superseded',
+          });
+        }
+        void drainPendingSandboxCleanups(c.env.DB, c.env, requestOrigin);
+
+        const versionId = committed.versionId;
+        const nextVerNum = committed.versionNum;
+        const versionFullLabel = committed.label;
 
         const alexMsg = await insertMessage(c.env.DB, {
           projectId,
@@ -2087,7 +2590,7 @@ app.post('/api/projects/:id/runs', async (c) => {
               files: safeFiles,
               dataScope: 'default',
               isDraft: true,
-              switchActive: !existingVersion,
+              switchActive: false,
               statusAfter: 'ready',
             });
             await updateBuildRun(c.env.DB, buildRun.id, {
@@ -2175,6 +2678,7 @@ app.post('/api/projects/:id/race-adopt', async (c) => {
     winnerSlot: 'A' | 'B';
     versionId: string;
     workspaceId?: string;
+    requestId?: string;
   }>();
 
   const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
@@ -2193,11 +2697,79 @@ app.post('/api/projects/:id/race-adopt', async (c) => {
     .first<VersionRow>();
   if (!verRow) return c.json({ error: '候选版本不存在' }, 404);
 
-  const now = new Date().toISOString();
-  await c.env.DB.prepare('UPDATE projects SET active_version_id = ?, updated_at = ? WHERE id = ?')
-    .bind(body.versionId, now, projectId)
-    .run();
+  const requestId = resolveRequestId(
+    c.req.header('x-request-id'),
+    c.req.header('idempotency-key'),
+    body.requestId
+  );
+  const existingCommit = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId);
+  if (existingCommit) {
+    const [uProj, uVer, uMsg] = await Promise.all([
+      c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>(),
+      c.env.DB.prepare('SELECT * FROM versions WHERE id = ? AND project_id = ?').bind(existingCommit.target_version_id, projectId).first<VersionRow>(),
+      body.messageId
+        ? c.env.DB.prepare('SELECT * FROM messages WHERE id = ? AND project_id = ?').bind(body.messageId, projectId).first<MessageRow>()
+        : Promise.resolve(null),
+    ]);
+    return c.json({
+      ok: true,
+      deduplicated: true,
+      project: mapProject(uProj!),
+      version: mapVersion(uVer || verRow),
+      message: uMsg ? mapMessage(uMsg) : null,
+    });
+  }
 
+  const adoptedVer = mapVersion(verRow);
+  const needsSandbox = needsSandboxExecution(adoptedVer.files);
+  const prevRun = await getActiveRunRecord(c.env.DB, projectId, 'preview');
+  const reqOrigin = new URL(c.req.url).origin;
+  const nextRunId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  const nextInstanceId = `${projectId}__run_${nextRunId}`;
+
+  if (needsSandbox) {
+    const dataEnv = await buildSandboxDataApiEnv(
+      c.env.DB,
+      c.env,
+      reqOrigin,
+      projectId,
+      'default',
+      nextInstanceId,
+      nextRunId
+    );
+    const syncRes = await syncAndVerifySandbox(c.env, reqOrigin, {
+      projectId: nextInstanceId,
+      logicalProjectId: projectId,
+      files: adoptedVer.files,
+      entryFile: detectBackendEntryFile(adoptedVer.files) || undefined,
+      versionId: adoptedVer.id,
+      runId: nextRunId,
+      studioOrigin: reqOrigin,
+      ...dataEnv,
+      rollbackOnFailure: false,
+    });
+    if (!syncRes.daemonAvailable) {
+      await revokeSandboxDataTokens(c.env.DB, nextInstanceId);
+      return c.json(
+        { error: '沙箱管理服务离线，无法切换竞赛胜出方案，已保留当前生效版本', stage: 'offline' },
+        503
+      );
+    }
+    if (!syncRes.ok) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, reqOrigin, {
+        projectId,
+        environment: 'preview',
+        instanceId: nextInstanceId,
+        reason: 'race_adopt_boot_failed',
+      });
+      return c.json(
+        { error: syncRes.error || '竞赛胜出方案沙箱启动失败，已保留当前生效版本', stage: syncRes.stage },
+        422
+      );
+    }
+  }
+
+  let raceAdoptMessage: { messageId: string; metaJson: string } | undefined;
   if (body.messageId) {
     const msgRow = await c.env.DB.prepare('SELECT * FROM messages WHERE id = ? AND project_id = ?')
       .bind(body.messageId, projectId)
@@ -2211,11 +2783,67 @@ app.post('/api/projects/:id/race-adopt', async (c) => {
       meta.versionId = body.versionId;
       meta.versionNum = verRow.version_num;
       meta.versionLabel = verRow.label;
-      await c.env.DB.prepare('UPDATE messages SET meta_json = ? WHERE id = ?')
-        .bind(JSON.stringify(meta), body.messageId)
-        .run();
+      raceAdoptMessage = { messageId: body.messageId, metaJson: JSON.stringify(meta) };
     }
   }
+
+  let committed;
+  try {
+    committed = await commitVersionAtomically(c.env.DB, {
+      requestId,
+      projectId,
+      environment: 'preview',
+      existingVersionId: adoptedVer.id,
+      expectedBaseVersionId: projectRow.active_version_id,
+      expectedRunRevision: prevRun ? prevRun.revision : null,
+      nextRun: needsSandbox ? { runId: nextRunId, instanceId: nextInstanceId } : null,
+      prevInstanceId: prevRun?.instance_id ?? null,
+      switchActive: true,
+      raceAdoptMessage,
+    });
+  } catch (err) {
+    const verified = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId).catch(() => null);
+    if (!verified && needsSandbox) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, reqOrigin, {
+        projectId,
+        environment: 'preview',
+        instanceId: nextInstanceId,
+        reason: 'race_adopt_commit_error',
+      });
+    }
+    throw err;
+  }
+
+  if (!committed.committed) {
+    if (needsSandbox) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, reqOrigin, {
+        projectId,
+        environment: 'preview',
+        instanceId: nextInstanceId,
+        reason: 'race_adopt_conflict',
+      });
+    }
+    return c.json({ error: '检测到并发版本或运行切换冲突，已保留当前生效版本' }, 409);
+  }
+
+  if (committed.deduplicated) {
+    if (needsSandbox && nextInstanceId !== committed.targetInstanceId) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, reqOrigin, {
+        projectId,
+        environment: 'preview',
+        instanceId: nextInstanceId,
+        reason: 'race_adopt_duplicate_candidate',
+      });
+    }
+  } else if (prevRun?.instance_id && prevRun.instance_id !== committed.targetInstanceId) {
+    await retireSandboxInstanceSafely(c.env.DB, c.env, reqOrigin, {
+      projectId,
+      environment: 'preview',
+      instanceId: prevRun.instance_id,
+      reason: 'race_adopt_superseded',
+    });
+  }
+  void drainPendingSandboxCleanups(c.env.DB, c.env, reqOrigin);
 
   const [updatedProj, updatedMsg] = await Promise.all([
     c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>(),
@@ -2227,7 +2855,7 @@ app.post('/api/projects/:id/race-adopt', async (c) => {
   return c.json({
     ok: true,
     project: mapProject(updatedProj!),
-    version: mapVersion(verRow),
+    version: adoptedVer,
     message: updatedMsg ? mapMessage(updatedMsg) : null,
   });
 });
@@ -2240,6 +2868,7 @@ app.post('/api/projects/:id/versions', async (c) => {
     label?: string;
     workspaceId?: string;
     expectedBaseVersionId?: string | null;
+    requestId?: string;
   }>();
 
   const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
@@ -2252,6 +2881,25 @@ app.post('/api/projects/:id/versions', async (c) => {
   if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
     return c.json({ error: '无权修改其他工作区的项目' }, 403);
   }
+
+  const requestId = resolveRequestId(
+    c.req.header('x-request-id'),
+    c.req.header('idempotency-key'),
+    body.requestId
+  );
+  const existingCommit = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId);
+  if (existingCommit) {
+    const [verRow, updatedProj] = await Promise.all([
+      c.env.DB.prepare('SELECT * FROM versions WHERE id = ? AND project_id = ?').bind(existingCommit.target_version_id, projectId).first<VersionRow>(),
+      c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>(),
+    ]);
+    return c.json({
+      version: mapVersion(verRow!),
+      project: mapProject(updatedProj!),
+      deduplicated: true,
+    });
+  }
+
   if (
     body.expectedBaseVersionId !== undefined &&
     body.expectedBaseVersionId !== projectRow.active_version_id
@@ -2264,6 +2912,11 @@ app.post('/api/projects/:id/versions', async (c) => {
       409
     );
   }
+
+  const expectedBase =
+    body.expectedBaseVersionId !== undefined
+      ? body.expectedBaseVersionId
+      : projectRow.active_version_id;
 
   const prevVerRow = projectRow.active_version_id
     ? await c.env.DB.prepare('SELECT * FROM versions WHERE id = ?').bind(projectRow.active_version_id).first<VersionRow>()
@@ -2286,9 +2939,9 @@ app.post('/api/projects/:id/versions', async (c) => {
 
   const backendEntry = detectBackendEntryFile(body.files);
   const needsSandbox = parsedRuntime.needsSandboxExecution;
-  const prevActiveRun = needsSandbox
-    ? await getActiveRunRecord(c.env.DB, projectId, 'preview')
-    : null;
+  // Always capture previous preview run so sandbox -> built-in transitions unbind cleanly too
+  const prevActiveRun = await getActiveRunRecord(c.env.DB, projectId, 'preview');
+  const nextVersionId = `ver_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
   const nextRunId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
   const nextInstanceId = `${projectId}__run_${nextRunId}`;
   const customTtlMs = parseOptionalTestTokenTtlMs(
@@ -2298,8 +2951,7 @@ app.post('/api/projects/:id/versions', async (c) => {
 
   let sandboxSync = null;
   if (needsSandbox) {
-    // Boot & verify the candidate in a brand-new physical instance!
-    // Live V1's directory, process, gateway, and D1 token are NEVER touched until commit succeeds!
+    // Boot & verify the candidate in a brand-new physical instance BEFORE any DB commit!
     const nextDataEnv = await buildSandboxDataApiEnv(
       c.env.DB,
       c.env,
@@ -2315,14 +2967,30 @@ app.post('/api/projects/:id/versions', async (c) => {
       logicalProjectId: projectId,
       files: body.files,
       entryFile: backendEntry || undefined,
+      versionId: nextVersionId,
       runId: nextRunId,
       studioOrigin: requestOrigin,
       ...nextDataEnv,
       rollbackOnFailure: false,
     });
-    if (syncRes.daemonAvailable && !syncRes.ok) {
+    if (!syncRes.daemonAvailable) {
       await revokeSandboxDataTokens(c.env.DB, nextInstanceId);
-      await destroyProjectSandbox(c.env, requestOrigin, nextInstanceId);
+      return c.json(
+        {
+          error: syncRes.error || '沙箱管理服务离线，无法保存并启动后端版本，已保留原运行版本',
+          stage: 'offline',
+          rolledBack: Boolean(prevActiveRun),
+        },
+        503
+      );
+    }
+    if (!syncRes.ok) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
+        projectId,
+        environment: 'preview',
+        instanceId: nextInstanceId,
+        reason: 'manual_save_boot_failed',
+      });
       return c.json(
         {
           error: syncRes.error || '独立沙箱构建或启动失败，已保留原运行版本',
@@ -2336,74 +3004,90 @@ app.post('/api/projects/:id/versions', async (c) => {
     sandboxSync = syncRes;
   }
 
-  // Re-check optimistic concurrency right before committing so two simultaneous saves never clobber each other!
-  const latestProjBeforeCommit = await c.env.DB.prepare('SELECT active_version_id FROM projects WHERE id = ?')
-    .bind(projectId)
-    .first<{ active_version_id: string | null }>();
-  if (
-    body.expectedBaseVersionId !== undefined &&
-    latestProjBeforeCommit?.active_version_id !== body.expectedBaseVersionId
-  ) {
-    if (needsSandbox) {
-      await revokeSandboxDataTokens(c.env.DB, nextInstanceId);
-      await destroyProjectSandbox(c.env, requestOrigin, nextInstanceId);
+  let committed;
+  try {
+    committed = await commitVersionAtomically(c.env.DB, {
+      requestId,
+      projectId,
+      environment: 'preview',
+      expectedBaseVersionId: expectedBase,
+      expectedRunRevision: prevActiveRun ? prevActiveRun.revision : null,
+      nextRun: needsSandbox ? { runId: nextRunId, instanceId: nextInstanceId } : null,
+      prevInstanceId: prevActiveRun?.instance_id ?? null,
+      preallocatedVersionId: nextVersionId,
+      label: body.label || '代码编辑器手动保存',
+      summary: '通过内置多文件源码编辑器手动微调并保存快照。',
+      blueprint: prevVer?.blueprint || {
+        productGoal: projectRow.tagline || projectRow.title,
+        targetAudience: 'Web 用户',
+        coreFeatures: ['核心交互'],
+        interactionNotes: ['状态持久化'],
+        cloudCollections: [],
+        filePlan: [],
+        designDirection: '现代简洁',
+      },
+      files: body.files,
+      dataScope: prevVer?.dataScope || 'default',
+      isDraft: false,
+      switchActive: true,
+      statusAfter: 'ready',
+    });
+  } catch (err) {
+    const verified = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId).catch(() => null);
+    if (!verified && needsSandbox) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
+        projectId,
+        environment: 'preview',
+        instanceId: nextInstanceId,
+        reason: 'manual_save_commit_error',
+      });
     }
+    throw err;
+  }
+
+  if (!committed.committed) {
+    if (needsSandbox) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
+        projectId,
+        environment: 'preview',
+        instanceId: nextInstanceId,
+        reason: 'manual_save_conflict',
+      });
+    }
+    const latestProj = await c.env.DB.prepare('SELECT active_version_id FROM projects WHERE id = ?')
+      .bind(projectId)
+      .first<{ active_version_id: string | null }>();
     return c.json(
       {
-        error: '检测到并发版本变更：另一笔保存已先提交，已回收本次候选并保留获胜版本',
-        currentActiveVersionId: latestProjBeforeCommit?.active_version_id ?? null,
+        error: '检测到并发版本或运行切换冲突：已回收本次候选并保留当前生效版本',
+        currentActiveVersionId: latestProj?.active_version_id ?? null,
       },
       409
     );
   }
 
-  const committed = await commitVersionAtomically(c.env.DB, {
-    projectId,
-    expectedBaseVersionId: projectRow.active_version_id,
-    label: body.label || '代码编辑器手动保存',
-    summary: '通过内置多文件源码编辑器手动微调并保存快照。',
-    blueprint: prevVer?.blueprint || {
-      productGoal: projectRow.tagline || projectRow.title,
-      targetAudience: 'Web 用户',
-      coreFeatures: ['核心交互'],
-      interactionNotes: ['状态持久化'],
-      cloudCollections: [],
-      filePlan: [],
-      designDirection: '现代简洁',
-    },
-    files: body.files,
-    dataScope: prevVer?.dataScope || 'default',
-    isDraft: false,
-    switchActive: true,
-    statusAfter: 'ready',
-  });
-
-  if (needsSandbox && sandboxSync?.daemonAvailable && sandboxSync.ok) {
-    const switched = await switchActiveRunAtomically(c.env.DB, {
+  if (committed.deduplicated) {
+    if (needsSandbox && nextInstanceId !== committed.targetInstanceId) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
+        projectId,
+        environment: 'preview',
+        instanceId: nextInstanceId,
+        reason: 'manual_save_duplicate_candidate',
+      });
+    }
+  } else if (
+    prevActiveRun?.instance_id &&
+    prevActiveRun.instance_id !== committed.targetInstanceId
+  ) {
+    // ONLY AFTER atomic commit succeeds: drain in-flight requests, revoke old tokens, stop old instance
+    await retireSandboxInstanceSafely(c.env.DB, c.env, requestOrigin, {
       projectId,
       environment: 'preview',
-      expectedRevision: prevActiveRun ? prevActiveRun.revision : null,
-      versionId: committed.versionId,
-      runId: nextRunId,
-      instanceId: nextInstanceId,
+      instanceId: prevActiveRun.instance_id,
+      reason: 'manual_save_superseded',
     });
-    if (!switched.ok) {
-      await revokeSandboxDataTokens(c.env.DB, nextInstanceId);
-      await destroyProjectSandbox(c.env, requestOrigin, nextInstanceId);
-      return c.json(
-        {
-          error: '检测到并发运行切换冲突，已回收本次候选并保留当前运行版本',
-        },
-        409
-      );
-    }
-
-    // ONLY AFTER commit succeeds: retire the previous live run and revoke its old token!
-    if (prevActiveRun?.instance_id && prevActiveRun.instance_id !== nextInstanceId) {
-      await revokeSandboxDataTokens(c.env.DB, prevActiveRun.instance_id);
-      await destroyProjectSandbox(c.env, requestOrigin, prevActiveRun.instance_id);
-    }
   }
+  void drainPendingSandboxCleanups(c.env.DB, c.env, requestOrigin);
 
   const [verRow, updatedProj] = await Promise.all([
     c.env.DB.prepare('SELECT * FROM versions WHERE id = ?').bind(committed.versionId).first<VersionRow>(),
@@ -2414,13 +3098,18 @@ app.post('/api/projects/:id/versions', async (c) => {
     version: mapVersion(verRow!),
     project: mapProject(updatedProj!),
     sandbox: sandboxSync,
+    deduplicated: committed.deduplicated || undefined,
   });
 });
 
-// Switch / Rollback Active Version
+// Switch / Rollback Active Version (references historical version without copying source; preserves business data & published version)
 app.post('/api/projects/:id/activate-version', async (c) => {
   const projectId = c.req.param('id');
-  const { versionId, workspaceId } = await c.req.json<{ versionId: string; workspaceId?: string }>();
+  const { versionId, workspaceId, requestId: bodyReqId } = await c.req.json<{
+    versionId: string;
+    workspaceId?: string;
+    requestId?: string;
+  }>();
   const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
   if (!projectRow) return c.json({ error: '项目不存在' }, 404);
   const reqWs = getRequestWorkspaceId(
@@ -2436,18 +3125,34 @@ app.post('/api/projects/:id/activate-version', async (c) => {
     .first<VersionRow>();
   if (!verRow) return c.json({ error: '版本不存在' }, 404);
 
-  const now = new Date().toISOString();
-  await c.env.DB.prepare('UPDATE projects SET active_version_id = ?, updated_at = ? WHERE id = ?')
-    .bind(versionId, now, projectId)
-    .run();
+  const requestId = resolveRequestId(
+    c.req.header('x-request-id'),
+    c.req.header('idempotency-key'),
+    bodyReqId
+  );
+  const existingCommit = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId);
+  if (existingCommit) {
+    const [uProj, uVer] = await Promise.all([
+      c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>(),
+      c.env.DB.prepare('SELECT * FROM versions WHERE id = ? AND project_id = ?').bind(existingCommit.target_version_id, projectId).first<VersionRow>(),
+    ]);
+    return c.json({
+      project: mapProject(uProj!),
+      version: mapVersion(uVer || verRow),
+      deduplicated: true,
+    });
+  }
 
   const activatedVer = mapVersion(verRow);
-  if (needsSandboxExecution(activatedVer.files)) {
+  const needsSandbox = needsSandboxExecution(activatedVer.files);
+  const reqOrigin = new URL(c.req.url).origin;
+  const prevRun = await getActiveRunRecord(c.env.DB, projectId, 'preview');
+  const nextRunId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  const nextInstanceId = `${projectId}__run_${nextRunId}`;
+
+  // Verify target version BEFORE touching projects.active_version_id!
+  if (needsSandbox) {
     const backendEntry = detectBackendEntryFile(activatedVer.files);
-    const reqOrigin = new URL(c.req.url).origin;
-    const prevRun = await getActiveRunRecord(c.env.DB, projectId, 'preview');
-    const nextRunId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    const nextInstanceId = `${projectId}__run_${nextRunId}`;
     const dataEnv = await buildSandboxDataApiEnv(
       c.env.DB,
       c.env,
@@ -2468,35 +3173,109 @@ app.post('/api/projects/:id/activate-version', async (c) => {
       ...dataEnv,
       rollbackOnFailure: false,
     });
-    if (syncRes.ok) {
-      await switchActiveRunAtomically(c.env.DB, {
+    if (!syncRes.daemonAvailable) {
+      await revokeSandboxDataTokens(c.env.DB, nextInstanceId);
+      return c.json(
+        {
+          error: syncRes.error || '沙箱管理服务离线，无法切换版本，已保留当前生效版本',
+          stage: 'offline',
+        },
+        503
+      );
+    }
+    if (!syncRes.ok) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, reqOrigin, {
         projectId,
         environment: 'preview',
-        expectedRevision: prevRun ? prevRun.revision : null,
-        versionId: activatedVer.id,
-        runId: nextRunId,
         instanceId: nextInstanceId,
+        reason: 'activate_version_boot_failed',
       });
-      if (prevRun?.instance_id && prevRun.instance_id !== nextInstanceId) {
-        await revokeSandboxDataTokens(c.env.DB, prevRun.instance_id);
-        await destroyProjectSandbox(c.env, reqOrigin, prevRun.instance_id);
-      }
-    } else if (syncRes.daemonAvailable) {
-      await revokeSandboxDataTokens(c.env.DB, nextInstanceId);
-      await destroyProjectSandbox(c.env, reqOrigin, nextInstanceId);
+      return c.json(
+        {
+          error: syncRes.error || '目标历史版本沙箱构建或启动失败，已保留当前生效版本',
+          stage: syncRes.stage,
+          diagnostics: syncRes.diagnostics,
+        },
+        422
+      );
     }
   }
 
+  // Single atomic D1 batch: update projects.active_version_id AND project_active_runs(preview) together
+  let committed;
+  try {
+    committed = await commitVersionAtomically(c.env.DB, {
+      requestId,
+      projectId,
+      environment: 'preview',
+      existingVersionId: activatedVer.id,
+      expectedBaseVersionId: projectRow.active_version_id,
+      expectedRunRevision: prevRun ? prevRun.revision : null,
+      nextRun: needsSandbox ? { runId: nextRunId, instanceId: nextInstanceId } : null,
+      prevInstanceId: prevRun?.instance_id ?? null,
+      switchActive: true,
+    });
+  } catch (err) {
+    const verified = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId).catch(() => null);
+    if (!verified && needsSandbox) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, reqOrigin, {
+        projectId,
+        environment: 'preview',
+        instanceId: nextInstanceId,
+        reason: 'activate_version_commit_error',
+      });
+    }
+    throw err;
+  }
+
+  if (!committed.committed) {
+    if (needsSandbox) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, reqOrigin, {
+        projectId,
+        environment: 'preview',
+        instanceId: nextInstanceId,
+        reason: 'activate_version_conflict',
+      });
+    }
+    return c.json(
+      { error: '检测到并发版本或运行实例切换冲突，已保留当前生效版本' },
+      409
+    );
+  }
+
+  if (committed.deduplicated) {
+    if (needsSandbox && nextInstanceId !== committed.targetInstanceId) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, reqOrigin, {
+        projectId,
+        environment: 'preview',
+        instanceId: nextInstanceId,
+        reason: 'activate_version_duplicate_candidate',
+      });
+    }
+  } else if (prevRun?.instance_id && prevRun.instance_id !== committed.targetInstanceId) {
+    await retireSandboxInstanceSafely(c.env.DB, c.env, reqOrigin, {
+      projectId,
+      environment: 'preview',
+      instanceId: prevRun.instance_id,
+      reason: 'activate_version_superseded',
+    });
+  }
+  void drainPendingSandboxCleanups(c.env.DB, c.env, reqOrigin);
+
   const updatedProj = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
-  return c.json({ project: mapProject(updatedProj!), version: activatedVer });
+  return c.json({
+    project: mapProject(updatedProj!),
+    version: activatedVer,
+    deduplicated: committed.deduplicated || undefined,
+  });
 });
 
 // Publish or Update Live Standalone URL (/app/:slug)
 app.post('/api/projects/:id/publish', async (c) => {
   const projectId = c.req.param('id');
   const body = await c.req
-    .json<{ slug?: string; workspaceId?: string }>()
-    .catch(() => ({ slug: undefined, workspaceId: undefined }));
+    .json<{ slug?: string; workspaceId?: string; requestId?: string }>()
+    .catch(() => ({ slug: undefined, workspaceId: undefined, requestId: undefined }));
 
   const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
   if (!projectRow || !projectRow.active_version_id) {
@@ -2511,26 +3290,31 @@ app.post('/api/projects/:id/publish', async (c) => {
     return c.json({ error: '无权发布其他工作区的项目' }, 403);
   }
 
-  // Isolate published data scope from preview edits: seed published scope once from active version's scope if empty
-  const activeVerRow = await c.env.DB.prepare('SELECT * FROM versions WHERE id = ?')
-    .bind(projectRow.active_version_id)
-    .first<VersionRow>();
-  const activeVer = activeVerRow ? mapVersion(activeVerRow) : null;
-  const sourceScopeId = resolveCloudScopeId(projectId, activeVer?.dataScope, 'studio');
-  const publishedScopeId = resolveCloudScopeId(projectId, activeVer?.dataScope, 'published');
-  const pubCount = await c.env.DB.prepare(
-    'SELECT COUNT(*) AS cnt FROM app_kv_store WHERE project_id = ?'
-  )
-    .bind(publishedScopeId)
-    .first<{ cnt: number }>();
-  if ((pubCount?.cnt ?? 0) === 0 && sourceScopeId !== publishedScopeId) {
-    await c.env.DB.prepare(
-      `INSERT OR IGNORE INTO app_kv_store (project_id, collection, item_key, value_json, updated_at)
-       SELECT ?, collection, item_key, value_json, updated_at FROM app_kv_store WHERE project_id = ?`
-    )
-      .bind(publishedScopeId, sourceScopeId)
-      .run();
+  const requestId = resolveRequestId(
+    c.req.header('x-request-id'),
+    c.req.header('idempotency-key'),
+    body.requestId
+  );
+  const existingCommit = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId);
+  if (existingCommit) {
+    const updated = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
+    const existingSlug = existingCommit.published_slug || updated?.published_slug || '';
+    return c.json({
+      project: mapProject(updated!),
+      publishedUrl: `/app/${existingSlug}`,
+      deduplicated: true,
+    });
   }
+
+  // Published data scope is strictly isolated from preview: first publish starts empty,
+  // re-publish preserves existing published data, and failed publish never mutates published data.
+  const activeVerRow = await c.env.DB.prepare('SELECT * FROM versions WHERE id = ? AND project_id = ?')
+    .bind(projectRow.active_version_id, projectId)
+    .first<VersionRow>();
+  if (!activeVerRow) {
+    return c.json({ error: '当前生效版本不存在' }, 404);
+  }
+  const activeVer = mapVersion(activeVerRow);
 
   // Check slug resolution BEFORE booting production sandbox so failures never leave dangling instances
   let slug = (body.slug || projectRow.published_slug || '')
@@ -2556,31 +3340,12 @@ app.post('/api/projects/:id/publish', async (c) => {
     origin,
     c.req.header('x-atoms-test-token-ttl-ms')
   );
-  let prevPubRun: ActiveRunRow | null = null;
-  let nextPubRunId: string | null = null;
-  let nextPubInstanceId: string | null = null;
+  const needsSandbox = needsSandboxExecution(activeVer.files);
+  const prevPubRun = await getActiveRunRecord(c.env.DB, projectId, 'published');
+  const nextPubRunId = `pub_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  const nextPubInstanceId = `${projectId}__${nextPubRunId}`;
 
-  if (activeVer && needsSandboxExecution(activeVer.files)) {
-    const sbxDefaultScope = resolveSandboxD1ScopeKey(projectId, 'default');
-    const sbxPublishedScope = resolveSandboxD1ScopeKey(projectId, 'published');
-    const sbxPubCount = await c.env.DB.prepare(
-      'SELECT COUNT(*) AS cnt FROM app_kv_store WHERE project_id = ?'
-    )
-      .bind(sbxPublishedScope)
-      .first<{ cnt: number }>();
-    if ((sbxPubCount?.cnt ?? 0) === 0) {
-      await c.env.DB.prepare(
-        `INSERT OR IGNORE INTO app_kv_store (project_id, collection, item_key, value_json, updated_at)
-         SELECT ?, collection, item_key, value_json, updated_at FROM app_kv_store WHERE project_id = ?`
-      )
-        .bind(sbxPublishedScope, sbxDefaultScope)
-        .run();
-    }
-
-    prevPubRun = await getActiveRunRecord(c.env.DB, projectId, 'published');
-    nextPubRunId = `pub_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    nextPubInstanceId = `${projectId}__${nextPubRunId}`;
-
+  if (needsSandbox) {
     // Build & boot new production instance WITHOUT touching the currently live published instance or its token!
     const pubDataEnv = await buildSandboxDataApiEnv(
       c.env.DB,
@@ -2604,9 +3369,23 @@ app.post('/api/projects/:id/publish', async (c) => {
       ...pubDataEnv,
       rollbackOnFailure: false,
     });
-    if (pubSync.daemonAvailable && !pubSync.ok) {
+    if (!pubSync.daemonAvailable) {
       await revokeSandboxDataTokens(c.env.DB, nextPubInstanceId);
-      await destroyProjectSandbox(c.env, origin, nextPubInstanceId);
+      return c.json(
+        {
+          error: pubSync.error || '沙箱管理服务离线，无法发布生产服务，已保留原发布版本与链接',
+          stage: 'offline',
+        },
+        503
+      );
+    }
+    if (!pubSync.ok) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, origin, {
+        projectId,
+        environment: 'published',
+        instanceId: nextPubInstanceId,
+        reason: 'publish_boot_failed',
+      });
       return c.json(
         {
           error: `生产构建或发布服务启动失败，已保留上一个发布版本：${pubSync.error || pubSync.stage}`,
@@ -2617,28 +3396,76 @@ app.post('/api/projects/:id/publish', async (c) => {
     }
   }
 
-  const now = new Date().toISOString();
-  await c.env.DB.prepare(
-    'UPDATE projects SET published_slug = ?, published_version_id = ?, updated_at = ? WHERE id = ?'
-  )
-    .bind(slug, projectRow.active_version_id, now, projectId)
-    .run();
-
-  if (nextPubRunId && nextPubInstanceId && activeVer) {
-    await switchActiveRunAtomically(c.env.DB, {
+  // Single atomic D1 batch: verify active_version_id + published_version_id + slug ownership + published revision
+  let committed;
+  try {
+    committed = await commitVersionAtomically(c.env.DB, {
+      requestId,
       projectId,
       environment: 'published',
-      expectedRevision: prevPubRun ? prevPubRun.revision : null,
-      versionId: activeVer.id,
-      runId: nextPubRunId,
-      instanceId: nextPubInstanceId,
+      existingVersionId: activeVer.id,
+      expectedBaseVersionId: projectRow.published_version_id,
+      expectedActiveVersionId: projectRow.active_version_id,
+      expectedRunRevision: prevPubRun ? prevPubRun.revision : null,
+      nextRun: needsSandbox ? { runId: nextPubRunId, instanceId: nextPubInstanceId } : null,
+      prevInstanceId: prevPubRun?.instance_id ?? null,
+      publishedSlug: slug,
     });
-    // ONLY AFTER published commit succeeds: retire previous published instance & revoke its old token!
-    if (prevPubRun?.instance_id && prevPubRun.instance_id !== nextPubInstanceId) {
-      await revokeSandboxDataTokens(c.env.DB, prevPubRun.instance_id);
-      await destroyProjectSandbox(c.env, origin, prevPubRun.instance_id);
+  } catch (err) {
+    const verified = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId).catch(() => null);
+    if (!verified && needsSandbox) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, origin, {
+        projectId,
+        environment: 'published',
+        instanceId: nextPubInstanceId,
+        reason: 'publish_commit_error',
+      });
     }
+    throw err;
   }
+
+  if (!committed.committed) {
+    if (needsSandbox) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, origin, {
+        projectId,
+        environment: 'published',
+        instanceId: nextPubInstanceId,
+        reason: 'publish_conflict',
+      });
+    }
+    return c.json(
+      { error: '检测到并发发布、版本或链接冲突，已保留上一个发布版本与链接' },
+      409
+    );
+  }
+
+  if (committed.deduplicated) {
+    if (needsSandbox && nextPubInstanceId !== committed.targetInstanceId) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, origin, {
+        projectId,
+        environment: 'published',
+        instanceId: nextPubInstanceId,
+        reason: 'publish_duplicate_candidate',
+      });
+    }
+    const updated = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
+    return c.json({
+      project: mapProject(updated!),
+      publishedUrl: `/app/${committed.publishedSlug || slug}`,
+      deduplicated: true,
+    });
+  }
+
+  // ONLY AFTER published atomic commit succeeds: retire previous published instance & fire webhook
+  if (prevPubRun?.instance_id && prevPubRun.instance_id !== committed.targetInstanceId) {
+    await retireSandboxInstanceSafely(c.env.DB, c.env, origin, {
+      projectId,
+      environment: 'published',
+      instanceId: prevPubRun.instance_id,
+      reason: 'publish_superseded',
+    });
+  }
+  void drainPendingSandboxCleanups(c.env.DB, c.env, origin);
 
   const targetWs = body.workspaceId || projectRow.workspace_id;
   await ensureDefaultConnectors(c.env.DB, targetWs, origin);
@@ -3387,12 +4214,12 @@ app.post('/api/internal/sandbox-runs/:runId/renew', async (c) => {
     return c.json({ ok: false, error: 'Token revoked, unknown, or already expired' }, 401);
   }
 
-  // Verify this run is still authorized (not superseded by another live run in project_active_runs)
+  // Verify this run is still authorized (not superseded or unbound from project_active_runs)
   if (existing.scope === 'default' || existing.scope === 'published') {
     const envName = existing.scope === 'published' ? 'published' : 'preview';
     const activeRun = await getActiveRunRecord(c.env.DB, existing.project_id, envName);
-    if (activeRun && activeRun.instance_id !== existing.instance_id && !existing.instance_id.includes('__ver_')) {
-      return c.json({ ok: false, error: 'Run has been superseded and cannot renew' }, 403);
+    if ((!activeRun || activeRun.instance_id !== existing.instance_id) && !existing.instance_id.includes('__ver_')) {
+      return c.json({ ok: false, error: 'Run has been superseded or unbound and cannot renew' }, 403);
     }
   }
 
@@ -3493,6 +4320,11 @@ app.post('/api/projects/:id/sandbox/sync', async (c) => {
     return c.json({ ok: false, error: '当前版本不包含独立后端入口文件或沙箱前端配置' }, 400);
   }
 
+  const requestId = resolveRequestId(
+    c.req.header('x-request-id'),
+    c.req.header('idempotency-key'),
+    undefined
+  );
   const origin = new URL(c.req.url).origin;
   const prevRun = await getActiveRunRecord(c.env.DB, projectId, 'preview');
   const nextRunId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -3522,23 +4354,89 @@ app.post('/api/projects/:id/sandbox/sync', async (c) => {
     ...dataEnv,
     rollbackOnFailure: false,
   });
-  if (syncRes.ok) {
-    await switchActiveRunAtomically(c.env.DB, {
+  if (!syncRes.daemonAvailable) {
+    await revokeSandboxDataTokens(c.env.DB, nextInstanceId);
+    const activeInstance = await resolveLiveInstanceId(c.env.DB, projectId, 'preview');
+    const status = await getProjectSandboxStatus(c.env, origin, activeInstance, version.files);
+    return c.json({ ...syncRes, sandbox: status }, 503);
+  }
+  if (!syncRes.ok) {
+    await retireSandboxInstanceSafely(c.env.DB, c.env, origin, {
       projectId,
       environment: 'preview',
-      expectedRevision: prevRun ? prevRun.revision : null,
-      versionId: version.id,
-      runId: nextRunId,
       instanceId: nextInstanceId,
+      reason: 'sandbox_sync_boot_failed',
     });
-    if (prevRun?.instance_id && prevRun.instance_id !== nextInstanceId) {
-      await revokeSandboxDataTokens(c.env.DB, prevRun.instance_id);
-      await destroyProjectSandbox(c.env, origin, prevRun.instance_id);
-    }
-  } else {
-    await revokeSandboxDataTokens(c.env.DB, nextInstanceId);
-    await destroyProjectSandbox(c.env, origin, nextInstanceId);
+    const activeInstance = await resolveLiveInstanceId(c.env.DB, projectId, 'preview');
+    const status = await getProjectSandboxStatus(c.env, origin, activeInstance, version.files);
+    return c.json({ ...syncRes, sandbox: status }, 422);
   }
+
+  let committed;
+  try {
+    committed = await commitVersionAtomically(c.env.DB, {
+      requestId,
+      projectId,
+      environment: 'preview',
+      existingVersionId: version.id,
+      expectedBaseVersionId: projectRow.active_version_id,
+      expectedRunRevision: prevRun ? prevRun.revision : null,
+      nextRun: { runId: nextRunId, instanceId: nextInstanceId },
+      prevInstanceId: prevRun?.instance_id ?? null,
+      switchActive: version.id !== projectRow.active_version_id,
+    });
+  } catch (err) {
+    const verified = await getVersionSwitchCommitByRequestId(c.env.DB, projectId, requestId).catch(() => null);
+    if (!verified) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, origin, {
+        projectId,
+        environment: 'preview',
+        instanceId: nextInstanceId,
+        reason: 'sandbox_sync_commit_error',
+      });
+    }
+    throw err;
+  }
+
+  if (!committed.committed) {
+    await retireSandboxInstanceSafely(c.env.DB, c.env, origin, {
+      projectId,
+      environment: 'preview',
+      instanceId: nextInstanceId,
+      reason: 'sandbox_sync_conflict',
+    });
+    const activeInstance = await resolveLiveInstanceId(c.env.DB, projectId, 'preview');
+    const status = await getProjectSandboxStatus(c.env, origin, activeInstance, version.files);
+    return c.json(
+      {
+        ...syncRes,
+        ok: false,
+        error: '检测到并发版本或运行实例切换冲突，已回收本次候选并保留当前运行实例',
+        sandbox: status,
+      },
+      409
+    );
+  }
+
+  if (committed.deduplicated) {
+    if (nextInstanceId !== committed.targetInstanceId) {
+      await retireSandboxInstanceSafely(c.env.DB, c.env, origin, {
+        projectId,
+        environment: 'preview',
+        instanceId: nextInstanceId,
+        reason: 'sandbox_sync_duplicate_candidate',
+      });
+    }
+  } else if (prevRun?.instance_id && prevRun.instance_id !== committed.targetInstanceId) {
+    await retireSandboxInstanceSafely(c.env.DB, c.env, origin, {
+      projectId,
+      environment: 'preview',
+      instanceId: prevRun.instance_id,
+      reason: 'sandbox_sync_superseded',
+    });
+  }
+  void drainPendingSandboxCleanups(c.env.DB, c.env, origin);
+
   const activeInstance = await resolveLiveInstanceId(c.env.DB, projectId, 'preview');
   const status = await getProjectSandboxStatus(c.env, origin, activeInstance, version.files);
   return c.json(
@@ -3546,7 +4444,7 @@ app.post('/api/projects/:id/sandbox/sync', async (c) => {
       ...syncRes,
       sandbox: status,
     },
-    syncRes.ok ? 200 : syncRes.daemonAvailable ? 422 : 503
+    200
   );
 });
 
@@ -3762,16 +4660,24 @@ app.all('/api/projects/:id/sandbox/proxy', async (c) => {
     c.req.query('scope') === 'test' || c.req.header('x-atoms-data-scope') === 'test'
       ? 'test'
       : 'default';
-  const targetInstanceId =
-    scopeMode === 'test'
-      ? `${projectId}__test`
-      : await resolveLiveInstanceId(c.env.DB, projectId, 'preview');
-  return await proxyRequestToSandbox(
-    c.env,
-    new URL(c.req.url).origin,
-    targetInstanceId,
-    '/',
-    c.req.raw
+  let targetInstanceId: string;
+  if (scopeMode === 'test') {
+    targetInstanceId = `${projectId}__test`;
+  } else {
+    const activeRun = await getActiveRunRecord(c.env.DB, projectId, 'preview');
+    if (!activeRun && !(await projectHasBackendEnforcement(c.env.DB, projectId))) {
+      return c.json({ ok: false, error: '当前生效版本使用内置预览，已解除沙箱绑定' }, 404);
+    }
+    targetInstanceId = activeRun?.instance_id || projectId;
+  }
+  return await withTrackedSandboxProxy(targetInstanceId, () =>
+    proxyRequestToSandbox(
+      c.env,
+      new URL(c.req.url).origin,
+      targetInstanceId,
+      '/',
+      c.req.raw
+    )
   );
 });
 
@@ -3801,16 +4707,24 @@ app.all('/api/projects/:id/sandbox/proxy/*', async (c) => {
     c.req.query('scope') === 'test' || c.req.header('x-atoms-data-scope') === 'test'
       ? 'test'
       : 'default';
-  const targetInstanceId =
-    scopeMode === 'test'
-      ? `${projectId}__test`
-      : await resolveLiveInstanceId(c.env.DB, projectId, 'preview');
-  return await proxyRequestToSandbox(
-    c.env,
-    new URL(c.req.url).origin,
-    targetInstanceId,
-    subPath,
-    c.req.raw
+  let targetInstanceId: string;
+  if (scopeMode === 'test') {
+    targetInstanceId = `${projectId}__test`;
+  } else {
+    const activeRun = await getActiveRunRecord(c.env.DB, projectId, 'preview');
+    if (!activeRun && !(await projectHasBackendEnforcement(c.env.DB, projectId))) {
+      return c.json({ ok: false, error: '当前生效版本使用内置预览，已解除沙箱绑定' }, 404);
+    }
+    targetInstanceId = activeRun?.instance_id || projectId;
+  }
+  return await withTrackedSandboxProxy(targetInstanceId, () =>
+    proxyRequestToSandbox(
+      c.env,
+      new URL(c.req.url).origin,
+      targetInstanceId,
+      subPath,
+      c.req.raw
+    )
   );
 });
 
@@ -4294,7 +5208,9 @@ app.all('/app/:slug/sandbox-proxy/*', async (c) => {
     : pathname.startsWith(rawMarker)
       ? pathname.slice(rawMarker.length) || '/'
       : '/';
-  return await proxyRequestToSandbox(c.env, origin, ensured.instanceId, subPath, c.req.raw);
+  return await withTrackedSandboxProxy(ensured.instanceId, () =>
+    proxyRequestToSandbox(c.env, origin, ensured.instanceId, subPath, c.req.raw)
+  );
 });
 
 app.all('/app/:slug/api/*', async (c) => {
@@ -4319,7 +5235,9 @@ app.all('/app/:slug/api/*', async (c) => {
   const pathname = new URL(c.req.url).pathname;
   const prefix = `/app/${slug}`;
   const subPath = pathname.startsWith(prefix) ? pathname.slice(prefix.length) || '/api' : '/api';
-  return await proxyRequestToSandbox(c.env, origin, ensured.instanceId, subPath, c.req.raw);
+  return await withTrackedSandboxProxy(ensured.instanceId, () =>
+    proxyRequestToSandbox(c.env, origin, ensured.instanceId, subPath, c.req.raw)
+  );
 });
 
 // Public Standalone Live App Route (/app/:slug)

@@ -338,8 +338,8 @@ export async function ensureAtomicCommitTables(db: D1Database): Promise<void> {
   await db
     .prepare(
       `CREATE TABLE IF NOT EXISTS version_switch_commits (
-        request_id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
         environment TEXT NOT NULL,
         commit_token TEXT NOT NULL UNIQUE,
         target_version_id TEXT NOT NULL,
@@ -349,7 +349,8 @@ export async function ensureAtomicCommitTables(db: D1Database): Promise<void> {
         prev_instance_id TEXT,
         published_slug TEXT,
         status TEXT NOT NULL DEFAULT 'committed',
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, request_id)
       )`
     )
     .run();
@@ -388,12 +389,15 @@ export async function ensureAtomicCommitTables(db: D1Database): Promise<void> {
 
 export async function getVersionSwitchCommitByRequestId(
   db: D1Database,
+  projectId: string,
   requestId: string
 ): Promise<VersionSwitchCommitRow | null> {
   await ensureAtomicCommitTables(db);
   return await db
-    .prepare('SELECT * FROM version_switch_commits WHERE request_id = ? LIMIT 1')
-    .bind(requestId)
+    .prepare(
+      'SELECT * FROM version_switch_commits WHERE project_id = ? AND request_id = ? LIMIT 1'
+    )
+    .bind(projectId, requestId)
     .first<VersionSwitchCommitRow>();
 }
 
@@ -689,8 +693,8 @@ export async function commitVersionAtomically(
     existing: VersionSwitchCommitRow
   ): Promise<AtomicVersionCommitResult> => {
     const verRow = await db
-      .prepare('SELECT version_num, label FROM versions WHERE id = ? LIMIT 1')
-      .bind(existing.target_version_id)
+      .prepare('SELECT version_num, label FROM versions WHERE id = ? AND project_id = ? LIMIT 1')
+      .bind(existing.target_version_id, existing.project_id)
       .first<{ version_num: number; label: string }>();
     const activeRun = await db
       .prepare(
@@ -716,7 +720,11 @@ export async function commitVersionAtomically(
   };
 
   // Fast-path idempotency check before attempting commit
-  const preExisting = await getVersionSwitchCommitByRequestId(db, requestId);
+  const preExisting = await getVersionSwitchCommitByRequestId(
+    db,
+    params.projectId,
+    requestId
+  );
   if (preExisting) {
     return await buildIdempotentResult(preExisting);
   }
@@ -830,7 +838,7 @@ export async function commitVersionAtomically(
     // Statement 0: Conditional Claim Insert (single atomic precondition gatekeeper)
     const whereClauses: string[] = [
       'p.id = ?',
-      'NOT EXISTS (SELECT 1 FROM version_switch_commits c WHERE c.request_id = ?)',
+      'NOT EXISTS (SELECT 1 FROM version_switch_commits c WHERE c.project_id = p.id AND c.request_id = ?)',
     ];
     const claimBinds: unknown[] = [
       requestId,
@@ -1070,10 +1078,10 @@ export async function commitVersionAtomically(
           .prepare(
             `UPDATE build_runs
              SET status = 'completed', stage = 'completed', result_version_id = ?, error_message = NULL, updated_at = ?
-             WHERE id = ?
+             WHERE id = ? AND project_id = ?
                AND EXISTS (SELECT 1 FROM version_switch_commits WHERE commit_token = ?)`
           )
-          .bind(versionId, now, params.runId, commitToken)
+          .bind(versionId, now, params.runId, params.projectId, commitToken)
       );
     }
 
@@ -1118,7 +1126,11 @@ export async function commitVersionAtomically(
       }
 
       // 0 rows claimed: check if duplicate request_id or genuine 409 conflict
-      const existing = await getVersionSwitchCommitByRequestId(db, requestId);
+      const existing = await getVersionSwitchCommitByRequestId(
+        db,
+        params.projectId,
+        requestId
+      );
       if (existing) {
         return await buildIdempotentResult(existing);
       }
@@ -1143,6 +1155,7 @@ export async function commitVersionAtomically(
       // Check if response was lost AFTER D1 actually committed this request_id
       const committedAfterErr = await getVersionSwitchCommitByRequestId(
         db,
+        params.projectId,
         requestId
       ).catch(() => null);
       if (committedAfterErr) {

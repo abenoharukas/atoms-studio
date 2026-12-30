@@ -947,9 +947,14 @@ async function main() {
       const pubApiRes = await fetch(`${workerUrl}/app/${pubSlug}/api/todos`);
       assert.equal(pubApiRes.status, 200);
       const pubApiData = await pubApiRes.json();
+      assert.equal(
+        pubApiData.items.length,
+        0,
+        'First publish must start with an empty production database (must not copy preview data)'
+      );
       assert.ok(
-        pubApiData.items.some((x) => x.title === 'Vue SFC Real Task'),
-        'Published scope missing initial seeded task'
+        !pubApiData.items.some((x) => x.title === 'Vue SFC Real Task'),
+        'Preview data must not be copied into published /app/:slug scope on first publish!'
       );
       assert.ok(
         !pubApiData.items.some((x) => x.title === 'Preview Only Item'),

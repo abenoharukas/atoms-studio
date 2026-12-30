@@ -17,6 +17,17 @@ import type {
   WorkspaceConnector,
 } from './types.ts';
 
+export class ApiError extends Error {
+  status: number;
+  data?: Record<string, unknown>;
+  constructor(message: string, status: number, data?: Record<string, unknown>) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.data = data;
+  }
+}
+
 function wsHeaders(extra?: Record<string, string>): Record<string, string> {
   return {
     'X-Atoms-Workspace': getWorkspaceId(),
@@ -131,21 +142,44 @@ export async function activateVersion(
     headers: wsHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ versionId, workspaceId: getWorkspaceId() }),
   });
-  if (!res.ok) throw new Error('切换版本失败');
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    throw new ApiError(
+      typeof err.error === 'string' && err.error ? err.error : '切换版本失败',
+      res.status,
+      err
+    );
+  }
   return (await res.json()) as { project: ProjectSummary; version: ProjectVersion };
 }
 
 export async function saveManualVersion(
   projectId: string,
   files: VirtualFiles,
-  label?: string
+  label?: string,
+  expectedBaseVersionId?: string | null
 ): Promise<{ project: ProjectSummary; version: ProjectVersion }> {
+  const payload: Record<string, unknown> = {
+    files,
+    label,
+    workspaceId: getWorkspaceId(),
+  };
+  if (expectedBaseVersionId !== undefined) {
+    payload.expectedBaseVersionId = expectedBaseVersionId;
+  }
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/versions`, {
     method: 'POST',
     headers: wsHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ files, label, workspaceId: getWorkspaceId() }),
+    body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error('保存代码版本失败');
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    throw new ApiError(
+      typeof err.error === 'string' && err.error ? err.error : '保存代码版本失败',
+      res.status,
+      err
+    );
+  }
   return (await res.json()) as { project: ProjectSummary; version: ProjectVersion };
 }
 

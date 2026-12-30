@@ -1,7 +1,7 @@
 -- Atomic Version Switch Commit Claims (idempotency + zero-row guard + lost-response recovery)
 CREATE TABLE IF NOT EXISTS version_switch_commits (
-  request_id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
   environment TEXT NOT NULL,
   commit_token TEXT NOT NULL UNIQUE,
   target_version_id TEXT NOT NULL,
@@ -11,7 +11,8 @@ CREATE TABLE IF NOT EXISTS version_switch_commits (
   prev_instance_id TEXT,
   published_slug TEXT,
   status TEXT NOT NULL DEFAULT 'committed',
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, request_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_vsc_project_env

@@ -51,6 +51,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ApiError,
   activateVersion,
   adoptRaceWinner,
   createProject,
@@ -380,8 +381,24 @@ export function App() {
 
   const [activeCodeFile, setActiveCodeFile] = useState<string>('index.html');
   const [draftFiles, setDraftFiles] = useState<VirtualFiles>({});
+  const [editorBaseVersionId, setEditorBaseVersionId] = useState<string | null>(null);
   const [isCodeDirty, setIsCodeDirty] = useState<boolean>(false);
   const [isSavingCode, setIsSavingCode] = useState<boolean>(false);
+  const [isSwitchingVersion, setIsSwitchingVersion] = useState<boolean>(false);
+  const [previewLoadError, setPreviewLoadError] = useState<string | null>(null);
+  const [saveConflict, setSaveConflict] = useState<{
+    message: string;
+    currentActiveVersionId: string | null;
+    latestVersionLabel: string | null;
+    latestFiles: VirtualFiles | null;
+    loadingLatest: boolean;
+    copied: boolean;
+  } | null>(null);
+  const [pendingVersionSwitch, setPendingVersionSwitch] = useState<{
+    targetVersionId: string;
+    targetLabel: string;
+    busy: boolean;
+  } | null>(null);
 
   const [cloudRecords, setCloudRecords] = useState<CloudRecord[]>([]);
   const [connectorLogs, setConnectorLogs] = useState<ConnectorExecutionLog[]>([]);
@@ -517,11 +534,16 @@ export function App() {
           d.versions.find((v) => v.id === d.project.activeVersionId) || d.versions[0] || null;
         if (ver) {
           setDraftFiles(ver.files);
+          setEditorBaseVersionId(ver.id);
           setActiveCodeFile(pickPrimaryCodeFile(ver.files));
           setIsCodeDirty(false);
         } else {
           setDraftFiles({});
+          setEditorBaseVersionId(null);
         }
+        setSaveConflict(null);
+        setPendingVersionSwitch(null);
+        setPreviewLoadError(null);
         if (openWorkspace) {
           setShowLaunchpad(false);
           setSidebarCollapsed(true);
@@ -550,8 +572,10 @@ export function App() {
                     null;
                   if (latestVer) {
                     setDraftFiles(latestVer.files);
+                    setEditorBaseVersionId(latestVer.id);
                     setActiveCodeFile(pickPrimaryCodeFile(latestVer.files));
                     setIsCodeDirty(false);
+                    setSaveConflict(null);
                     setPreviewNonce((n) => n + 1);
                   }
                   setIsBuilding(false);
@@ -752,12 +776,20 @@ export function App() {
           setPreviewSession(sess);
           setPreviewSessionReadyForVersion(reqVersionId);
           expiredRefreshGuardRef.current = null;
+          if (!sess.ok) {
+            setPreviewLoadError(sess.error || '预览会话初始化失败，请重试加载预览');
+          } else {
+            setPreviewLoadError(null);
+          }
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!cancelled) {
           setPreviewSession(null);
           setPreviewSessionReadyForVersion(reqVersionId);
+          setPreviewLoadError(
+            err instanceof Error ? err.message : '预览加载失败，请点击重试预览'
+          );
         }
       });
     return () => {
@@ -812,7 +844,9 @@ export function App() {
           null;
         if (ver) {
           setDraftFiles(ver.files);
+          setEditorBaseVersionId(ver.id);
           setIsCodeDirty(false);
+          setSaveConflict(null);
           setPreviewNonce((n) => n + 1);
         }
       } catch {}
@@ -839,7 +873,9 @@ export function App() {
           };
         });
         setDraftFiles(res.version.files);
+        setEditorBaseVersionId(res.version.id);
         setIsCodeDirty(false);
+        setSaveConflict(null);
         setPreviewNonce((n) => n + 1);
       } catch (err) {
         setToastError(err instanceof Error ? err.message : '采纳方案失败');
@@ -967,8 +1003,10 @@ export function App() {
                   return [ev.project, ...rest];
                 });
                 setDraftFiles(ev.version.files);
+                setEditorBaseVersionId(ev.version.id);
                 setActiveCodeFile(pickPrimaryCodeFile(ev.version.files));
                 setIsCodeDirty(false);
+                setSaveConflict(null);
                 setWorkbenchTab('preview');
                 setPreviewNonce((n) => n + 1);
               } else if (ev.type === 'race_ready') {
@@ -993,8 +1031,10 @@ export function App() {
                   return [ev.project, ...rest];
                 });
                 setDraftFiles(verA.files);
+                setEditorBaseVersionId(verA.id);
                 setActiveCodeFile(pickPrimaryCodeFile(verA.files));
                 setIsCodeDirty(false);
+                setSaveConflict(null);
                 setWorkbenchTab('preview');
                 setPreviewNonce((n) => n + 1);
               } else if (ev.type === 'run_no_change') {
@@ -1062,8 +1102,10 @@ export function App() {
                   if (runInfo.run.status === 'completed' && runInfo.version) {
                     runSucceeded = true;
                     setDraftFiles(runInfo.version.files);
+                    setEditorBaseVersionId(runInfo.version.id);
                     setActiveCodeFile(pickPrimaryCodeFile(runInfo.version.files));
                     setIsCodeDirty(false);
+                    setSaveConflict(null);
                     setWorkbenchTab('preview');
                     setPreviewNonce((n) => n + 1);
                   } else if (runInfo.run.status === 'no_change') {
@@ -1098,8 +1140,10 @@ export function App() {
                     null;
                   if (ver) {
                     setDraftFiles(ver.files);
+                    setEditorBaseVersionId(ver.id);
                     setActiveCodeFile(pickPrimaryCodeFile(ver.files));
                     setIsCodeDirty(false);
+                    setSaveConflict(null);
                     setWorkbenchTab('preview');
                     setPreviewNonce((n) => n + 1);
                   }
@@ -1208,42 +1252,188 @@ export function App() {
     );
   };
 
-  const handleSwitchVersion = async (versionId: string) => {
-    if (!activeProjectId) return;
+  const performSwitchVersion = async (versionId: string): Promise<boolean> => {
+    if (!activeProjectId || isSwitchingVersion) return false;
+    setIsSwitchingVersion(true);
     try {
       const res = await activateVersion(activeProjectId, versionId);
       setDetail((prev) => (prev ? { ...prev, project: res.project } : prev));
       setDraftFiles(res.version.files);
+      setEditorBaseVersionId(res.version.id);
+      setActiveCodeFile((curr) =>
+        curr && res.version.files[curr] !== undefined ? curr : pickPrimaryCodeFile(res.version.files)
+      );
       setIsCodeDirty(false);
+      setSaveConflict(null);
       setRuntimeError(null);
       setSmokeReport(null);
+      setPreviewLoadError(null);
       setPreviewNonce((n) => n + 1);
+      return true;
     } catch (err) {
       setToastError(err instanceof Error ? err.message : '版本切换失败');
+      return false;
+    } finally {
+      setIsSwitchingVersion(false);
     }
   };
 
-  const handleSaveManualCode = async () => {
-    if (!activeProjectId || !isCodeDirty) return;
+  const handleSaveManualCode = async (): Promise<boolean> => {
+    if (!activeProjectId || !isCodeDirty || isSavingCode) return false;
     setIsSavingCode(true);
     try {
-      const res = await saveManualVersion(activeProjectId, draftFiles, '源码手动微调');
+      // Strictly pass editorBaseVersionId recorded when source was loaded (never fetch/replace with latest first)
+      const res = await saveManualVersion(
+        activeProjectId,
+        draftFiles,
+        '源码手动微调',
+        editorBaseVersionId
+      );
       setDetail((prev) =>
         prev
           ? {
               ...prev,
               project: res.project,
-              versions: [res.version, ...prev.versions],
+              versions: [res.version, ...prev.versions.filter((v) => v.id !== res.version.id)],
             }
           : prev
       );
+      setEditorBaseVersionId(res.version.id);
       setIsCodeDirty(false);
+      setSaveConflict(null);
+      setPreviewLoadError(null);
       setPreviewNonce((n) => n + 1);
+      return true;
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        const currentActive =
+          typeof err.data?.currentActiveVersionId === 'string'
+            ? err.data.currentActiveVersionId
+            : null;
+        // Preserve draftFiles and isCodeDirty=true; do NOT auto-refresh or retry overwrite
+        setSaveConflict({
+          message:
+            err.message ||
+            '检测到最新版本变更：请查看最新版本并手动合并，当前编辑草稿已保留。',
+          currentActiveVersionId: currentActive,
+          latestVersionLabel: null,
+          latestFiles: null,
+          loadingLatest: false,
+          copied: false,
+        });
+        setToastError(err.message || '版本冲突（409）：已保留你的草稿，请查看最新版本后合并');
+        return false;
+      }
       setToastError(err instanceof Error ? err.message : '保存代码失败');
+      return false;
     } finally {
       setIsSavingCode(false);
     }
+  };
+
+  const handleSwitchVersion = async (versionId: string) => {
+    if (!activeProjectId || !versionId || versionId === activeVersion?.id || isSwitchingVersion) {
+      return;
+    }
+    if (isCodeDirty) {
+      const targetVer = detail?.versions.find((v) => v.id === versionId);
+      setPendingVersionSwitch({
+        targetVersionId: versionId,
+        targetLabel: targetVer?.label || versionId,
+        busy: false,
+      });
+      return;
+    }
+    await performSwitchVersion(versionId);
+  };
+
+  const handleInspectLatestOnConflict = async () => {
+    if (!activeProjectId || !saveConflict) return;
+    setSaveConflict((prev) => (prev ? { ...prev, loadingLatest: true } : prev));
+    try {
+      const latest = await fetchProjectDetail(activeProjectId);
+      const latestVer =
+        latest.versions.find((v) => v.id === latest.project.activeVersionId) ||
+        latest.versions[0] ||
+        null;
+      setSaveConflict((prev) =>
+        prev
+          ? {
+              ...prev,
+              currentActiveVersionId: latest.project.activeVersionId,
+              latestVersionLabel: latestVer?.label || latest.project.activeVersionId || null,
+              latestFiles: latestVer?.files || null,
+              loadingLatest: false,
+            }
+          : prev
+      );
+    } catch (err) {
+      setSaveConflict((prev) => (prev ? { ...prev, loadingLatest: false } : prev));
+      setToastError(err instanceof Error ? err.message : '获取最新版本失败');
+    }
+  };
+
+  const handleCopyDraftOnConflict = async () => {
+    const contentToCopy =
+      draftFiles[activeCodeFile] !== undefined
+        ? draftFiles[activeCodeFile]
+        : JSON.stringify(draftFiles, null, 2);
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(contentToCopy);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = contentToCopy;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setSaveConflict((prev) => (prev ? { ...prev, copied: true } : prev));
+    } catch {
+      setToastError('剪贴板不可用，请手动全选编辑器内容复制');
+    }
+  };
+
+  const handleAcceptLatestBaseAfterMerge = async () => {
+    if (!activeProjectId || !saveConflict) return;
+    let targetBaseId = saveConflict.currentActiveVersionId;
+    try {
+      const latest = await fetchProjectDetail(activeProjectId);
+      targetBaseId = latest.project.activeVersionId;
+      setDetail(latest);
+    } catch {
+      // Fall back to known currentActiveVersionId from 409 response
+    }
+    if (targetBaseId) {
+      setEditorBaseVersionId(targetBaseId);
+      setSaveConflict(null);
+    }
+  };
+
+  const handleResolvePendingSwitch = async (action: 'save' | 'discard' | 'cancel') => {
+    if (!pendingVersionSwitch) return;
+    if (action === 'cancel') {
+      setPendingVersionSwitch(null);
+      return;
+    }
+    const targetId = pendingVersionSwitch.targetVersionId;
+    if (action === 'save') {
+      setPendingVersionSwitch((prev) => (prev ? { ...prev, busy: true } : prev));
+      const savedOk = await handleSaveManualCode();
+      if (!savedOk) {
+        // Save failed (e.g. 409 / 422 / 503): STOP switching and keep current page & draft!
+        setPendingVersionSwitch(null);
+        return;
+      }
+      setPendingVersionSwitch(null);
+      await performSwitchVersion(targetId);
+      return;
+    }
+    setPendingVersionSwitch(null);
+    await performSwitchVersion(targetId);
   };
 
   const handlePublish = async () => {
@@ -2348,6 +2538,8 @@ export function App() {
                       <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
                         <History size={13} color="var(--ink-55)" />
                         <select
+                          aria-label="切换版本"
+                          disabled={isSwitchingVersion}
                           value={activeVersion?.id || ''}
                           onChange={(e) => void handleSwitchVersion(e.target.value)}
                           style={{
@@ -2360,6 +2552,7 @@ export function App() {
                             fontSize: 12,
                             maxWidth: 200,
                             outline: 'none',
+                            opacity: isSwitchingVersion ? 0.65 : 1,
                           }}
                         >
                           {detail.versions.map((v) => (
@@ -2368,6 +2561,9 @@ export function App() {
                             </option>
                           ))}
                         </select>
+                        {isSwitchingVersion && (
+                          <span style={{ fontSize: 11, color: 'var(--ink-55)' }}>切换中...</span>
+                        )}
                       </div>
                     )}
 
@@ -2382,6 +2578,99 @@ export function App() {
                     </button>
                   </div>
                 </div>
+
+                {/* Unsaved Edits Guard before Version Switch */}
+                {pendingVersionSwitch && (
+                  <div
+                    role="dialog"
+                    aria-label="未保存修改确认"
+                    data-testid="unsaved-switch-guard"
+                    style={{
+                      margin: '8px 16px 0',
+                      padding: '10px 14px',
+                      borderRadius: 12,
+                      background: '#fffbeb',
+                      border: '1px solid #f59e0b',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 12,
+                      flexWrap: 'wrap',
+                      fontSize: 12.5,
+                      color: '#92400e',
+                    }}
+                  >
+                    <span>
+                      当前编辑器有未保存修改。切换到 <strong>{pendingVersionSwitch.targetLabel}</strong> 前，请选择处理方式：
+                    </span>
+                    <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="pill-btn primary"
+                        style={{ height: 28, fontSize: 12 }}
+                        disabled={pendingVersionSwitch.busy}
+                        data-testid="switch-guard-save"
+                        onClick={() => void handleResolvePendingSwitch('save')}
+                      >
+                        {pendingVersionSwitch.busy ? '保存中...' : '先保存再切换'}
+                      </button>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        style={{ height: 28, fontSize: 12 }}
+                        disabled={pendingVersionSwitch.busy}
+                        data-testid="switch-guard-discard"
+                        onClick={() => void handleResolvePendingSwitch('discard')}
+                      >
+                        放弃修改并切换
+                      </button>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        style={{ height: 28, fontSize: 12 }}
+                        disabled={pendingVersionSwitch.busy}
+                        data-testid="switch-guard-cancel"
+                        onClick={() => void handleResolvePendingSwitch('cancel')}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Preview Load Error Banner (retries ONLY preview iframe, never re-triggers version switch) */}
+                {workbenchTab === 'preview' && previewLoadError && (
+                  <div
+                    data-testid="preview-load-error-banner"
+                    style={{
+                      margin: '8px 16px 0',
+                      padding: '8px 14px',
+                      borderRadius: 10,
+                      background: '#fef2f2',
+                      border: '1px solid #fca5a5',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      fontSize: 12,
+                      color: '#991b1b',
+                    }}
+                  >
+                    <span>预览加载失败：{previewLoadError}（当前版本已切换，无需重新切换版本）</span>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      style={{ height: 26, fontSize: 11.5 }}
+                      data-testid="retry-preview-only-btn"
+                      onClick={() => {
+                        setPreviewLoadError(null);
+                        setPreviewNonce((n) => n + 1);
+                      }}
+                    >
+                      重试加载预览
+                    </button>
+                  </div>
+                )}
 
                 {/* Runtime Error Auto-Heal Issue Report Banner */}
                 {runtimeError && (
@@ -2622,6 +2911,7 @@ export function App() {
                                   : `/api/projects/${encodeURIComponent(detail.project.id)}/preview?versionId=${encodeURIComponent(activeVersion?.id || '')}&workspaceId=${encodeURIComponent(getWorkspaceId())}&n=${previewNonce}`
                               }
                               onLoad={() => {
+                                setPreviewLoadError(null);
                                 if (inspectMode) {
                                   const targetPostOrigin = isVerifiedSandboxOrigin
                                     ? previewSession!.previewOrigin!
@@ -2631,6 +2921,9 @@ export function App() {
                                     targetPostOrigin
                                   );
                                 }
+                              }}
+                              onError={() => {
+                                setPreviewLoadError('预览 iframe 加载失败，请点击重试加载预览');
                               }}
                             />
                           );
@@ -2728,6 +3021,80 @@ export function App() {
                       ))}
                     </div>
                     <div className="code-editor-area">
+                      {saveConflict && (
+                        <div
+                          role="alert"
+                          data-testid="save-conflict-banner"
+                          style={{
+                            padding: '10px 12px',
+                            background: '#fef2f2',
+                            borderBottom: '1px solid #fca5a5',
+                            color: '#991b1b',
+                            fontSize: 12,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                            <span>
+                              <strong>保存冲突（409）：</strong>
+                              {saveConflict.message}（当前草稿与未保存标记已保留，不会自动覆盖）
+                            </span>
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="pill-btn"
+                                style={{ height: 26, fontSize: 11.5 }}
+                                data-testid="conflict-view-latest-btn"
+                                disabled={saveConflict.loadingLatest}
+                                onClick={() => void handleInspectLatestOnConflict()}
+                              >
+                                {saveConflict.loadingLatest ? '读取中...' : '查看最新版本'}
+                              </button>
+                              <button
+                                type="button"
+                                className="pill-btn"
+                                style={{ height: 26, fontSize: 11.5 }}
+                                data-testid="conflict-copy-draft-btn"
+                                onClick={() => void handleCopyDraftOnConflict()}
+                              >
+                                {saveConflict.copied ? '已复制当前草稿' : '复制当前草稿'}
+                              </button>
+                              <button
+                                type="button"
+                                className="pill-btn primary"
+                                style={{ height: 26, fontSize: 11.5 }}
+                                data-testid="conflict-adopt-base-btn"
+                                onClick={() => void handleAcceptLatestBaseAfterMerge()}
+                              >
+                                我已手动合并，更新基准到最新版
+                              </button>
+                            </div>
+                          </div>
+                          {saveConflict.latestFiles && (
+                            <div
+                              data-testid="conflict-latest-preview"
+                              style={{
+                                background: '#ffffff',
+                                border: '1px solid #fecaca',
+                                borderRadius: 8,
+                                padding: 8,
+                                maxHeight: 180,
+                                overflow: 'auto',
+                                color: '#1e293b',
+                              }}
+                            >
+                              <div style={{ fontWeight: 600, marginBottom: 4, fontSize: 11.5 }}>
+                                服务器最新版本（{saveConflict.latestVersionLabel || saveConflict.currentActiveVersionId}）· {activeCodeFile}（只读对照，请手动合并到下方编辑器）
+                              </div>
+                              <pre style={{ margin: 0, fontSize: 11, whiteSpace: 'pre-wrap', fontFamily: 'var(--font-mono)' }}>
+                                {saveConflict.latestFiles[activeCodeFile] ?? '（最新版本的该文件为空或已重命名）'}
+                              </pre>
+                            </div>
+                          )}
+                        </div>
+                      )}
                       <div className="code-editor-head">
                         <span>{activeCodeFile}</span>
                         <div style={{ display: 'flex', gap: 8 }}>
@@ -2737,7 +3104,8 @@ export function App() {
                               className="pill-btn primary"
                               style={{ height: 26, fontSize: 11.5 }}
                               disabled={isSavingCode}
-                              onClick={handleSaveManualCode}
+                              data-testid="save-manual-code-btn"
+                              onClick={() => void handleSaveManualCode()}
                             >
                               <Save size={12} />
                               <span>{isSavingCode ? '保存中...' : '保存为新版本并刷新预览'}</span>
