@@ -108,13 +108,18 @@ export function detectProjectStackProfile(opts: {
     else existingBackendRuntime = 'node';
   }
 
-  // Detect explicit user framework/language requests, prioritizing migration target phrasing ("改为/改用/迁移到/重构为 X")
+  // Detect explicit user framework/language requests, prioritizing migration target phrasing ("改为/改用/迁移到/重构为/升级成 X")
   const migrationTargetPart = Array.from(
     p.matchAll(
-      /(?:改用|改为|换成|切换(?:到|为)|迁移(?:到|为)|重构(?:成|为)|改成|升级(?:为|到))([^，。；\n]{1,40})/gi
+      /(?:改用|改为|改成|换成|换用|切换(?:到|为|成)|迁移(?:到|为|成)|重构(?:升级)?(?:成|为)|重写(?:成|为)|升级(?:为|到|成))([^。；\n]{1,140})/gi
     )
   )
     .map((m) => m[1])
+    .filter((seg) =>
+      /\b(?:vue\s*3?|vue\.js|vuejs|svelte|react|jsx|tsx|vanilla|python|fastapi|flask|golang|go|node)\b|原生\s*(?:HTML|JS)/i.test(
+        seg
+      )
+    )
     .join(' ');
   const signalText = migrationTargetPart || p;
 
@@ -1191,7 +1196,7 @@ ${backendBlock}
   if (targetStack === 'fullstack') {
     const iterHint = isIteration
       ? '**增量修改与局部补丁准则**：未修改的文件和 D1 数据库中的已有数据会自动保留！你可以：\n- 对小改动使用局部补丁 `<edit_file path="文件路径">`（内含 `<<<<<<< SEARCH\\n原代码\\n=======\\n新代码\\n>>>>>>> REPLACE`），或\n- 直接输出修改后的完整 `<file path="文件路径">...</file>`。\n如需删除废弃文件，请输出 `<delete_file path="..." />`。严禁写 `// ... 其余代码省略`！'
-      : '首版必须拆分输出：\n- 后端入口：`server/index.mjs`（独立 Node ESM 后端）\n- 前端工程：`package.json`、`index.html`、`src/main.tsx`、`src/App.tsx`、`src/styles.css`（现代 React 19 + TypeScript/JSX 前端，严禁把后端代码写进前端文件！）';
+      : '首版必须拆分输出：\n- 后端入口：`server/index.mjs`（独立 Node ESM 后端）\n- 前端工程：`package.json`、`vite.config.js`（若使用 Vite，必须配置 `@vitejs/plugin-react` 防止 JSX 报 `React is not defined`）、`index.html`、`src/main.tsx`、`src/App.tsx`、`src/styles.css`（现代 React 19 + TypeScript/JSX 前端，严禁把后端代码写进前端文件！）';
 
     return `你是 Atoms 团队的全栈工程师 Alex。请编写一个【前后端分离、后端运行在独立 Node 沙箱 + 本地 D1 持久化】的真实全栈 Web 应用。
 

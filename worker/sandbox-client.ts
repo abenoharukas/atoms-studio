@@ -578,11 +578,11 @@ export async function destroyProjectSandbox(
   env: Env,
   requestOrigin: string | undefined,
   instanceId: string
-): Promise<void> {
+): Promise<{ ok: boolean; error?: string }> {
   const cfg = resolveSandboxDaemonConfig(env, requestOrigin);
-  if (!cfg) return;
+  if (!cfg) return { ok: true };
   try {
-    await fetchWithTimeout(
+    const res = await fetchWithTimeout(
       `${cfg.url}/sandboxes/${encodeURIComponent(instanceId)}`,
       {
         method: 'DELETE',
@@ -590,8 +590,15 @@ export async function destroyProjectSandbox(
       },
       5_000
     );
-  } catch {
-    // Best-effort cleanup when daemon is not running
+    if (!res.ok && res.status !== 404) {
+      return { ok: false, error: `HTTP ${res.status}` };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 

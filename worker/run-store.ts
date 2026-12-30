@@ -288,137 +288,365 @@ export async function listProjectRuns(
   return (res.results || []).map(mapBuildRunRow);
 }
 
-export async function commitVersionAtomically(
+export interface VersionSwitchCommitRow {
+  request_id: string;
+  project_id: string;
+  environment: 'preview' | 'published';
+  commit_token: string;
+  target_version_id: string;
+  prev_version_id: string | null;
+  target_run_id: string | null;
+  target_instance_id: string | null;
+  prev_instance_id: string | null;
+  published_slug: string | null;
+  status: string;
+  created_at: string;
+}
+
+export interface SandboxCleanupQueueRow {
+  id: string;
+  project_id: string;
+  environment: string;
+  instance_id: string;
+  reason: string;
+  attempts: number;
+  last_error: string | null;
+  status: 'pending' | 'done' | 'abandoned';
+  next_retry_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+const initializedCommitDbs = new WeakSet<object>();
+
+export async function ensureAtomicCommitTables(db: D1Database): Promise<void> {
+  if (initializedCommitDbs.has(db as unknown as object)) return;
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS project_active_runs (
+        project_id TEXT NOT NULL,
+        environment TEXT NOT NULL,
+        version_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        instance_id TEXT NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, environment)
+      )`
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS version_switch_commits (
+        request_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        environment TEXT NOT NULL,
+        commit_token TEXT NOT NULL UNIQUE,
+        target_version_id TEXT NOT NULL,
+        prev_version_id TEXT,
+        target_run_id TEXT,
+        target_instance_id TEXT,
+        prev_instance_id TEXT,
+        published_slug TEXT,
+        status TEXT NOT NULL DEFAULT 'committed',
+        created_at TEXT NOT NULL
+      )`
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_vsc_project_env
+       ON version_switch_commits(project_id, environment, created_at DESC)`
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS sandbox_cleanup_queue (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        environment TEXT NOT NULL,
+        instance_id TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        next_retry_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_cleanup_pending_instance
+       ON sandbox_cleanup_queue(instance_id)
+       WHERE status = 'pending'`
+    )
+    .run();
+  initializedCommitDbs.add(db as unknown as object);
+}
+
+export async function getVersionSwitchCommitByRequestId(
+  db: D1Database,
+  requestId: string
+): Promise<VersionSwitchCommitRow | null> {
+  await ensureAtomicCommitTables(db);
+  return await db
+    .prepare('SELECT * FROM version_switch_commits WHERE request_id = ? LIMIT 1')
+    .bind(requestId)
+    .first<VersionSwitchCommitRow>();
+}
+
+export async function isInstanceActiveInAnyEnv(
+  db: D1Database,
+  instanceId: string
+): Promise<boolean> {
+  await ensureAtomicCommitTables(db);
+  const row = await db
+    .prepare('SELECT 1 AS ok FROM project_active_runs WHERE instance_id = ? LIMIT 1')
+    .bind(instanceId)
+    .first<{ ok: number }>();
+  return Boolean(row?.ok);
+}
+
+export async function enqueueSandboxCleanup(
   db: D1Database,
   params: {
-    runId?: string;
     projectId: string;
-    expectedBaseVersionId?: string | null;
-    label: string;
-    summary: string;
-    blueprint: ProjectBlueprint;
-    files: VirtualFiles;
-    dataScope?: string;
-    isDraft?: boolean;
-    nextTitle?: string;
-    nextTagline?: string;
-    modelId?: string;
-    switchActive?: boolean;
-    statusAfter?: 'ready' | 'building';
+    environment: string;
+    instanceId: string;
+    reason: string;
+    lastError?: string | null;
+    retryDelayMs?: number;
   }
-): Promise<{
+): Promise<void> {
+  await ensureAtomicCommitTables(db);
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const nextRetryAt = new Date(now + (params.retryDelayMs ?? 15_000)).toISOString();
+  const id = `cln_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+  try {
+    await db
+      .prepare(
+        `INSERT INTO sandbox_cleanup_queue (
+          id, project_id, environment, instance_id, reason,
+          attempts, last_error, status, next_retry_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 1, ?, 'pending', ?, ?, ?)`
+      )
+      .bind(
+        id,
+        params.projectId,
+        params.environment,
+        params.instanceId,
+        params.reason,
+        params.lastError ?? null,
+        nextRetryAt,
+        nowIso,
+        nowIso
+      )
+      .run();
+  } catch (err) {
+    if (!isUniqueConstraintError(err)) throw err;
+    await db
+      .prepare(
+        `UPDATE sandbox_cleanup_queue
+         SET attempts = attempts + 1, last_error = ?, next_retry_at = ?, updated_at = ?
+         WHERE instance_id = ? AND status = 'pending'`
+      )
+      .bind(params.lastError ?? null, nextRetryAt, nowIso, params.instanceId)
+      .run();
+  }
+}
+
+export async function listDueSandboxCleanups(
+  db: D1Database,
+  limit = 10
+): Promise<SandboxCleanupQueueRow[]> {
+  await ensureAtomicCommitTables(db);
+  const nowIso = new Date().toISOString();
+  const res = await db
+    .prepare(
+      `SELECT * FROM sandbox_cleanup_queue
+       WHERE status = 'pending' AND next_retry_at <= ?
+       ORDER BY next_retry_at ASC
+       LIMIT ?`
+    )
+    .bind(nowIso, Math.max(1, Math.min(50, limit)))
+    .all<SandboxCleanupQueueRow>();
+  return res.results || [];
+}
+
+export async function markSandboxCleanupDone(
+  db: D1Database,
+  id: string
+): Promise<void> {
+  await ensureAtomicCommitTables(db);
+  await db
+    .prepare(
+      `UPDATE sandbox_cleanup_queue SET status = 'done', updated_at = ? WHERE id = ?`
+    )
+    .bind(new Date().toISOString(), id)
+    .run();
+}
+
+export async function recordSandboxCleanupFailure(
+  db: D1Database,
+  id: string,
+  errorMessage: string
+): Promise<void> {
+  await ensureAtomicCommitTables(db);
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const nextRetryAt = new Date(now + 30_000).toISOString();
+  await db
+    .prepare(
+      `UPDATE sandbox_cleanup_queue
+       SET attempts = attempts + 1, last_error = ?, next_retry_at = ?, updated_at = ?
+       WHERE id = ?`
+    )
+    .bind(errorMessage, nextRetryAt, nowIso, id)
+    .run();
+}
+
+export interface AtomicVersionCommitParams {
+  requestId?: string;
+  runId?: string;
+  projectId: string;
+  environment?: 'preview' | 'published';
+  expectedBaseVersionId?: string | null;
+  expectedActiveVersionId?: string | null;
+  expectedRunRevision?: number | null;
+  nextRun?: { runId: string; instanceId: string } | null;
+  prevInstanceId?: string | null;
+  existingVersionId?: string;
+  promoteDraftVersionId?: string;
+  preallocatedVersionId?: string;
+  label?: string;
+  summary?: string;
+  blueprint?: ProjectBlueprint;
+  files?: VirtualFiles;
+  dataScope?: string;
+  isDraft?: boolean;
+  nextTitle?: string;
+  nextTagline?: string;
+  modelId?: string;
+  switchActive?: boolean;
+  statusAfter?: 'ready' | 'building';
+  publishedSlug?: string;
+  raceAdoptMessage?: { messageId: string; metaJson: string };
+}
+
+export interface AtomicVersionCommitResult {
+  committed: boolean;
+  deduplicated: boolean;
+  conflict: boolean;
+  requestId: string;
+  commitToken: string | null;
   versionId: string;
   versionNum: number;
   label: string;
+  publishedSlug?: string | null;
+  runRevision?: number | null;
+  targetInstanceId?: string | null;
+  prevInstanceId?: string | null;
   conflictDetected: boolean;
-}> {
+}
+
+export async function commitVersionAtomically(
+  db: D1Database,
+  params: AtomicVersionCommitParams
+): Promise<AtomicVersionCommitResult> {
+  await ensureAtomicCommitTables(db);
   const MAX_RETRIES = 4;
+  const environment: 'preview' | 'published' = params.environment ?? 'preview';
   const isDraft = Boolean(params.isDraft);
-  const shouldSwitchActive = params.switchActive !== false && !isDraft;
-  const dataScope = params.dataScope?.trim() || 'default';
-  const statusAfter = params.statusAfter ?? 'ready';
-  const cleanLabelSuffix =
-    params.label.replace(/^Version\s+\d+\s*·\s*/i, '').trim() || '版本快照';
+  const requestId =
+    params.requestId?.trim() ||
+    `req_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
 
-  let lastError: unknown = null;
+  // Pure draft save (no active_version / published / active_run switch)
+  const isPureDraftSave =
+    isDraft &&
+    environment === 'preview' &&
+    params.switchActive === false &&
+    params.nextRun === undefined &&
+    !params.existingVersionId &&
+    !params.promoteDraftVersionId;
 
-  for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-    const [projRow, maxVerRow] = await Promise.all([
-      db
-        .prepare(
-          'SELECT active_version_id, title, tagline, model_id FROM projects WHERE id = ?'
-        )
-        .bind(params.projectId)
-        .first<{
-          active_version_id: string | null;
-          title: string;
-          tagline: string;
-          model_id: string;
-        }>(),
-      db
-        .prepare(
-          'SELECT COALESCE(MAX(version_num), 0) AS max_ver FROM versions WHERE project_id = ?'
-        )
-        .bind(params.projectId)
-        .first<{ max_ver: number }>(),
-    ]);
+  if (isPureDraftSave) {
+    const dataScope = params.dataScope?.trim() || 'default';
+    const statusAfter = params.statusAfter ?? 'ready';
+    const cleanLabelSuffix =
+      (params.label || '').replace(/^Version\s+\d+\s*·\s*/i, '').trim() || '版本草稿';
+    let lastError: unknown = null;
 
-    const currentActiveId = projRow?.active_version_id ?? null;
-    const conflictDetected =
-      params.expectedBaseVersionId !== undefined &&
-      currentActiveId !== (params.expectedBaseVersionId ?? null);
-
-    const versionNum = (maxVerRow?.max_ver ?? 0) + 1;
-    const versionId = `ver_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    const finalLabel = `Version ${versionNum} · ${cleanLabelSuffix}`;
-    const now = new Date().toISOString();
-
-    const nextTitle = params.nextTitle ?? projRow?.title ?? 'Atoms Web App';
-    const nextTagline = params.nextTagline ?? projRow?.tagline ?? '';
-    const nextModelId =
-      params.modelId ?? projRow?.model_id ?? '@cf/qwen/qwen2.5-coder-32b-instruct';
-
-    const statements: D1PreparedStatement[] = [
-      db
-        .prepare(
-          `INSERT INTO versions (
-            id, project_id, version_num, label, summary,
-            blueprint_json, files_json, data_scope, is_draft, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .bind(
-          versionId,
-          params.projectId,
-          versionNum,
-          finalLabel,
-          params.summary,
-          JSON.stringify(params.blueprint),
-          JSON.stringify(params.files),
-          dataScope,
-          isDraft ? 1 : 0,
-          now
-        ),
-    ];
-
-    if (shouldSwitchActive) {
-      statements.push(
+    for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+      const [projRow, maxVerRow] = await Promise.all([
         db
           .prepare(
-            `UPDATE projects
-             SET title = ?, tagline = ?, status = ?, active_version_id = ?, model_id = ?, updated_at = ?
-             WHERE id = ?`
+            'SELECT active_version_id, title, tagline, model_id FROM projects WHERE id = ?'
+          )
+          .bind(params.projectId)
+          .first<{
+            active_version_id: string | null;
+            title: string;
+            tagline: string;
+            model_id: string;
+          }>(),
+        db
+          .prepare(
+            'SELECT COALESCE(MAX(version_num), 0) AS max_ver FROM versions WHERE project_id = ?'
+          )
+          .bind(params.projectId)
+          .first<{ max_ver: number }>(),
+      ]);
+
+      const currentActiveId = projRow?.active_version_id ?? null;
+      const conflictDetected =
+        params.expectedBaseVersionId !== undefined &&
+        currentActiveId !== (params.expectedBaseVersionId ?? null);
+
+      const versionNum = (maxVerRow?.max_ver ?? 0) + 1;
+      const versionId =
+        params.preallocatedVersionId ||
+        `ver_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const finalLabel = `Version ${versionNum} · ${cleanLabelSuffix}`;
+      const now = new Date().toISOString();
+
+      const nextTitle = params.nextTitle ?? projRow?.title ?? 'Atoms Web App';
+      const nextTagline = params.nextTagline ?? projRow?.tagline ?? '';
+      const nextModelId =
+        params.modelId ?? projRow?.model_id ?? '@cf/qwen/qwen2.5-coder-32b-instruct';
+
+      const statements: D1PreparedStatement[] = [
+        db
+          .prepare(
+            `INSERT INTO versions (
+              id, project_id, version_num, label, summary,
+              blueprint_json, files_json, data_scope, is_draft, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
           )
           .bind(
-            nextTitle,
-            nextTagline,
-            statusAfter,
             versionId,
-            nextModelId,
-            now,
-            params.projectId
-          )
-      );
-    } else {
-      statements.push(
+            params.projectId,
+            versionNum,
+            finalLabel,
+            params.summary || '',
+            JSON.stringify(params.blueprint || {}),
+            JSON.stringify(params.files || {}),
+            dataScope,
+            now
+          ),
         db
           .prepare(
             `UPDATE projects
              SET title = ?, tagline = ?, status = ?, model_id = ?, updated_at = ?
              WHERE id = ?`
           )
-          .bind(
-            nextTitle,
-            nextTagline,
-            statusAfter,
-            nextModelId,
-            now,
-            params.projectId
-          )
-      );
-    }
+          .bind(nextTitle, nextTagline, statusAfter, nextModelId, now, params.projectId),
+      ];
 
-    if (params.runId) {
-      if (isDraft) {
+      if (params.runId) {
         statements.push(
           db
             .prepare(
@@ -428,30 +656,505 @@ export async function commitVersionAtomically(
             )
             .bind(versionId, now, params.runId)
         );
-      } else {
-        statements.push(
-          db
+      }
+
+      try {
+        await db.batch(statements);
+        return {
+          committed: true,
+          deduplicated: false,
+          conflict: false,
+          requestId,
+          commitToken: null,
+          versionId,
+          versionNum,
+          label: finalLabel,
+          conflictDetected,
+        };
+      } catch (err) {
+        lastError = err;
+        if (isUniqueConstraintError(err) && attempt < MAX_RETRIES - 1) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastError instanceof Error
+      ? lastError
+      : new Error('Draft version save failed after retries');
+  }
+
+  // Atomic Switch / Commit path: single D1 batch gated by conditional commit_token claim
+  const buildIdempotentResult = async (
+    existing: VersionSwitchCommitRow
+  ): Promise<AtomicVersionCommitResult> => {
+    const verRow = await db
+      .prepare('SELECT version_num, label FROM versions WHERE id = ? LIMIT 1')
+      .bind(existing.target_version_id)
+      .first<{ version_num: number; label: string }>();
+    const activeRun = await db
+      .prepare(
+        'SELECT revision FROM project_active_runs WHERE project_id = ? AND environment = ? LIMIT 1'
+      )
+      .bind(existing.project_id, existing.environment)
+      .first<{ revision: number }>();
+    return {
+      committed: true,
+      deduplicated: true,
+      conflict: false,
+      requestId: existing.request_id,
+      commitToken: existing.commit_token,
+      versionId: existing.target_version_id,
+      versionNum: verRow?.version_num ?? 0,
+      label: verRow?.label ?? '',
+      publishedSlug: existing.published_slug,
+      runRevision: activeRun?.revision ?? null,
+      targetInstanceId: existing.target_instance_id,
+      prevInstanceId: existing.prev_instance_id,
+      conflictDetected: false,
+    };
+  };
+
+  // Fast-path idempotency check before attempting commit
+  const preExisting = await getVersionSwitchCommitByRequestId(db, requestId);
+  if (preExisting) {
+    return await buildIdempotentResult(preExisting);
+  }
+
+  const shouldSwitchActive = params.switchActive !== false && environment === 'preview';
+  const dataScope = params.dataScope?.trim() || 'default';
+  const statusAfter = params.statusAfter ?? 'ready';
+  const cleanLabelSuffix =
+    (params.label || '').replace(/^Version\s+\d+\s*·\s*/i, '').trim() || '版本快照';
+
+  let lastError: unknown = null;
+
+  for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+    const [projRow, maxVerRow, existingVerRow] = await Promise.all([
+      db
+        .prepare(
+          'SELECT active_version_id, published_version_id, published_slug, title, tagline, model_id FROM projects WHERE id = ?'
+        )
+        .bind(params.projectId)
+        .first<{
+          active_version_id: string | null;
+          published_version_id: string | null;
+          published_slug: string | null;
+          title: string;
+          tagline: string;
+          model_id: string;
+        }>(),
+      !params.existingVersionId && !params.promoteDraftVersionId
+        ? db
             .prepare(
-              `UPDATE build_runs
-               SET status = 'completed', stage = 'completed', result_version_id = ?, error_message = NULL, updated_at = ?
-               WHERE id = ?`
+              'SELECT COALESCE(MAX(version_num), 0) AS max_ver FROM versions WHERE project_id = ?'
             )
-            .bind(versionId, now, params.runId)
+            .bind(params.projectId)
+            .first<{ max_ver: number }>()
+        : Promise.resolve(null),
+      params.existingVersionId || params.promoteDraftVersionId
+        ? db
+            .prepare(
+              'SELECT id, version_num, label FROM versions WHERE id = ? AND project_id = ?'
+            )
+            .bind(
+              params.existingVersionId || params.promoteDraftVersionId!,
+              params.projectId
+            )
+            .first<{ id: string; version_num: number; label: string }>()
+        : Promise.resolve(null),
+    ]);
+
+    if (!projRow) {
+      return {
+        committed: false,
+        deduplicated: false,
+        conflict: true,
+        requestId,
+        commitToken: null,
+        versionId: params.existingVersionId || params.promoteDraftVersionId || '',
+        versionNum: 0,
+        label: '',
+        conflictDetected: true,
+      };
+    }
+
+    if (
+      (params.existingVersionId || params.promoteDraftVersionId) &&
+      !existingVerRow
+    ) {
+      return {
+        committed: false,
+        deduplicated: false,
+        conflict: true,
+        requestId,
+        commitToken: null,
+        versionId: params.existingVersionId || params.promoteDraftVersionId || '',
+        versionNum: 0,
+        label: '',
+        conflictDetected: true,
+      };
+    }
+
+    const creatingNewVersion =
+      !params.existingVersionId && !params.promoteDraftVersionId;
+    const versionNum = creatingNewVersion
+      ? (maxVerRow?.max_ver ?? 0) + 1
+      : existingVerRow!.version_num;
+    const versionId = creatingNewVersion
+      ? params.preallocatedVersionId ||
+        `ver_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
+      : existingVerRow!.id;
+    const finalLabel = creatingNewVersion
+      ? `Version ${versionNum} · ${cleanLabelSuffix}`
+      : params.promoteDraftVersionId && params.label
+        ? `Version ${versionNum} · ${cleanLabelSuffix}`
+        : existingVerRow!.label;
+
+    const commitToken = `tok_${crypto.randomUUID().replace(/-/g, '')}`;
+    const now = new Date().toISOString();
+
+    const nextTitle = params.nextTitle ?? projRow.title ?? 'Atoms Web App';
+    const nextTagline = params.nextTagline ?? projRow.tagline ?? '';
+    const nextModelId =
+      params.modelId ?? projRow.model_id ?? '@cf/qwen/qwen2.5-coder-32b-instruct';
+    const prevVersionId =
+      environment === 'published'
+        ? projRow.published_version_id
+        : projRow.active_version_id;
+    const targetSlug =
+      environment === 'published'
+        ? params.publishedSlug ?? projRow.published_slug ?? null
+        : null;
+
+    // Statement 0: Conditional Claim Insert (single atomic precondition gatekeeper)
+    const whereClauses: string[] = [
+      'p.id = ?',
+      'NOT EXISTS (SELECT 1 FROM version_switch_commits c WHERE c.request_id = ?)',
+    ];
+    const claimBinds: unknown[] = [
+      requestId,
+      params.projectId,
+      environment,
+      commitToken,
+      versionId,
+      prevVersionId,
+      params.nextRun ? params.nextRun.runId : null,
+      params.nextRun ? params.nextRun.instanceId : null,
+      params.prevInstanceId ?? null,
+      targetSlug,
+      now,
+      params.projectId,
+      requestId,
+    ];
+
+    if (environment === 'preview') {
+      if (params.expectedBaseVersionId !== undefined) {
+        whereClauses.push('p.active_version_id IS ?');
+        claimBinds.push(params.expectedBaseVersionId ?? null);
+      }
+    } else {
+      if (params.expectedBaseVersionId !== undefined) {
+        whereClauses.push('p.published_version_id IS ?');
+        claimBinds.push(params.expectedBaseVersionId ?? null);
+      }
+      if (params.expectedActiveVersionId !== undefined) {
+        whereClauses.push('p.active_version_id IS ?');
+        claimBinds.push(params.expectedActiveVersionId ?? null);
+      }
+      if (targetSlug) {
+        whereClauses.push(
+          'NOT EXISTS (SELECT 1 FROM projects other WHERE other.published_slug = ? AND other.id != p.id)'
         );
+        claimBinds.push(targetSlug);
       }
     }
 
+    if (params.expectedRunRevision !== undefined) {
+      if (params.expectedRunRevision === null) {
+        whereClauses.push(
+          'NOT EXISTS (SELECT 1 FROM project_active_runs r WHERE r.project_id = p.id AND r.environment = ?)'
+        );
+        claimBinds.push(environment);
+      } else {
+        whereClauses.push(
+          'EXISTS (SELECT 1 FROM project_active_runs r WHERE r.project_id = p.id AND r.environment = ? AND r.revision = ?)'
+        );
+        claimBinds.push(environment, params.expectedRunRevision);
+      }
+    }
+
+    if (params.existingVersionId || params.promoteDraftVersionId) {
+      whereClauses.push(
+        'EXISTS (SELECT 1 FROM versions v WHERE v.id = ? AND v.project_id = p.id)'
+      );
+      claimBinds.push(versionId);
+    }
+
+    const statements: D1PreparedStatement[] = [
+      db
+        .prepare(
+          `INSERT INTO version_switch_commits (
+            request_id, project_id, environment, commit_token,
+            target_version_id, prev_version_id, target_run_id, target_instance_id,
+            prev_instance_id, published_slug, status, created_at
+          )
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'committed', ?
+          FROM projects p
+          WHERE ${whereClauses.join(' AND ')}`
+        )
+        .bind(...claimBinds),
+    ];
+
+    // Statement 1: Version insert OR draft promotion (historical rollback copies nothing)
+    if (creatingNewVersion) {
+      statements.push(
+        db
+          .prepare(
+            `INSERT INTO versions (
+              id, project_id, version_num, label, summary,
+              blueprint_json, files_json, data_scope, is_draft, created_at
+            )
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, 0, ?
+            WHERE EXISTS (SELECT 1 FROM version_switch_commits WHERE commit_token = ?)`
+          )
+          .bind(
+            versionId,
+            params.projectId,
+            versionNum,
+            finalLabel,
+            params.summary || '',
+            JSON.stringify(params.blueprint || {}),
+            JSON.stringify(params.files || {}),
+            dataScope,
+            now,
+            commitToken
+          )
+      );
+    } else if (params.promoteDraftVersionId) {
+      statements.push(
+        db
+          .prepare(
+            `UPDATE versions
+             SET is_draft = 0, label = ?, summary = ?
+             WHERE id = ? AND project_id = ?
+               AND EXISTS (SELECT 1 FROM version_switch_commits WHERE commit_token = ?)`
+          )
+          .bind(
+            finalLabel,
+            params.summary ?? '',
+            versionId,
+            params.projectId,
+            commitToken
+          )
+      );
+    }
+
+    // Statement 2: Update projects (strictly separated preview vs published)
+    if (environment === 'preview' && shouldSwitchActive) {
+      statements.push(
+        db
+          .prepare(
+            `UPDATE projects
+             SET title = ?, tagline = ?, status = ?, active_version_id = ?, model_id = ?, updated_at = ?
+             WHERE id = ?
+               AND EXISTS (SELECT 1 FROM version_switch_commits WHERE commit_token = ?)`
+          )
+          .bind(
+            nextTitle,
+            nextTagline,
+            statusAfter,
+            versionId,
+            nextModelId,
+            now,
+            params.projectId,
+            commitToken
+          )
+      );
+    } else if (environment === 'preview' && params.statusAfter !== undefined) {
+      statements.push(
+        db
+          .prepare(
+            `UPDATE projects
+             SET title = ?, tagline = ?, status = ?, model_id = ?, updated_at = ?
+             WHERE id = ?
+               AND EXISTS (SELECT 1 FROM version_switch_commits WHERE commit_token = ?)`
+          )
+          .bind(
+            nextTitle,
+            nextTagline,
+            statusAfter,
+            nextModelId,
+            now,
+            params.projectId,
+            commitToken
+          )
+      );
+    } else if (environment === 'published') {
+      statements.push(
+        db
+          .prepare(
+            `UPDATE projects
+             SET published_slug = ?, published_version_id = ?, updated_at = ?
+             WHERE id = ?
+               AND EXISTS (SELECT 1 FROM version_switch_commits WHERE commit_token = ?)`
+          )
+          .bind(targetSlug, versionId, now, params.projectId, commitToken)
+      );
+    }
+
+    // Statement 3: Update / Insert / Unbind project_active_runs (same batch!)
+    let nextRunRevision: number | null = null;
+    if (params.nextRun) {
+      if (params.expectedRunRevision === null || params.expectedRunRevision === undefined) {
+        nextRunRevision = 1;
+        statements.push(
+          db
+            .prepare(
+              `INSERT INTO project_active_runs (
+                project_id, environment, version_id, run_id, instance_id, revision, updated_at
+              )
+              SELECT ?, ?, ?, ?, ?, 1, ?
+              WHERE EXISTS (SELECT 1 FROM version_switch_commits WHERE commit_token = ?)`
+            )
+            .bind(
+              params.projectId,
+              environment,
+              versionId,
+              params.nextRun.runId,
+              params.nextRun.instanceId,
+              now,
+              commitToken
+            )
+        );
+      } else {
+        nextRunRevision = params.expectedRunRevision + 1;
+        statements.push(
+          db
+            .prepare(
+              `UPDATE project_active_runs
+               SET version_id = ?, run_id = ?, instance_id = ?, revision = ?, updated_at = ?
+               WHERE project_id = ? AND environment = ? AND revision = ?
+                 AND EXISTS (SELECT 1 FROM version_switch_commits WHERE commit_token = ?)`
+            )
+            .bind(
+              versionId,
+              params.nextRun.runId,
+              params.nextRun.instanceId,
+              nextRunRevision,
+              now,
+              params.projectId,
+              environment,
+              params.expectedRunRevision,
+              commitToken
+            )
+        );
+      }
+    } else if (params.nextRun === null) {
+      // Switching from sandbox to built-in preview: unbind old sandbox run synchronously
+      statements.push(
+        db
+          .prepare(
+            `DELETE FROM project_active_runs
+             WHERE project_id = ? AND environment = ?
+               AND EXISTS (SELECT 1 FROM version_switch_commits WHERE commit_token = ?)`
+          )
+          .bind(params.projectId, environment, commitToken)
+      );
+    }
+
+    // Statement 4: Optional build_run completion in same batch
+    if (params.runId) {
+      statements.push(
+        db
+          .prepare(
+            `UPDATE build_runs
+             SET status = 'completed', stage = 'completed', result_version_id = ?, error_message = NULL, updated_at = ?
+             WHERE id = ?
+               AND EXISTS (SELECT 1 FROM version_switch_commits WHERE commit_token = ?)`
+          )
+          .bind(versionId, now, params.runId, commitToken)
+      );
+    }
+
+    // Statement 5: Optional race winner message update in same batch
+    if (params.raceAdoptMessage) {
+      statements.push(
+        db
+          .prepare(
+            `UPDATE messages
+             SET meta_json = ?
+             WHERE id = ? AND project_id = ?
+               AND EXISTS (SELECT 1 FROM version_switch_commits WHERE commit_token = ?)`
+          )
+          .bind(
+            params.raceAdoptMessage.metaJson,
+            params.raceAdoptMessage.messageId,
+            params.projectId,
+            commitToken
+          )
+      );
+    }
+
     try {
-      await db.batch(statements);
+      const results = await db.batch(statements);
+      const claimChanges = Number(results[0]?.meta?.changes ?? 0);
+      if (claimChanges === 1) {
+        return {
+          committed: true,
+          deduplicated: false,
+          conflict: false,
+          requestId,
+          commitToken,
+          versionId,
+          versionNum,
+          label: finalLabel,
+          publishedSlug: targetSlug,
+          runRevision: nextRunRevision,
+          targetInstanceId: params.nextRun ? params.nextRun.instanceId : null,
+          prevInstanceId: params.prevInstanceId ?? null,
+          conflictDetected: false,
+        };
+      }
+
+      // 0 rows claimed: check if duplicate request_id or genuine 409 conflict
+      const existing = await getVersionSwitchCommitByRequestId(db, requestId);
+      if (existing) {
+        return await buildIdempotentResult(existing);
+      }
+
       return {
+        committed: false,
+        deduplicated: false,
+        conflict: true,
+        requestId,
+        commitToken: null,
         versionId,
         versionNum,
         label: finalLabel,
-        conflictDetected,
+        publishedSlug: targetSlug,
+        runRevision: null,
+        targetInstanceId: params.nextRun ? params.nextRun.instanceId : null,
+        prevInstanceId: params.prevInstanceId ?? null,
+        conflictDetected: true,
       };
     } catch (err) {
       lastError = err;
-      if (isUniqueConstraintError(err) && attempt < MAX_RETRIES - 1) {
+      // Check if response was lost AFTER D1 actually committed this request_id
+      const committedAfterErr = await getVersionSwitchCommitByRequestId(
+        db,
+        requestId
+      ).catch(() => null);
+      if (committedAfterErr) {
+        const res = await buildIdempotentResult(committedAfterErr);
+        // If our exact commitToken landed, this attempt won (not a duplicate replay),
+        // so caller should still retire prevInstanceId and NEVER destroy targetInstanceId.
+        if (committedAfterErr.commit_token === commitToken) {
+          res.deduplicated = false;
+        }
+        return res;
+      }
+      if (creatingNewVersion && isUniqueConstraintError(err) && attempt < MAX_RETRIES - 1) {
         continue;
       }
       throw err;

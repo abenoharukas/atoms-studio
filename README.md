@@ -6,36 +6,7 @@
 
 **生成的前端在浏览器的 iframe 里执行。** 如果应用需要自己的后端，本地沙箱会启动独立进程来处理请求。下图对应 Mac 上的 `pnpm run dev:all`，只描述本地运行方式。
 
-```mermaid
-flowchart TB
-  subgraph browser["浏览器"]
-    studio["工作台 · 对话与代码编辑"]
-    frame["iframe · 运行生成的前端"]
-    studio -->|加载预览地址| frame
-  end
-  subgraph platform["本地工作台服务"]
-    worker["Worker · 调度 Agent、编译与管理版本"]
-    db[("本地 D1 · 项目、版本和应用数据")]
-    worker -->|读写数据| db
-  end
-  subgraph mac["Mac 本地沙箱"]
-    daemon["沙箱管理进程"]
-    gateway["独立预览网关"]
-    frontend["前端构建产物或开发服务器"]
-    backend["应用后端 · Node.js、Python 或 Go"]
-    daemon -->|创建| gateway
-    daemon -->|按需构建或启动| frontend
-    daemon -->|按需启动| backend
-    gateway -->|页面和资源| frontend
-    gateway -->|默认 /api| backend
-  end
-  studio -->|提交需求或保存修改| worker
-  worker -.->|SSE 推送生成进度| studio
-  frame -->|内置预览或 AtomsCloud 请求| worker
-  worker -->|下发项目文件和运行配置| daemon
-  frame -->|独立预览请求| gateway
-  backend -.->|按需调用数据接口| worker
-```
+[![Atoms Studio 本地架构图，浏览器运行应用前端，Worker 管理项目和 D1，本地沙箱运行应用后端](docs/architecture.svg)](docs/architecture.svg)
 
 - **内置预览**适合使用内置依赖的 React、TSX 和原生网页。Worker 负责处理源码，iframe 加载页面。应用可以通过 `AtomsCloud` 读写数据，无需单独启动后端。
 - **独立预览**适合需要 Vite 构建或自定义后端的项目。比如用户新增待办时，页面可以向 `/api/todos` 发请求。网关把请求转给应用后端，后端校验内容后可调用 Worker 的数据接口写入 D1。
@@ -44,56 +15,24 @@ flowchart TB
 
 ---
 
-## 演示视频与界面截图
+## 功能演示
 
-### 1. 多语言沙箱全栈生成、跨栈重构与手动改码端到端录屏（Vue 3 + Python → React 19 + Go → V3 手动改码）
+> **[▶ 观看完整产品演练录屏（MP4 · 1440×900 · 6 分 51 秒 · 11.3 MB）](docs/demos/atoms-studio-full-e2e.mp4)**
 
-> **[▶ 点击查看 / 下载完整实测录屏（MP4 · 1440×900 · 3 分 34 秒 · 6.67 MB）](docs/demos/vue-python-to-react-go-e2e.mp4)**
->
-> 录屏在本地 `pnpm run dev:all`（Worker + macOS Seatbelt 本地沙箱守护进程 + 本地 D1）与真实 LLM 下从零实测完成，包含三幕完整闭环：
-> 1. **V1 · Vue 3 + Vite + Python 3 后端**：输入自然语言需求生成浅色薄荷风球鞋限定店（`src/App.vue` + `server/main.py` 等 8 个文件），在 `Code` 与 `沙箱后端` 查看源码与 Python 进程，切回 `App Viewer` 触发服务端 400 校验并真实下单「林澈」（`¥2,598`，库存 `5 → 3` 写入 D1）。
-> 2. **V2 · 对话跨栈重构为 React 19 + Vite + Go 后端**：在聊天框提出跨栈改版需求，生成黑金暗夜主题 `NOIR GOLD`（`src/App.tsx` + `src/styles.css` + `go.mod` + `server/main.go`，零残留 `.vue`/`.py`）。Go 后端无缝读出 V1 Python 写入的历史订单「林澈」与剩余库存，拦截无效优惠码 `WRONG99`，并用 `SAVE20` 下出 8 折订单「苏婉」（`¥1,039`，库存 `3 → 2`）。
-> 3. **V3 · 内置 Code 编辑器手动改码热切换**：直接在工作台修改 `src/App.tsx` 主标题为 `NOIR GOLD · [V3 手动改码生效]` 并点击「保存为新版本并刷新预览」，零中断切换到新实例，界面即时更新且 D1 内两笔订单完整保留。
+这段一镜到底的演示完整走了一遍从零创建应用到发布上线的全过程：
 
-| V1 · Vue 3 + Python 3（浅薄荷风 + 真实下单「林澈」） | V2 · React 19 + Go（黑金风 + 继承旧单 + `SAVE20` 下单「苏婉」） | V3 · 编辑器手动改码实时生效（`2 已成交订单` 保留） |
-| --- | --- | --- |
-| [![V1 Vue+Python 实测画面](docs/screenshots/12-v1-vue-python-preview.png)](docs/demos/vue-python-to-react-go-e2e.mp4) | [![V2 React+Go 实测画面](docs/screenshots/13-v2-react-go-preview.png)](docs/demos/vue-python-to-react-go-e2e.mp4) | [![V3 手动改码实测画面](docs/screenshots/14-v3-manual-edit-preview.png)](docs/demos/vue-python-to-react-go-e2e.mp4) |
+- **对话生成全栈应用**：在工作台开启团队模式与后端沙箱，用自然语言生成一个浅薄荷风格的限定球鞋店（Vue 3 前端 + Python 后端），直接在右侧预览里选款、下单并实时扣减库存。
+- **跨技术栈改版且保留数据**：继续在对话框提出改版需求，把整个应用重构为黑金风格的 React + Go 版本并加上优惠码功能，此前已产生的订单和库存自动承接。
+- **在线改源码与版本回退**：直接在内置代码编辑器里修改页面并刷新预览，并可在历史版本下拉列表里随时切回旧版或恢复最新版。
+- **一键发布与多应用并行**：点击发布生成免登录的独立访问链接并直接下单体验；随后在同一浏览器里再建第二个 Node.js 团队任务看板，在多个不同语言栈的应用间自由切换，数据与会话互不干扰。
 
-### 2. 多预览 Cookie 隔离与受控网关实测录屏
-
-> **[▶ 点击查看 / 下载多应用同屏 Cookie 隔离录屏（MP4 · 28 秒 · 0.8 MB）](docs/demos/polyglot-multi-preview-cookie-isolation.mp4)**
->
-> 同一浏览器上下文同时打开两个独立本地预览实例（独立随机端口 + 独立随机 Cookie 名 `__atoms_preview_<hex>` + 一次性 ticket 兑换重定向 + 剥离透传 Cookie），来回切换与并发请求互不串味，重放旧 ticket 严格返回 403。
-
-| 双预览实例同屏 Cookie 隔离实测 |
-| --- |
-| [![多预览 Cookie 隔离实测画面](docs/screenshots/09-polyglot-multi-preview-isolation.png)](docs/demos/polyglot-multi-preview-cookie-isolation.mp4) |
-
-### 3. React 19 多文件工程端到端实测录屏（2048 + 待办 V1→V2 筛选改版）
-
-> **[▶ 点击查看 / 下载完整实测录屏（MP4 · 1440×900 · 约 2 分钟 · 4.9 MB）](docs/demos/react-2048-and-todo-e2e.mp4)**
->
-> 录屏在本地 `wrangler dev --local` + 真实 LLM + 无头 Chrome 下实测完成，包含两套完整闭环：
-> 1. **React + TypeScript 2048（00:04 – 00:52）**：生成 8 个模块化文件（`src/game.ts`、`src/hooks/useGame2048.ts`、`src/components/Board.tsx`、`src/App.tsx` 等），开局无误弹“游戏结束”、无多余付费按钮，方向键移动合并得分涨到 20，点击「重新开始」正常重置。
-> 2. **React + TypeScript 待办 V1 → 筛选改版 V2（00:56 – 01:58）**：新增 2 条待办并写入本地 D1；随后发起“增加全部 / 未完成 / 已完成筛选标签及数量统计”改版，产出 **Version 2** 并新增 `src/components/FilterTabs.tsx`（共 10 个模块文件）；切换筛选标签并刷新预览沙盒后，2 条待办依然完整保留。
-
-| React 2048（8 个模块文件 · 移动合并与计分实测） | React 待办 V2（10 个模块文件 · 筛选统计 + D1 持久化） |
+| 首版生成 · Vue 3 + Python 限定球鞋店 | 跨栈改版与在线改码 · React + Go 黑金主题 |
 | --- | --- |
-| [![React 2048 实测画面（点击看完整 MP4）](docs/screenshots/05-react-2048-multifile.png)](docs/demos/react-2048-and-todo-e2e.mp4) | [![React 待办 V2 实测画面（点击看完整 MP4）](docs/screenshots/06-react-todo-v2-filter.png)](docs/demos/react-2048-and-todo-e2e.mp4) |
+| [![Vue 3 + Python 球鞋店](docs/screenshots/demo-01-v1-vue-python.png)](docs/demos/atoms-studio-full-e2e.mp4) | [![React + Go 黑金主题](docs/screenshots/demo-03-v3-manual-edit.png)](docs/demos/atoms-studio-full-e2e.mp4) |
 
-### 4. 跨境服装独立站在线演练录屏（VALEN STUDIO）
-
-https://github.com/user-attachments/assets/a0054c8a-e9e7-4c8f-91af-b26b8ec3bddb
-
-上方视频为从零生成「VALEN STUDIO 跨境服装独立站」的完整录屏（包含选尺码加购、Stripe 沙盒支付、Google Ads 转化记录、发消息到真实飞书群并切到网页版飞书查看订单卡片、D1 数据保存与一键发布）。
-
-| 初始工作台首页（0 预置项目） | 边写代码边渲染画面 + 右下角实时源码 |
+| 一键发布 · 独立线上访问与优惠码下单 | 多应用并行 · Node.js 团队任务看板 |
 | --- | --- |
-| ![工作台首页](docs/screenshots/01-dashboard.png) | ![边写代码边渲染](docs/screenshots/02-streaming-preview.png) |
-
-| 双模型盲测竞赛与语法/DOM 检查 | 切到网页版飞书群聊收到新订单卡片 |
-| --- | --- |
-| ![双模型盲测竞赛](docs/screenshots/03-race-mode.png) | ![网页版飞书收到新订单卡片](docs/screenshots/04-feishu-live-card.png) |
+| [![独立发布页面](docs/screenshots/demo-04-published-app.png)](docs/demos/atoms-studio-full-e2e.mp4) | [![多应用独立运行](docs/screenshots/demo-05-multi-app-isolation.png)](docs/demos/atoms-studio-full-e2e.mp4) |
 
 ---
 

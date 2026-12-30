@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 800" role="img" aria-labelledby="title desc">
+  <title id="title">Atoms Studio · 本地系统架构</title>
+  <desc id="desc">浏览器承载工作台与应用前端。工作台连接本地 Worker 和 D1。独立预览通过网关访问前端资源和沙箱里的后端进程。Worker 管理项目运行，后端可调用 Worker 数据接口。</desc>
+  <defs>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse"><circle cx="10" cy="10" r="1" fill="#273346"/></pattern>
+    <linearGradient id="glass" x2="1" y2=".3"><stop stop-color="#202d43"/><stop offset="1" stop-color="#162032"/></linearGradient>
+    <style>
+      text{font-family:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;font-size:21px;fill:#c2cddd}
+      .heading{font-size:27px;font-weight:650;fill:#f5f8ff}
+      .label{font-size:23px;font-weight:600;fill:#f5f8ff}
+      .mono{font:17px Menlo,Consolas,monospace;letter-spacing:1px}
+      .blue{fill:#8bbaff}.mint{fill:#63e4c0}.gold{fill:#ffce83}
+      .link{font-size:19px;text-anchor:middle;fill:#d6dfed}
+      .icon{fill:none;stroke-width:2.5;stroke-linejoin:round;stroke-linecap:round}
+    </style>
+  </defs>
+  <rect width="1200" height="800" rx="24" fill="#0c131f"/>
+  <rect width="1200" height="800" rx="24" fill="url(#dots)"/>
+  <g transform="translate(61 48)" fill="none" stroke="#e2ebff" stroke-width="2">
+    <ellipse rx="23" ry="9"/><ellipse rx="23" ry="9" transform="rotate(60)"/><ellipse rx="23" ry="9" transform="rotate(-60)"/>
+    <circle r="3" stroke="none" fill="#63e4c0"/>
+  </g>
+  <text x="100" y="59" class="heading" style="font:700 33px 'Avenir Next',sans-serif">Atoms Studio</text>
+  <text x="350" y="57" style="font-size:25px">本地系统架构</text>
+  <text x="1158" y="54" text-anchor="end" class="mono">macOS  /  pnpm dev:all</text>
+
+  <!-- Browser -->
+  <rect x="40" y="92" width="1120" height="185" rx="16" fill="url(#glass)" stroke="#54647e"/>
+  <path d="M40 151H1160M600 151V277" stroke="#43536b"/>
+  <g fill="#889bb6"><circle cx="73" cy="122" r="6"/><circle cx="94" cy="122" r="6"/><circle cx="115" cy="122" r="6"/></g>
+  <text x="600" y="130" text-anchor="middle" class="label">浏览器</text>
+  <g class="icon" stroke="#8bbaff" transform="translate(77 191)">
+    <rect width="53" height="44" rx="6"/><path d="M0 11H53M15 11V44M30 21L24 27L30 33M38 21L44 27L38 33"/>
+  </g>
+  <text x="157" y="206" class="heading">工作台</text>
+  <text x="157" y="243">对话、源码编辑、版本切换</text>
+  <g class="icon" stroke="#63e4c0" transform="translate(644 191)">
+    <rect width="53" height="44" rx="6" stroke-dasharray="6 5"/><path d="M21 12L36 22L21 32Z"/>
+  </g>
+  <text x="722" y="206" class="heading">应用前端 · iframe</text>
+  <text x="722" y="243">执行生成的页面脚本，响应用户操作</text>
+
+  <!-- Interfaces -->
+  <g stroke-width="2" fill="#0c131f">
+    <path d="M250 277V377M465 377V343Q465 327 481 327H655Q671 327 671 311V277" stroke="#88b8ff" fill="none"/>
+    <path d="M935 277V377" stroke="#63e4c0"/>
+    <g stroke="#88b8ff"><circle cx="250" cy="277" r="5"/><circle cx="250" cy="377" r="5"/><circle cx="465" cy="377" r="5"/><circle cx="671" cy="277" r="5"/></g>
+    <g stroke="#63e4c0"><circle cx="935" cy="277" r="5"/><circle cx="935" cy="377" r="5"/></g>
+  </g>
+  <g fill="#0c131f"><rect x="159" y="308" width="182" height="38"/><rect x="843" y="308" width="184" height="38"/></g>
+  <text x="250" y="334" class="link">工作台 API · SSE</text>
+  <text x="563" y="313" class="link">内置预览</text>
+  <text x="935" y="334" class="link">独立预览 · HTTP</text>
+
+  <!-- Platform -->
+  <rect x="40" y="377" width="482" height="385" rx="18" fill="#111f35" stroke="#4979b9"/>
+  <text x="68" y="426" class="heading blue">平台服务</text>
+  <text x="494" y="424" class="mono blue" text-anchor="end">WORKER :8787</text>
+  <path d="M68 450H494" stroke="#344c6d"/>
+  <g class="icon" stroke="#8bbaff" transform="translate(74 478)">
+    <path d="M0 11L21 0L42 11L21 22ZM0 21L21 32L42 21M0 31L21 42L42 31"/>
+  </g>
+  <text x="142" y="490" class="label">Agent 与构建服务</text>
+  <text x="142" y="525">模型调度、源码编译、版本管理</text>
+  <rect x="67" y="561" width="428" height="52" rx="9" fill="#203b60"/>
+  <text x="281" y="595" text-anchor="middle" class="blue">应用数据接口 · AtomsCloud</text>
+  <path d="M281 613V641" stroke="#8bbaff" stroke-width="2"/>
+  <rect x="67" y="641" width="428" height="95" rx="10" fill="#0d192c" stroke="#344c6d"/>
+  <g class="icon" stroke="#8bbaff" transform="translate(91 671)">
+    <ellipse cx="20" cy="5" rx="20" ry="7"/><path d="M0 5V34C0 44 40 44 40 34V5M0 19C0 29 40 29 40 19"/>
+  </g>
+  <text x="156" y="681" class="label">本地 D1</text>
+  <text x="156" y="715">项目、历史版本、应用数据</text>
+
+  <!-- Sandbox -->
+  <rect x="678" y="377" width="482" height="385" rx="18" fill="#0e282b" stroke="#368e80"/>
+  <text x="705" y="426" class="heading mint">本地沙箱</text>
+  <text x="1132" y="424" class="mono mint" text-anchor="end">DAEMON :8788</text>
+  <path d="M705 450H1133" stroke="#285550"/>
+  <g class="icon" stroke="#63e4c0" transform="translate(714 477)">
+    <path d="M21 0L42 11V34L21 45L0 34V11ZM0 11L21 22L42 11M21 22V45M11 6L32 17"/>
+  </g>
+  <text x="780" y="490" class="label">沙箱管理进程</text>
+  <text x="780" y="525">项目构建、进程隔离、健康检查</text>
+  <rect x="705" y="561" width="428" height="52" rx="9" fill="#16473f"/>
+  <text x="919" y="595" class="mint" text-anchor="middle">独立预览网关</text>
+  <path d="M806 613V641M1032 613V641" stroke="#63e4c0" stroke-width="2"/>
+  <rect x="705" y="641" width="205" height="95" rx="10" fill="#0b1f23" stroke="#34605a"/>
+  <rect x="928" y="641" width="205" height="95" rx="10" fill="#0b1f23" stroke="#34605a"/>
+  <g text-anchor="middle">
+    <text x="807" y="681" class="label">应用后端</text>
+    <text x="807" y="714" style="font-size:18px" textLength="182" lengthAdjust="spacingAndGlyphs">Node.js · Python · Go</text>
+    <text x="1031" y="681" class="label">前端资源</text>
+    <text x="1031" y="714" style="font-size:19px">构建产物或开发服务</text>
+  </g>
+  <path d="M522 500H678M522 587H547Q559 587 559 599V677Q559 689 571 689H705" stroke="#ffce83" stroke-width="2" fill="none"/>
+  <g fill="#ffce83"><circle cx="522" cy="500" r="4"/><circle cx="678" cy="500" r="4"/><circle cx="522" cy="587" r="4"/><circle cx="705" cy="689" r="4"/></g>
+  <text x="600" y="487" class="link gold">运行管理</text>
+  <text x="621" y="675" class="link gold">数据读写</text>
+</svg>
