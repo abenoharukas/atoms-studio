@@ -9,6 +9,7 @@ import type {
   ProjectDetail,
   ProjectSummary,
   ProjectVersion,
+  SandboxPreviewSession,
   SandboxStatusSnapshot,
   SelectedElementContext,
   StreamEvent,
@@ -234,6 +235,37 @@ export async function stopProjectSandboxApi(
   });
   const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
   return { ok: Boolean(res.ok && data.ok), error: data.error };
+}
+
+export async function fetchPreviewSession(
+  projectId: string,
+  versionId?: string | null
+): Promise<SandboxPreviewSession & { ok: boolean; error?: string }> {
+  const qs = new URLSearchParams({ workspaceId: getWorkspaceId() });
+  if (versionId) qs.set('versionId', versionId);
+  const res = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/preview-session?${qs.toString()}`,
+    { headers: wsHeaders() }
+  );
+  const data = (await res.json().catch(() => ({}))) as Partial<SandboxPreviewSession> & {
+    ok?: boolean;
+    error?: string;
+  };
+  return {
+    ok: Boolean(res.ok && data.ok !== false),
+    mode: data.mode === 'sandbox_origin' ? 'sandbox_origin' : 'worker_preview',
+    previewUrl:
+      data.previewUrl ||
+      `/api/projects/${encodeURIComponent(projectId)}/preview?versionId=${encodeURIComponent(versionId || '')}&workspaceId=${encodeURIComponent(getWorkspaceId())}`,
+    previewOrigin: data.previewOrigin ?? null,
+    expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : null,
+    instanceId: data.instanceId ?? null,
+    versionId: data.versionId ?? versionId ?? null,
+    runId: data.runId ?? null,
+    framework: data.framework ?? null,
+    runtimeMode: data.runtimeMode ?? null,
+    error: data.error,
+  };
 }
 
 export async function fetchConnectors(): Promise<{

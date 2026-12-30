@@ -65,9 +65,14 @@ export async function verifyPreviewInBrowser({
       pageErrors.push(String(err?.message || err).slice(0, 400));
     });
     let proxyApiResponses = 0;
+    const parsedPreview = new URL(previewUrl);
+    const isIndependentGateway = parsedPreview.searchParams.has('atoms_ticket');
     page.on('response', (res) => {
       const u = res.url();
-      if (u.includes('/sandbox/proxy/')) {
+      const isApiCall =
+        u.includes('/sandbox/proxy/') ||
+        (isIndependentGateway && u.startsWith(`${parsedPreview.origin}/api`));
+      if (isApiCall) {
         proxyApiResponses += 1;
         if (res.status() >= 500) {
           apiErrors.push(`${res.request().method()} ${u} -> HTTP ${res.status()}`);
@@ -75,13 +80,16 @@ export async function verifyPreviewInBrowser({
       }
     });
 
-    const previewOrigin = new URL(previewUrl).origin;
-    const hostUrl = `${previewOrigin}/__atoms_verify_host__`;
+    const hostOrigin = isIndependentGateway ? 'http://127.0.0.1:8787' : parsedPreview.origin;
+    const hostUrl = `${hostOrigin}/__atoms_verify_host__`;
+    const sandboxAttr = isIndependentGateway
+      ? 'allow-scripts allow-forms allow-modals allow-popups allow-same-origin'
+      : 'allow-scripts allow-forms allow-modals allow-popups';
     await page.route(hostUrl, async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'text/html; charset=utf-8',
-        body: `<!DOCTYPE html><html><body style="margin:0"><iframe id="sbx-frame" sandbox="allow-scripts allow-forms allow-modals allow-popups" src="${previewUrl}" style="width:1280px;height:820px;border:0"></iframe></body></html>`,
+        body: `<!DOCTYPE html><html><body style="margin:0"><iframe id="sbx-frame" sandbox="${sandboxAttr}" src="${previewUrl}" style="width:1280px;height:820px;border:0"></iframe></body></html>`,
       });
     });
     await page.goto(hostUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
@@ -104,7 +112,7 @@ export async function verifyPreviewInBrowser({
     }
 
     await frame.waitForLoadState('domcontentloaded', { timeout: timeoutMs });
-    await page.waitForTimeout(700);
+    await page.waitForTimeout(isIndependentGateway ? 1_200 : 700);
 
     const bootInfo = await frame.evaluate(() => {
       const bodyText = (document.body?.innerText || '').trim();

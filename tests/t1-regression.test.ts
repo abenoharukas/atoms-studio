@@ -6,7 +6,10 @@ import type { StreamEvent } from '../src/types.ts';
 import { extractStreamingFiles, parseGeneratedFiles } from '../worker/agents.ts';
 import { compileVirtualProject } from '../worker/compiler.ts';
 import { parseModelFileOutput } from '../worker/file-diff.ts';
+import { parseProjectRuntimeConfig } from '../shared/runtime-config.ts';
+import { detectProjectStackProfile } from '../worker/agents.ts';
 import { assembleRunnableHtml, wrapSandboxPreviewHtml } from '../worker/runtime-bridge.ts';
+import { hasSandboxFrontendProject } from '../worker/sandbox-client.ts';
 import { verifyGeneratedApp } from '../worker/verifier.ts';
 import {
   DEAD_BUTTON_TRAP_FILES,
@@ -482,5 +485,124 @@ http.createServer((req, res) => {
     assert.ok(bridged.includes('__atoms_sandbox_bridge__'));
     assert.ok(bridged.includes('/api/projects/proj_sbx_1/sandbox/proxy/styles.css?workspaceId=ws_owner'));
     assert.ok(bridged.includes('/api/projects/proj_sbx_1/sandbox/proxy/app.js?workspaceId=ws_owner'));
+  });
+
+  it('detects multi-framework stacks without silently falling back Vue/Python/Go to React', () => {
+    const vueNew = detectProjectStackProfile({
+      prompt: '用 Vue 3 + Vite 写一个极简待办应用，带 Node 后端校验',
+      isIteration: false,
+    });
+    assert.equal(vueNew.frontendFramework, 'vue');
+    assert.equal(vueNew.backendRuntime, 'node');
+    assert.equal(vueNew.usesViteSandbox, true);
+
+    const pyNew = detectProjectStackProfile({
+      prompt: '用 Python 后端写一个笔记接口，前端默认即可',
+      isIteration: false,
+    });
+    assert.equal(pyNew.frontendFramework, 'react');
+    assert.equal(pyNew.backendRuntime, 'python');
+
+    const goNew = detectProjectStackProfile({
+      prompt: '用 Go 语言写后端服务，提供商品库存接口',
+      isIteration: false,
+    });
+    assert.equal(goNew.backendRuntime, 'go');
+
+    const defaultNew = detectProjectStackProfile({
+      prompt: '做一个番茄钟工具',
+      isIteration: false,
+    });
+    assert.equal(defaultNew.frontendFramework, 'react');
+    assert.equal(defaultNew.backendRuntime, 'none');
+
+    const vueIter = detectProjectStackProfile({
+      prompt: '增加筛选按钮',
+      isIteration: true,
+      existingFiles: {
+        'src/App.vue': '<template><div>Hi</div></template>',
+        'vite.config.js': 'export default {}',
+      },
+    });
+    assert.equal(vueIter.frontendFramework, 'vue');
+    assert.equal(vueIter.usesViteSandbox, true);
+    assert.equal(
+      hasSandboxFrontendProject({ 'src/App.vue': '<template></template>' }),
+      true
+    );
+
+    // Cross-stack migration: Vue + Python -> React + Go MUST select target stack (React + Go), NOT old Vue/Python!
+    const migrateVuePyToReactGo = detectProjectStackProfile({
+      prompt: '把当前 Vue 3 + Python 应用重构迁移为 React + Vite 前端 + Go 后端，保留 D1 数据',
+      isIteration: true,
+      existingFiles: {
+        'atoms.runtime.json': JSON.stringify({ version: 1, mode: 'fullstack', framework: 'vue', backend: { entry: 'server/main.py' } }),
+        'src/App.vue': '<template><div>V1</div></template>',
+        'server/main.py': 'print(1)',
+      },
+    });
+    assert.equal(migrateVuePyToReactGo.frontendFramework, 'react');
+    assert.equal(migrateVuePyToReactGo.backendRuntime, 'go');
+    assert.equal(migrateVuePyToReactGo.usesViteSandbox, true);
+  });
+
+  it('parses shared runtime config identically for Go packages, workdir, custom scripts, and conflict diagnostics', () => {
+    const goMulti = parseProjectRuntimeConfig({
+      'go.mod': 'module demo\ngo 1.22\n',
+      'server/main.go': 'package main',
+      'server/message.go': 'package main',
+    });
+    assert.equal(goMulti.ok, true);
+    assert.equal(goMulti.mode, 'unified');
+    assert.equal(goMulti.backend?.command, 'go run ./server');
+    assert.equal(goMulti.backend?.check?.command, 'go vet ./server');
+
+    const appWorkdir = parseProjectRuntimeConfig({
+      'atoms.runtime.json': JSON.stringify({
+        version: 1,
+        mode: 'fullstack',
+        workdir: 'app',
+        backend: { entry: 'cmd/api/main.go' },
+      }),
+      'app/package.json': JSON.stringify({
+        name: 'app',
+        dependencies: { vue: '^3.5.0' },
+        devDependencies: { vite: '^6.0.0' },
+        scripts: { dev: 'vite', build: 'vite build' },
+      }),
+      'app/go.mod': 'module app\ngo 1.22\n',
+      'app/cmd/api/main.go': 'package main',
+    });
+    assert.equal(appWorkdir.ok, true);
+    assert.equal(appWorkdir.workdir, 'app');
+    assert.equal(appWorkdir.backend?.command, 'go run ./cmd/api');
+    assert.equal(appWorkdir.build?.outDir, 'dist');
+
+    const customNoVite = parseProjectRuntimeConfig({
+      'atoms.runtime.json': JSON.stringify({
+        version: 1,
+        mode: 'frontend',
+        frontend: { command: 'node dev-server.mjs', healthPath: '/' },
+      }),
+      'dev-server.mjs': 'console.log("hi")',
+    });
+    assert.equal(customNoVite.ok, true);
+    assert.equal(customNoVite.viteBased, false);
+    assert.equal(customNoVite.frontend?.command, 'node dev-server.mjs');
+    assert.equal(customNoVite.build, null);
+
+    const conflict = parseProjectRuntimeConfig({
+      'package.json': JSON.stringify({ dependencies: { vue: '^3.5.0' } }),
+      'pnpm-lock.yaml': 'lockfileVersion: 9.0',
+      'package-lock.json': '{}',
+    });
+    assert.equal(conflict.ok, false);
+    assert.ok(conflict.errors.some((e) => e.field === 'toolchain.packageManager'));
+
+    const brokenJson = parseProjectRuntimeConfig({
+      'atoms.runtime.json': '{bad json',
+    });
+    assert.equal(brokenJson.ok, false);
+    assert.equal(brokenJson.errors[0]?.field, 'atoms.runtime.json');
   });
 });

@@ -406,7 +406,11 @@ async function main() {
       headers: { 'Content-Type': 'application/json', 'X-Atoms-Workspace': wsBeta },
       body: JSON.stringify({ files: makeFullstackTodoV1(), label: 'Sibling V1', workspaceId: wsBeta }),
     });
-    const siblingRecord = daemon.registry.get(siblingProj.project.id);
+    const siblingRecord =
+      daemon.registry.get(siblingProj.project.id) ||
+      Array.from(daemon.registry.values()).find(
+        (r) => r?.logicalProjectId === siblingProj.project.id
+      );
     const siblingFile = path.join(siblingRecord.sandbox.rootDir, 'src/server.mjs');
 
     const probeRes = await fetch(

@@ -574,14 +574,18 @@ function scoreContextFilePriority(path: string, promptLower: string): {
   }
 
   const lower = path.toLowerCase();
-  if (/^(?:server\/index|src\/server|backend\/server|server)\.(?:mjs|cjs|js)$/i.test(lower)) {
+  if (lower === 'atoms.runtime.json' || /^vite\.config\.(?:js|mjs|cjs|ts)$/i.test(lower)) {
+    score += 90;
+  } else if (/^(?:server\/(?:index|main|app)|src\/server|backend\/(?:server|main)|server)\.(?:mjs|cjs|js|py|go)$/i.test(lower)) {
     score += 88;
-  } else if (lower.startsWith('server/')) {
+  } else if (lower.startsWith('server/') || lower.startsWith('backend/')) {
     score += 84;
   } else if (lower === 'public/index.html') {
     score += 82;
-  } else if (/^(?:src\/)?app\.(?:tsx|jsx|ts|js)$/i.test(lower)) {
+  } else if (/^(?:src\/)?app\.(?:vue|svelte|tsx|jsx|ts|js)$/i.test(lower)) {
     score += 80;
+  } else if (lower.endsWith('.vue') || lower.endsWith('.svelte') || lower.endsWith('.py') || lower.endsWith('.go')) {
+    score += 72;
   } else if (/^src\/components\//i.test(lower)) {
     score += 68;
   } else if (/^src\/(?:hooks|utils|lib|pages|store|state)\//i.test(lower)) {

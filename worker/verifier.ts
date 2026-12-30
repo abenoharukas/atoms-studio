@@ -4,7 +4,9 @@ import { compileVirtualProject, normalizeVirtualPath } from './compiler.ts';
 import {
   detectBackendEntryFile,
   hasCompiledFrontendFiles,
+  hasSandboxFrontendProject,
   isBackendFilePath,
+  parseProjectRuntimeConfig,
   stripBackendFiles,
 } from './sandbox-client.ts';
 
@@ -342,12 +344,24 @@ export function verifyGeneratedApp(
         : (content ?? '');
   }
 
+  const parsedRuntime = parseProjectRuntimeConfig(sanitizedFiles);
   const backendEntry = detectBackendEntryFile(sanitizedFiles);
-  if (backendEntry) {
+  const sandboxFrontend = hasSandboxFrontendProject(sanitizedFiles);
+
+  if (!parsedRuntime.ok || sandboxFrontend || backendEntry) {
     const blockingErrors: string[] = [];
     const warnings: string[] = [];
-    const serverCode = sanitizedFiles[backendEntry] || '';
-    const rawHtml = sanitizedFiles['public/index.html'] || sanitizedFiles['index.html'] || '';
+    if (!parsedRuntime.ok) {
+      for (const diag of parsedRuntime.errors) {
+        blockingErrors.push(`[${diag.field}] ${diag.message}`);
+      }
+    }
+    const serverCode = backendEntry ? sanitizedFiles[backendEntry] || '' : '';
+    const rawHtml =
+      sanitizedFiles['public/index.html'] ||
+      sanitizedFiles['index.html'] ||
+      (parsedRuntime.workdir !== '.' ? sanitizedFiles[`${parsedRuntime.workdir}/index.html`] : '') ||
+      '';
 
     for (const [name, content] of Object.entries(sanitizedFiles)) {
       for (const pat of TRUNCATION_PATTERNS) {
@@ -358,39 +372,131 @@ export function verifyGeneratedApp(
       }
     }
 
+    if (sanitizedFiles['package.json']) {
+      try {
+        JSON.parse(sanitizedFiles['package.json']);
+      } catch (err) {
+        blockingErrors.push(
+          `package.json JSON 解析失败: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+    if (sanitizedFiles['atoms.runtime.json']) {
+      try {
+        JSON.parse(sanitizedFiles['atoms.runtime.json']);
+      } catch (err) {
+        blockingErrors.push(
+          `atoms.runtime.json JSON 解析失败: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
     let jsSyntaxOk = true;
-    try {
-      parseJsAst(serverCode, { ecmaVersion: 'latest', sourceType: 'module' });
-    } catch (err) {
-      jsSyntaxOk = false;
-      blockingErrors.push(
-        `后端入口 ${backendEntry} 语法错误: ${err instanceof Error ? err.message : String(err)}`
-      );
-    }
+    const isNodeBackend = Boolean(backendEntry && /\.(?:mjs|cjs|js)$/i.test(backendEntry));
+    const isPythonBackend = Boolean(backendEntry && /\.py$/i.test(backendEntry));
+    const isGoBackend = Boolean(backendEntry && /\.go$/i.test(backendEntry));
 
-    if (!/\bPORT\b/.test(serverCode)) {
-      blockingErrors.push(`${backendEntry} 必须读取 process.env.PORT 启动 HTTP 服务监听。`);
-    }
-    if (!/\/health/.test(serverCode)) {
-      blockingErrors.push(`${backendEntry} 必须提供 GET /health 健康检查接口返回 HTTP 200。`);
-    }
-
-    // Syntax check any additional server/*.mjs files
-    for (const [name, content] of Object.entries(sanitizedFiles)) {
-      if (name === backendEntry) continue;
-      if (isBackendFilePath(name) && /\.(?:mjs|cjs|js)$/i.test(name)) {
+    if (backendEntry) {
+      if (isNodeBackend) {
         try {
-          parseJsAst(content, { ecmaVersion: 'latest', sourceType: 'module' });
+          parseJsAst(serverCode, { ecmaVersion: 'latest', sourceType: 'module' });
         } catch (err) {
           jsSyntaxOk = false;
           blockingErrors.push(
-            `后端模块 ${name} 语法错误: ${err instanceof Error ? err.message : String(err)}`
+            `后端入口 ${backendEntry} 语法错误: ${err instanceof Error ? err.message : String(err)}`
           );
+        }
+      }
+
+      if (!/\bPORT\b/.test(serverCode)) {
+        blockingErrors.push(`${backendEntry} 必须读取环境变量 PORT 启动 HTTP 服务监听。`);
+      }
+      if (!/\/health/.test(serverCode)) {
+        blockingErrors.push(`${backendEntry} 必须提供 GET /health 健康检查接口返回 HTTP 200。`);
+      }
+
+      // Syntax check any additional Node server/*.mjs files
+      for (const [name, content] of Object.entries(sanitizedFiles)) {
+        if (name === backendEntry) continue;
+        if (isBackendFilePath(name) && /\.(?:mjs|cjs|js)$/i.test(name)) {
+          try {
+            parseJsAst(content, { ecmaVersion: 'latest', sourceType: 'module' });
+          } catch (err) {
+            jsSyntaxOk = false;
+            blockingErrors.push(
+              `后端模块 ${name} 语法错误: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
         }
       }
     }
 
-    // Split compile: when frontend uses React/TSX or root index.html, reuse compileVirtualProject on frontend-only files!
+    // Generic polyglot / Vite / custom runtime-config sandbox path
+    // Real build/compile verification runs inside the isolated sandbox daemon — NEVER silently fall back to legacy compiler!
+    if (!parsedRuntime.ok || sandboxFrontend || isPythonBackend || isGoBackend || parsedRuntime.mode === 'unified') {
+      let allCssBalanced = true;
+      for (const [name, content] of Object.entries(sanitizedFiles)) {
+        if (!name.toLowerCase().endsWith('.css')) continue;
+        const cssCheck = checkCssBalance(content);
+        if (!cssCheck.ok) {
+          allCssBalanced = false;
+          blockingErrors.push(`${name} 花括号未闭合 (差值 ${cssCheck.delta})。`);
+        }
+      }
+
+      const combinedAll = Object.values(sanitizedFiles).join('\n');
+      const interactiveControls = countInteractiveControls(rawHtml, combinedAll);
+      const passed = blockingErrors.length === 0;
+      const fwLabel = Object.keys(sanitizedFiles).some((k) => /\.vue$/i.test(k))
+        ? 'Vue 3 + Vite'
+        : Object.keys(sanitizedFiles).some((k) => /\.svelte$/i.test(k))
+          ? 'Svelte + Vite'
+          : sandboxFrontend
+            ? 'Vite Sandbox'
+            : isPythonBackend
+              ? 'Python Backend'
+              : 'Go Backend';
+
+      const tiers: VerificationTierStatus = {
+        compile: passed ? 'pass' : 'fail',
+        boot: 'unverified',
+        interactive: 'unverified',
+        backend: backendEntry ? 'unverified' : undefined,
+        details: [
+          `compile: ${passed ? 'pass' : 'fail'} (${fwLabel}${backendEntry ? ` + ${backendEntry}` : ''})`,
+          'sandbox: pending real isolated install/build/boot verification',
+        ],
+      };
+
+      return {
+        passed,
+        blockingErrors,
+        warnings,
+        summaryBadges: [
+          fwLabel,
+          backendEntry ? `Backend (${backendEntry})` : 'Sandbox Frontend',
+          allCssBalanced ? 'CSS OK' : 'CSS FAIL',
+        ],
+        sanitizedFiles,
+        metrics: {
+          jsSyntaxOk: jsSyntaxOk && passed,
+          cssBalanced: allCssBalanced,
+          interactiveControls,
+          declaredDomIds: extractDeclaredIds([rawHtml]).size,
+          matchedDomIds: 0,
+          totalQueriedDomIds: 0,
+          unguardedMissingIds: [],
+          missingContractIds: [],
+          unwiredButtons: [],
+          atomsCloudBound: false,
+          usesReact: Object.keys(sanitizedFiles).some((k) => /\.(?:tsx|jsx)$/i.test(k)),
+          moduleCount: Object.keys(sanitizedFiles).length,
+        },
+        tiers,
+      };
+    }
+
+    // Legacy split compile: React/TSX or root index.html compiled in-Worker + Node server/index.mjs in sandbox!
     if (hasCompiledFrontendFiles(sanitizedFiles)) {
       const frontendOnly = stripBackendFiles(sanitizedFiles);
       const feCompile = compileVirtualProject(frontendOnly);

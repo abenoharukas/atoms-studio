@@ -1004,6 +1004,7 @@ export interface SandboxPreviewBridgeOptions {
   workspaceId: string;
   sandboxPid?: number | null;
   sandboxPort?: number | null;
+  proxyBaseOverride?: string;
 }
 
 function rewriteRelativeAssetUrl(rawUrl: string, proxyBase: string, workspaceId: string): string {
@@ -1025,7 +1026,10 @@ export function wrapSandboxPreviewHtml(
   opts: SandboxPreviewBridgeOptions
 ): string {
   const origin = opts.apiOrigin.replace(/\/+$/, '');
-  const proxyBase = `${origin}/api/projects/${encodeURIComponent(opts.projectId)}/sandbox/proxy`;
+  const proxyBase = (
+    opts.proxyBaseOverride ||
+    `${origin}/api/projects/${encodeURIComponent(opts.projectId)}/sandbox/proxy`
+  ).replace(/\/+$/, '');
 
   const rewrittenHtml = (rawHtml || '').replace(
     /\b(href|src)=["']([^"']+)["']/gi,

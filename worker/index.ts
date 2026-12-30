@@ -43,6 +43,10 @@ import {
   detectBackendEntryFile,
   getProjectSandboxStatus,
   hasCompiledFrontendFiles,
+  hasSandboxFrontendProject,
+  issueSandboxPreviewTicket,
+  needsSandboxExecution,
+  parseProjectRuntimeConfig,
   proxyRequestToSandbox,
   resolveSandboxDaemonConfig,
   restartProjectSandbox,
@@ -75,25 +79,246 @@ const pendingCandidatePreviews = new Map<
   { projectId: string; files: VirtualFiles; workspaceId: string; title: string; expiresAt: number }
 >();
 
-function buildSandboxDataApiEnv(
+let sandboxTokenTableReady = false;
+
+interface ActiveRunRow {
+  project_id: string;
+  environment: 'preview' | 'published';
+  version_id: string;
+  run_id: string;
+  instance_id: string;
+  revision: number;
+  updated_at: string;
+}
+
+async function ensureSandboxTokenTable(db: D1Database): Promise<void> {
+  if (sandboxTokenTableReady) return;
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS sandbox_data_tokens (
+        token_hash TEXT PRIMARY KEY,
+        token_id TEXT,
+        project_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        instance_id TEXT NOT NULL,
+        run_id TEXT,
+        expires_at TEXT NOT NULL,
+        revoked INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      )`
+    )
+    .run();
+  // Safe additive migration for pre-existing local D1 databases
+  await db.prepare('ALTER TABLE sandbox_data_tokens ADD COLUMN token_id TEXT').run().catch(() => {});
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS project_active_runs (
+        project_id TEXT NOT NULL,
+        environment TEXT NOT NULL,
+        version_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        instance_id TEXT NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, environment)
+      )`
+    )
+    .run();
+  sandboxTokenTableReady = true;
+}
+
+async function getActiveRunRecord(
+  db: D1Database,
+  projectId: string,
+  environment: 'preview' | 'published'
+): Promise<ActiveRunRow | null> {
+  await ensureSandboxTokenTable(db);
+  return await db
+    .prepare('SELECT * FROM project_active_runs WHERE project_id = ? AND environment = ?')
+    .bind(projectId, environment)
+    .first<ActiveRunRow>();
+}
+
+async function resolveLiveInstanceId(
+  db: D1Database,
+  projectId: string,
+  environment: 'preview' | 'published'
+): Promise<string> {
+  const row = await getActiveRunRecord(db, projectId, environment);
+  if (row?.instance_id) return row.instance_id;
+  return environment === 'published' ? `${projectId}__published` : projectId;
+}
+
+async function switchActiveRunAtomically(
+  db: D1Database,
+  opts: {
+    projectId: string;
+    environment: 'preview' | 'published';
+    expectedRevision: number | null;
+    versionId: string;
+    runId: string;
+    instanceId: string;
+  }
+): Promise<{ ok: true; revision: number } | { ok: false; conflict: true }> {
+  await ensureSandboxTokenTable(db);
+  const now = new Date().toISOString();
+  if (opts.expectedRevision === null) {
+    try {
+      await db
+        .prepare(
+          `INSERT INTO project_active_runs (project_id, environment, version_id, run_id, instance_id, revision, updated_at)
+           VALUES (?, ?, ?, ?, ?, 1, ?)`
+        )
+        .bind(opts.projectId, opts.environment, opts.versionId, opts.runId, opts.instanceId, now)
+        .run();
+      return { ok: true, revision: 1 };
+    } catch {
+      return { ok: false, conflict: true };
+    }
+  }
+
+  const nextRev = opts.expectedRevision + 1;
+  const upd = await db
+    .prepare(
+      `UPDATE project_active_runs
+       SET version_id = ?, run_id = ?, instance_id = ?, revision = ?, updated_at = ?
+       WHERE project_id = ? AND environment = ? AND revision = ?`
+    )
+    .bind(
+      opts.versionId,
+      opts.runId,
+      opts.instanceId,
+      nextRev,
+      now,
+      opts.projectId,
+      opts.environment,
+      opts.expectedRevision
+    )
+    .run();
+
+  if (!upd.meta || upd.meta.changes === 0) {
+    return { ok: false, conflict: true };
+  }
+  return { ok: true, revision: nextRev };
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+async function revokeSandboxDataTokens(db: D1Database, instanceId: string): Promise<void> {
+  await ensureSandboxTokenTable(db);
+  await db
+    .prepare('UPDATE sandbox_data_tokens SET revoked = 1 WHERE instance_id = ? AND revoked = 0')
+    .bind(instanceId)
+    .run();
+}
+
+async function revokeAllProjectSandboxDataTokens(db: D1Database, projectId: string): Promise<void> {
+  await ensureSandboxTokenTable(db);
+  await db
+    .prepare('UPDATE sandbox_data_tokens SET revoked = 1 WHERE project_id = ? AND revoked = 0')
+    .bind(projectId)
+    .run();
+}
+
+function parseOptionalTestTokenTtlMs(origin: string, headerVal?: string | null): number | undefined {
+  if (!headerVal) return undefined;
+  // Strictly allow short test TTL overrides ONLY on local loopback hosts!
+  if (!/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(origin)) return undefined;
+  const parsed = Number(headerVal);
+  if (!Number.isFinite(parsed) || parsed < 1_000 || parsed > 120_000) return undefined;
+  return Math.floor(parsed);
+}
+
+interface SandboxDataApiEnvBundle {
+  dataApiUrl?: string;
+  dataApiToken?: string;
+  dataTokenId?: string;
+  dataTokenExpiresAt?: string;
+  dataTokenRenewUrl?: string;
+  dataScope: string;
+}
+
+async function buildSandboxDataApiEnv(
+  db: D1Database,
   env: Env,
   origin: string,
   projectId: string,
-  scope: 'default' | 'test' = 'default'
-): { dataApiUrl?: string; dataApiToken?: string; dataScope: string } {
+  scope: string = 'default',
+  instanceId?: string,
+  runId?: string | null,
+  opts?: { customTtlMs?: number }
+): Promise<SandboxDataApiEnvBundle> {
   const cfg = resolveSandboxDaemonConfig(env, origin);
   if (!cfg) return { dataScope: scope };
+  await ensureSandboxTokenTable(db);
+
+  const effectiveInstance =
+    instanceId ||
+    (scope.startsWith('test')
+      ? `${projectId}__test`
+      : scope === 'published'
+        ? `${projectId}__published`
+        : projectId);
+  const effectiveRunId = runId || effectiveInstance;
+
+  // Only revoke tokens belonging to THIS exact instanceId — never touch another running version's token!
+  await revokeSandboxDataTokens(db, effectiveInstance);
+
+  const rawBytes = new Uint8Array(24);
+  crypto.getRandomValues(rawBytes);
+  const rawToken =
+    'atoms_dt_' +
+    Array.from(rawBytes)
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  const tokenId = `dtk_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const tokenHash = await sha256Hex(rawToken);
+  const now = Date.now();
+  const defaultTtlMs = scope.startsWith('test') ? 15 * 60 * 1000 : 2 * 60 * 60 * 1000;
+  const ttlMs = opts?.customTtlMs ?? defaultTtlMs;
+  const expiresAtIso = new Date(now + ttlMs).toISOString();
+
+  await db
+    .prepare(
+      `INSERT INTO sandbox_data_tokens (token_hash, token_id, project_id, scope, instance_id, run_id, expires_at, revoked, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
+    )
+    .bind(
+      tokenHash,
+      tokenId,
+      projectId,
+      scope,
+      effectiveInstance,
+      effectiveRunId,
+      expiresAtIso,
+      new Date(now).toISOString()
+    )
+    .run();
+
   const cleanOrigin = origin.replace(/\/+$/, '');
   return {
-    dataApiUrl: `${cleanOrigin}/api/internal/sandbox-data/${encodeURIComponent(projectId)}/${scope}`,
-    dataApiToken: cfg.token,
+    dataApiUrl: `${cleanOrigin}/api/internal/sandbox-data/${encodeURIComponent(projectId)}/${encodeURIComponent(scope)}`,
+    dataApiToken: rawToken,
+    dataTokenId: tokenId,
+    dataTokenExpiresAt: expiresAtIso,
+    dataTokenRenewUrl: `${cleanOrigin}/api/internal/sandbox-runs/${encodeURIComponent(effectiveRunId)}/renew`,
     dataScope: scope,
   };
 }
 
 function resolveSandboxD1ScopeKey(projectId: string, scope: string): string {
-  const safeScope = scope === 'test' ? 'test' : 'default';
-  return `${projectId}__scope_sandbox_${safeScope}`;
+  if (scope === 'published') return `${projectId}__scope_sandbox_published`;
+  if (scope === 'test') return `${projectId}__scope_sandbox_test`;
+  if (scope.startsWith('test_')) {
+    const safeSuffix = scope.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
+    return `${projectId}__scope_sandbox_${safeSuffix}`;
+  }
+  return `${projectId}__scope_sandbox_default`;
 }
 
 async function projectHasBackendEnforcement(db: D1Database, scopeProjectId: string): Promise<boolean> {
@@ -810,8 +1035,20 @@ app.delete('/api/projects/:id', async (c) => {
     c.env.DB.prepare('DELETE FROM projects WHERE id = ?').bind(id),
   ]);
 
-  await destroyProjectSandbox(c.env, new URL(c.req.url).origin, id);
-  await destroyProjectSandbox(c.env, new URL(c.req.url).origin, `${id}__test`);
+  const [prevPreviewRun, prevPublishedRun] = await Promise.all([
+    getActiveRunRecord(c.env.DB, id, 'preview').catch(() => null),
+    getActiveRunRecord(c.env.DB, id, 'published').catch(() => null),
+  ]);
+  await ensureSandboxTokenTable(c.env.DB);
+  await c.env.DB.prepare('DELETE FROM project_active_runs WHERE project_id = ?').bind(id).run().catch(() => {});
+  await revokeAllProjectSandboxDataTokens(c.env.DB, id);
+  const delOrigin = new URL(c.req.url).origin;
+  const instancesToDestroy = new Set<string>([id, `${id}__test`, `${id}__published`]);
+  if (prevPreviewRun?.instance_id) instancesToDestroy.add(prevPreviewRun.instance_id);
+  if (prevPublishedRun?.instance_id) instancesToDestroy.add(prevPublishedRun.instance_id);
+  await Promise.allSettled(
+    Array.from(instancesToDestroy).map((inst) => destroyProjectSandbox(c.env, delOrigin, inst))
+  );
 
   return c.json({ ok: true });
 });
@@ -884,6 +1121,7 @@ app.post('/api/projects/:id/stop', async (c) => {
     ctrl.abort(new Error('生成已由用户手动停止'));
     activeRunControllers.delete(projectId);
   }
+  await revokeSandboxDataTokens(c.env.DB, `${projectId}__test`);
   await destroyProjectSandbox(c.env, new URL(c.req.url).origin, `${projectId}__test`);
   return c.json({ ok: true, stopped: Boolean(ctrl) });
 });
@@ -1474,30 +1712,49 @@ app.post('/api/projects/:id/runs', async (c) => {
           },
           onSandboxVerify: async (candidateFiles, entryFile) => {
             await updateBuildRun(c.env.DB, buildRun.id, { stage: 'sandbox_verify' });
+            const targetLabel = entryFile || (hasSandboxFrontendProject(candidateFiles) ? 'Vite/Framework Sandbox' : 'sandbox');
             await sendEvent({
               type: 'agent_stage',
               agentId: 'alex',
-              statusText: `🐳 正在独立后端沙箱中执行语法检查与健康启动 (${entryFile})...`,
+              statusText: `🐳 正在隔离候选沙箱中执行依赖、编译与健康启动校验 (${targetLabel})...`,
               toolCard: {
                 id: crypto.randomUUID(),
                 tool: 'sandbox_boot',
-                label: 'Build & Boot Isolated Backend Sandbox',
-                target: entryFile,
+                label: 'Build & Boot Isolated Candidate Sandbox',
+                target: targetLabel,
                 status: 'running',
               },
             });
-            const dataEnv = buildSandboxDataApiEnv(c.env, requestOrigin, projectId, 'default');
-            return await syncAndVerifySandbox(c.env, requestOrigin, {
+            // Always verify candidate in an isolated candidate directory + test data scope so live running version is NEVER disrupted!
+            const candInstanceId = `${projectId}__cand_${buildRun.id.slice(-10)}`;
+            const dataEnv = await buildSandboxDataApiEnv(
+              c.env.DB,
+              c.env,
+              requestOrigin,
               projectId,
+              'test',
+              candInstanceId,
+              buildRun.id
+            );
+            const syncRes = await syncAndVerifySandbox(c.env, requestOrigin, {
+              projectId: candInstanceId,
+              logicalProjectId: projectId,
               files: candidateFiles,
-              entryFile,
+              entryFile: entryFile || undefined,
               runId: buildRun.id,
+              studioOrigin: requestOrigin,
               ...dataEnv,
-              rollbackOnFailure: true,
+              rollbackOnFailure: false,
             });
+            if (!syncRes.ok) {
+              await revokeSandboxDataTokens(c.env.DB, candInstanceId);
+              await destroyProjectSandbox(c.env, requestOrigin, candInstanceId);
+            }
+            return syncRes;
           },
           onBrowserVerify: async (candidateFiles, entryFile) => {
-            if (!entryFile) {
+            const isSandboxProj = needsSandboxExecution(candidateFiles);
+            if (!isSandboxProj) {
               return { daemonAvailable: false, ok: true, executed: false, reason: 'Static frontend project' };
             }
             const daemonCfg = resolveSandboxDaemonConfig(c.env, requestOrigin);
@@ -1508,19 +1765,55 @@ app.post('/api/projects/:id/runs', async (c) => {
             await sendEvent({
               type: 'agent_stage',
               agentId: 'alex',
-              statusText: '🧪 正在无头浏览器中基于隔离测试数据验证页面交互与后端接口...',
+              statusText: '🧪 正在无头浏览器中基于隔离候选环境与测试数据验证页面交互与接口...',
             });
 
-            const testInstanceId = `${projectId}__test`;
+            const candInstanceId = `${projectId}__cand_${buildRun.id.slice(-10)}`;
             const candidateToken = `cand_${crypto.randomUUID().replace(/-/g, '')}`;
-            const testDataEnv = buildSandboxDataApiEnv(c.env, requestOrigin, projectId, 'test');
 
             try {
+              // For sandbox-hosted frontend (Vite/Vue/React/Svelte/Unified), test directly via the candidate's independent Preview Gateway URL!
+              if (hasSandboxFrontendProject(candidateFiles)) {
+                const ticket = await issueSandboxPreviewTicket(
+                  c.env,
+                  requestOrigin,
+                  candInstanceId,
+                  requestOrigin
+                );
+                if (!ticket.ok || !ticket.url) {
+                  return {
+                    daemonAvailable: ticket.daemonAvailable,
+                    ok: false,
+                    executed: true,
+                    failedStep: 'candidate_preview_ticket',
+                    expected: 'Candidate sandbox preview gateway is reachable',
+                    actual: ticket.error || 'Failed to issue preview ticket for candidate sandbox',
+                  };
+                }
+                return await verifySandboxInBrowser(c.env, requestOrigin, candInstanceId, {
+                  previewUrl: ticket.url,
+                  timeoutMs: 18_000,
+                });
+              }
+
+              // Legacy React-in-Worker + Node server/index.mjs candidate verification
+              const testInstanceId = `${projectId}__test`;
+              const testDataEnv = await buildSandboxDataApiEnv(
+                c.env.DB,
+                c.env,
+                requestOrigin,
+                projectId,
+                'test',
+                testInstanceId,
+                buildRun.id
+              );
               const testSync = await syncAndVerifySandbox(c.env, requestOrigin, {
                 projectId: testInstanceId,
+                logicalProjectId: projectId,
                 files: candidateFiles,
-                entryFile,
+                entryFile: entryFile || undefined,
                 runId: buildRun.id,
+                studioOrigin: requestOrigin,
                 ...testDataEnv,
                 rollbackOnFailure: false,
               });
@@ -1553,7 +1846,10 @@ app.post('/api/projects/:id/runs', async (c) => {
               });
             } finally {
               pendingCandidatePreviews.delete(candidateToken);
-              await destroyProjectSandbox(c.env, requestOrigin, testInstanceId);
+              await revokeSandboxDataTokens(c.env.DB, candInstanceId);
+              await destroyProjectSandbox(c.env, requestOrigin, candInstanceId);
+              await revokeSandboxDataTokens(c.env.DB, `${projectId}__test`);
+              await destroyProjectSandbox(c.env, requestOrigin, `${projectId}__test`);
               await c.env.DB.prepare('DELETE FROM app_kv_store WHERE project_id = ?')
                 .bind(resolveSandboxD1ScopeKey(projectId, 'test'))
                 .run()
@@ -1692,18 +1988,45 @@ app.post('/api/projects/:id/runs', async (c) => {
         const nextVerNum = committed.versionNum;
         const versionFullLabel = committed.label;
 
-        const committedBackendEntry = detectBackendEntryFile(eng.files);
-        if (committedBackendEntry) {
-          const dataEnv = buildSandboxDataApiEnv(c.env, requestOrigin, projectId, 'default');
-          await syncAndVerifySandbox(c.env, requestOrigin, {
+        if (needsSandboxExecution(eng.files)) {
+          const committedBackendEntry = detectBackendEntryFile(eng.files);
+          const prevLiveRun = await getActiveRunRecord(c.env.DB, projectId, 'preview');
+          const nextRunId = buildRun.id;
+          const nextInstanceId = `${projectId}__run_${nextRunId.slice(-10)}`;
+          const dataEnv = await buildSandboxDataApiEnv(
+            c.env.DB,
+            c.env,
+            requestOrigin,
             projectId,
+            'default',
+            nextInstanceId,
+            nextRunId
+          );
+          const liveSync = await syncAndVerifySandbox(c.env, requestOrigin, {
+            projectId: nextInstanceId,
+            logicalProjectId: projectId,
             files: eng.files,
-            entryFile: committedBackendEntry,
+            entryFile: committedBackendEntry || undefined,
             versionId,
-            runId: buildRun.id,
+            runId: nextRunId,
+            studioOrigin: requestOrigin,
             ...dataEnv,
             rollbackOnFailure: false,
-          }).catch(() => {});
+          }).catch(() => null);
+          if (liveSync?.ok) {
+            await switchActiveRunAtomically(c.env.DB, {
+              projectId,
+              environment: 'preview',
+              expectedRevision: prevLiveRun ? prevLiveRun.revision : null,
+              versionId,
+              runId: nextRunId,
+              instanceId: nextInstanceId,
+            });
+            if (prevLiveRun?.instance_id && prevLiveRun.instance_id !== nextInstanceId) {
+              await revokeSandboxDataTokens(c.env.DB, prevLiveRun.instance_id);
+              await destroyProjectSandbox(c.env, requestOrigin, prevLiveRun.instance_id);
+            }
+          }
         }
 
         const alexMsg = await insertMessage(c.env.DB, {
@@ -1916,6 +2239,7 @@ app.post('/api/projects/:id/versions', async (c) => {
     files: VirtualFiles;
     label?: string;
     workspaceId?: string;
+    expectedBaseVersionId?: string | null;
   }>();
 
   const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
@@ -1928,6 +2252,18 @@ app.post('/api/projects/:id/versions', async (c) => {
   if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
     return c.json({ error: '无权修改其他工作区的项目' }, 403);
   }
+  if (
+    body.expectedBaseVersionId !== undefined &&
+    body.expectedBaseVersionId !== projectRow.active_version_id
+  ) {
+    return c.json(
+      {
+        error: '检测到并发版本变更：你编辑的不是最新版本，已阻止过期代码覆盖，请刷新后重试',
+        currentActiveVersionId: projectRow.active_version_id,
+      },
+      409
+    );
+  }
 
   const prevVerRow = projectRow.active_version_id
     ? await c.env.DB.prepare('SELECT * FROM versions WHERE id = ?').bind(projectRow.active_version_id).first<VersionRow>()
@@ -1935,28 +2271,90 @@ app.post('/api/projects/:id/versions', async (c) => {
   const prevVer = prevVerRow ? mapVersion(prevVerRow) : null;
 
   const requestOrigin = new URL(c.req.url).origin;
+  const parsedRuntime = parseProjectRuntimeConfig(body.files);
+  if (!parsedRuntime.ok) {
+    return c.json(
+      {
+        error: parsedRuntime.errors[0]?.message || '运行配置校验失败',
+        stage: 'config',
+        diagnostics: parsedRuntime.errors,
+        rolledBack: true,
+      },
+      422
+    );
+  }
+
   const backendEntry = detectBackendEntryFile(body.files);
+  const needsSandbox = parsedRuntime.needsSandboxExecution;
+  const prevActiveRun = needsSandbox
+    ? await getActiveRunRecord(c.env.DB, projectId, 'preview')
+    : null;
+  const nextRunId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  const nextInstanceId = `${projectId}__run_${nextRunId}`;
+  const customTtlMs = parseOptionalTestTokenTtlMs(
+    requestOrigin,
+    c.req.header('x-atoms-test-token-ttl-ms')
+  );
+
   let sandboxSync = null;
-  if (backendEntry) {
-    const dataEnv = buildSandboxDataApiEnv(c.env, requestOrigin, projectId, 'default');
-    const syncRes = await syncAndVerifySandbox(c.env, requestOrigin, {
+  if (needsSandbox) {
+    // Boot & verify the candidate in a brand-new physical instance!
+    // Live V1's directory, process, gateway, and D1 token are NEVER touched until commit succeeds!
+    const nextDataEnv = await buildSandboxDataApiEnv(
+      c.env.DB,
+      c.env,
+      requestOrigin,
       projectId,
+      'default',
+      nextInstanceId,
+      nextRunId,
+      { customTtlMs }
+    );
+    const syncRes = await syncAndVerifySandbox(c.env, requestOrigin, {
+      projectId: nextInstanceId,
+      logicalProjectId: projectId,
       files: body.files,
-      entryFile: backendEntry,
-      ...dataEnv,
-      rollbackOnFailure: true,
+      entryFile: backendEntry || undefined,
+      runId: nextRunId,
+      studioOrigin: requestOrigin,
+      ...nextDataEnv,
+      rollbackOnFailure: false,
     });
     if (syncRes.daemonAvailable && !syncRes.ok) {
+      await revokeSandboxDataTokens(c.env.DB, nextInstanceId);
+      await destroyProjectSandbox(c.env, requestOrigin, nextInstanceId);
       return c.json(
         {
-          error: syncRes.error || '独立后端沙箱构建或启动失败，已保留原运行版本',
+          error: syncRes.error || '独立沙箱构建或启动失败，已保留原运行版本',
           stage: syncRes.stage,
-          rolledBack: syncRes.rolledBack,
+          diagnostics: syncRes.diagnostics,
+          rolledBack: Boolean(prevActiveRun),
         },
         422
       );
     }
     sandboxSync = syncRes;
+  }
+
+  // Re-check optimistic concurrency right before committing so two simultaneous saves never clobber each other!
+  const latestProjBeforeCommit = await c.env.DB.prepare('SELECT active_version_id FROM projects WHERE id = ?')
+    .bind(projectId)
+    .first<{ active_version_id: string | null }>();
+  if (
+    body.expectedBaseVersionId !== undefined &&
+    latestProjBeforeCommit?.active_version_id !== body.expectedBaseVersionId
+  ) {
+    if (needsSandbox) {
+      await revokeSandboxDataTokens(c.env.DB, nextInstanceId);
+      await destroyProjectSandbox(c.env, requestOrigin, nextInstanceId);
+    }
+    return c.json(
+      {
+        error: '检测到并发版本变更：另一笔保存已先提交，已回收本次候选并保留获胜版本',
+        currentActiveVersionId: latestProjBeforeCommit?.active_version_id ?? null,
+      },
+      409
+    );
   }
 
   const committed = await commitVersionAtomically(c.env.DB, {
@@ -1980,16 +2378,31 @@ app.post('/api/projects/:id/versions', async (c) => {
     statusAfter: 'ready',
   });
 
-  if (backendEntry && sandboxSync?.daemonAvailable && sandboxSync.ok) {
-    const dataEnv = buildSandboxDataApiEnv(c.env, requestOrigin, projectId, 'default');
-    await syncAndVerifySandbox(c.env, requestOrigin, {
+  if (needsSandbox && sandboxSync?.daemonAvailable && sandboxSync.ok) {
+    const switched = await switchActiveRunAtomically(c.env.DB, {
       projectId,
-      files: body.files,
-      entryFile: backendEntry,
+      environment: 'preview',
+      expectedRevision: prevActiveRun ? prevActiveRun.revision : null,
       versionId: committed.versionId,
-      ...dataEnv,
-      rollbackOnFailure: false,
+      runId: nextRunId,
+      instanceId: nextInstanceId,
     });
+    if (!switched.ok) {
+      await revokeSandboxDataTokens(c.env.DB, nextInstanceId);
+      await destroyProjectSandbox(c.env, requestOrigin, nextInstanceId);
+      return c.json(
+        {
+          error: '检测到并发运行切换冲突，已回收本次候选并保留当前运行版本',
+        },
+        409
+      );
+    }
+
+    // ONLY AFTER commit succeeds: retire the previous live run and revoke its old token!
+    if (prevActiveRun?.instance_id && prevActiveRun.instance_id !== nextInstanceId) {
+      await revokeSandboxDataTokens(c.env.DB, prevActiveRun.instance_id);
+      await destroyProjectSandbox(c.env, requestOrigin, prevActiveRun.instance_id);
+    }
   }
 
   const [verRow, updatedProj] = await Promise.all([
@@ -2029,18 +2442,49 @@ app.post('/api/projects/:id/activate-version', async (c) => {
     .run();
 
   const activatedVer = mapVersion(verRow);
-  const backendEntry = detectBackendEntryFile(activatedVer.files);
-  if (backendEntry) {
+  if (needsSandboxExecution(activatedVer.files)) {
+    const backendEntry = detectBackendEntryFile(activatedVer.files);
     const reqOrigin = new URL(c.req.url).origin;
-    const dataEnv = buildSandboxDataApiEnv(c.env, reqOrigin, projectId, 'default');
-    await syncAndVerifySandbox(c.env, reqOrigin, {
+    const prevRun = await getActiveRunRecord(c.env.DB, projectId, 'preview');
+    const nextRunId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const nextInstanceId = `${projectId}__run_${nextRunId}`;
+    const dataEnv = await buildSandboxDataApiEnv(
+      c.env.DB,
+      c.env,
+      reqOrigin,
       projectId,
+      'default',
+      nextInstanceId,
+      nextRunId
+    );
+    const syncRes = await syncAndVerifySandbox(c.env, reqOrigin, {
+      projectId: nextInstanceId,
+      logicalProjectId: projectId,
       files: activatedVer.files,
-      entryFile: backendEntry,
+      entryFile: backendEntry || undefined,
       versionId: activatedVer.id,
+      runId: nextRunId,
+      studioOrigin: reqOrigin,
       ...dataEnv,
       rollbackOnFailure: false,
     });
+    if (syncRes.ok) {
+      await switchActiveRunAtomically(c.env.DB, {
+        projectId,
+        environment: 'preview',
+        expectedRevision: prevRun ? prevRun.revision : null,
+        versionId: activatedVer.id,
+        runId: nextRunId,
+        instanceId: nextInstanceId,
+      });
+      if (prevRun?.instance_id && prevRun.instance_id !== nextInstanceId) {
+        await revokeSandboxDataTokens(c.env.DB, prevRun.instance_id);
+        await destroyProjectSandbox(c.env, reqOrigin, prevRun.instance_id);
+      }
+    } else if (syncRes.daemonAvailable) {
+      await revokeSandboxDataTokens(c.env.DB, nextInstanceId);
+      await destroyProjectSandbox(c.env, reqOrigin, nextInstanceId);
+    }
   }
 
   const updatedProj = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
@@ -2068,11 +2512,12 @@ app.post('/api/projects/:id/publish', async (c) => {
   }
 
   // Isolate published data scope from preview edits: seed published scope once from active version's scope if empty
-  const activeVerMeta = await c.env.DB.prepare('SELECT data_scope FROM versions WHERE id = ?')
+  const activeVerRow = await c.env.DB.prepare('SELECT * FROM versions WHERE id = ?')
     .bind(projectRow.active_version_id)
-    .first<{ data_scope: string | null }>();
-  const sourceScopeId = resolveCloudScopeId(projectId, activeVerMeta?.data_scope, 'studio');
-  const publishedScopeId = resolveCloudScopeId(projectId, activeVerMeta?.data_scope, 'published');
+    .first<VersionRow>();
+  const activeVer = activeVerRow ? mapVersion(activeVerRow) : null;
+  const sourceScopeId = resolveCloudScopeId(projectId, activeVer?.dataScope, 'studio');
+  const publishedScopeId = resolveCloudScopeId(projectId, activeVer?.dataScope, 'published');
   const pubCount = await c.env.DB.prepare(
     'SELECT COUNT(*) AS cnt FROM app_kv_store WHERE project_id = ?'
   )
@@ -2087,6 +2532,7 @@ app.post('/api/projects/:id/publish', async (c) => {
       .run();
   }
 
+  // Check slug resolution BEFORE booting production sandbox so failures never leave dangling instances
   let slug = (body.slug || projectRow.published_slug || '')
     .toLowerCase()
     .replace(/[^a-z0-9-]/g, '-')
@@ -2105,6 +2551,72 @@ app.post('/api/projects/:id/publish', async (c) => {
     slug = `${slug}-${crypto.randomUUID().slice(0, 4)}`;
   }
 
+  const origin = new URL(c.req.url).origin;
+  const customTtlMs = parseOptionalTestTokenTtlMs(
+    origin,
+    c.req.header('x-atoms-test-token-ttl-ms')
+  );
+  let prevPubRun: ActiveRunRow | null = null;
+  let nextPubRunId: string | null = null;
+  let nextPubInstanceId: string | null = null;
+
+  if (activeVer && needsSandboxExecution(activeVer.files)) {
+    const sbxDefaultScope = resolveSandboxD1ScopeKey(projectId, 'default');
+    const sbxPublishedScope = resolveSandboxD1ScopeKey(projectId, 'published');
+    const sbxPubCount = await c.env.DB.prepare(
+      'SELECT COUNT(*) AS cnt FROM app_kv_store WHERE project_id = ?'
+    )
+      .bind(sbxPublishedScope)
+      .first<{ cnt: number }>();
+    if ((sbxPubCount?.cnt ?? 0) === 0) {
+      await c.env.DB.prepare(
+        `INSERT OR IGNORE INTO app_kv_store (project_id, collection, item_key, value_json, updated_at)
+         SELECT ?, collection, item_key, value_json, updated_at FROM app_kv_store WHERE project_id = ?`
+      )
+        .bind(sbxPublishedScope, sbxDefaultScope)
+        .run();
+    }
+
+    prevPubRun = await getActiveRunRecord(c.env.DB, projectId, 'published');
+    nextPubRunId = `pub_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    nextPubInstanceId = `${projectId}__${nextPubRunId}`;
+
+    // Build & boot new production instance WITHOUT touching the currently live published instance or its token!
+    const pubDataEnv = await buildSandboxDataApiEnv(
+      c.env.DB,
+      c.env,
+      origin,
+      projectId,
+      'published',
+      nextPubInstanceId,
+      nextPubRunId,
+      { customTtlMs }
+    );
+    const pubSync = await syncAndVerifySandbox(c.env, origin, {
+      projectId: nextPubInstanceId,
+      logicalProjectId: projectId,
+      files: activeVer.files,
+      entryFile: detectBackendEntryFile(activeVer.files) || undefined,
+      versionId: activeVer.id,
+      runId: nextPubRunId,
+      studioOrigin: origin,
+      productionBuild: true,
+      ...pubDataEnv,
+      rollbackOnFailure: false,
+    });
+    if (pubSync.daemonAvailable && !pubSync.ok) {
+      await revokeSandboxDataTokens(c.env.DB, nextPubInstanceId);
+      await destroyProjectSandbox(c.env, origin, nextPubInstanceId);
+      return c.json(
+        {
+          error: `生产构建或发布服务启动失败，已保留上一个发布版本：${pubSync.error || pubSync.stage}`,
+          stage: pubSync.stage,
+        },
+        422
+      );
+    }
+  }
+
   const now = new Date().toISOString();
   await c.env.DB.prepare(
     'UPDATE projects SET published_slug = ?, published_version_id = ?, updated_at = ? WHERE id = ?'
@@ -2112,7 +2624,22 @@ app.post('/api/projects/:id/publish', async (c) => {
     .bind(slug, projectRow.active_version_id, now, projectId)
     .run();
 
-  const origin = new URL(c.req.url).origin;
+  if (nextPubRunId && nextPubInstanceId && activeVer) {
+    await switchActiveRunAtomically(c.env.DB, {
+      projectId,
+      environment: 'published',
+      expectedRevision: prevPubRun ? prevPubRun.revision : null,
+      versionId: activeVer.id,
+      runId: nextPubRunId,
+      instanceId: nextPubInstanceId,
+    });
+    // ONLY AFTER published commit succeeds: retire previous published instance & revoke its old token!
+    if (prevPubRun?.instance_id && prevPubRun.instance_id !== nextPubInstanceId) {
+      await revokeSandboxDataTokens(c.env.DB, prevPubRun.instance_id);
+      await destroyProjectSandbox(c.env, origin, prevPubRun.instance_id);
+    }
+  }
+
   const targetWs = body.workspaceId || projectRow.workspace_id;
   await ensureDefaultConnectors(c.env.DB, targetWs, origin);
 
@@ -2684,19 +3211,56 @@ app.get('/api/projects/:id/export', async (c) => {
   });
 });
 
-// Internal Scoped D1 Data API for Sandbox Backends ONLY (never callable directly by browsers)
-function isAuthorizedSandboxDataRequest(env: Env, origin: string, tokenHeader: string | undefined): boolean {
-  const cfg = resolveSandboxDaemonConfig(env, origin);
-  if (!cfg || !cfg.token) return false;
-  return Boolean(tokenHeader && tokenHeader === cfg.token);
+// Internal Scoped D1 Data API for Sandbox Backends ONLY (strictly separated from daemon management token!)
+async function authorizeSandboxDataRequest(
+  db: D1Database,
+  tokenHeader: string | undefined,
+  requestedProjectId: string,
+  requestedScope: string
+): Promise<{ ok: true } | { ok: false; status: 401 | 403; error: string }> {
+  if (!tokenHeader || !tokenHeader.startsWith('atoms_dt_')) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'Unauthorized: missing or invalid scoped sandbox business data token',
+    };
+  }
+  await ensureSandboxTokenTable(db);
+  const tokenHash = await sha256Hex(tokenHeader);
+  const row = await db
+    .prepare(
+      'SELECT project_id, scope, expires_at, revoked FROM sandbox_data_tokens WHERE token_hash = ?'
+    )
+    .bind(tokenHash)
+    .first<{ project_id: string; scope: string; expires_at: string; revoked: number }>();
+
+  if (!row || row.revoked !== 0) {
+    return { ok: false, status: 401, error: 'Unauthorized: sandbox data token revoked or unknown' };
+  }
+  if (Date.parse(row.expires_at) <= Date.now()) {
+    return { ok: false, status: 401, error: 'Unauthorized: sandbox data token expired' };
+  }
+  if (row.project_id !== requestedProjectId || row.scope !== requestedScope) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Forbidden: cross-project or cross-scope sandbox data access denied',
+    };
+  }
+  return { ok: true };
 }
 
 app.get('/api/internal/sandbox-data/:projectId/:scope/:collection', async (c) => {
-  const origin = new URL(c.req.url).origin;
-  if (!isAuthorizedSandboxDataRequest(c.env, origin, c.req.header('x-sandbox-data-token'))) {
-    return c.json({ error: 'Unauthorized sandbox data API request' }, 401);
-  }
   const { projectId, scope, collection } = c.req.param();
+  const auth = await authorizeSandboxDataRequest(
+    c.env.DB,
+    c.req.header('x-sandbox-data-token'),
+    projectId,
+    scope
+  );
+  if (!auth.ok) {
+    return c.json({ error: auth.error }, auth.status);
+  }
   const scopeKey = resolveSandboxD1ScopeKey(projectId, scope);
   const { results } = await c.env.DB.prepare(
     'SELECT item_key, value_json, updated_at FROM app_kv_store WHERE project_id = ? AND collection = ? ORDER BY updated_at DESC LIMIT 200'
@@ -2715,11 +3279,16 @@ app.get('/api/internal/sandbox-data/:projectId/:scope/:collection', async (c) =>
 });
 
 app.get('/api/internal/sandbox-data/:projectId/:scope/:collection/:key', async (c) => {
-  const origin = new URL(c.req.url).origin;
-  if (!isAuthorizedSandboxDataRequest(c.env, origin, c.req.header('x-sandbox-data-token'))) {
-    return c.json({ error: 'Unauthorized sandbox data API request' }, 401);
-  }
   const { projectId, scope, collection, key } = c.req.param();
+  const auth = await authorizeSandboxDataRequest(
+    c.env.DB,
+    c.req.header('x-sandbox-data-token'),
+    projectId,
+    scope
+  );
+  if (!auth.ok) {
+    return c.json({ error: auth.error }, auth.status);
+  }
   const scopeKey = resolveSandboxD1ScopeKey(projectId, scope);
   const row = await c.env.DB.prepare(
     'SELECT value_json, updated_at FROM app_kv_store WHERE project_id = ? AND collection = ? AND item_key = ?'
@@ -2735,11 +3304,16 @@ app.get('/api/internal/sandbox-data/:projectId/:scope/:collection/:key', async (
 });
 
 app.put('/api/internal/sandbox-data/:projectId/:scope/:collection/:key', async (c) => {
-  const origin = new URL(c.req.url).origin;
-  if (!isAuthorizedSandboxDataRequest(c.env, origin, c.req.header('x-sandbox-data-token'))) {
-    return c.json({ error: 'Unauthorized sandbox data API request' }, 401);
-  }
   const { projectId, scope, collection, key } = c.req.param();
+  const auth = await authorizeSandboxDataRequest(
+    c.env.DB,
+    c.req.header('x-sandbox-data-token'),
+    projectId,
+    scope
+  );
+  if (!auth.ok) {
+    return c.json({ error: auth.error }, auth.status);
+  }
   const scopeKey = resolveSandboxD1ScopeKey(projectId, scope);
   const body = await c.req.json<{ value: unknown }>();
   const now = new Date().toISOString();
@@ -2755,11 +3329,16 @@ app.put('/api/internal/sandbox-data/:projectId/:scope/:collection/:key', async (
 });
 
 app.delete('/api/internal/sandbox-data/:projectId/:scope/:collection/:key', async (c) => {
-  const origin = new URL(c.req.url).origin;
-  if (!isAuthorizedSandboxDataRequest(c.env, origin, c.req.header('x-sandbox-data-token'))) {
-    return c.json({ error: 'Unauthorized sandbox data API request' }, 401);
-  }
   const { projectId, scope, collection, key } = c.req.param();
+  const auth = await authorizeSandboxDataRequest(
+    c.env.DB,
+    c.req.header('x-sandbox-data-token'),
+    projectId,
+    scope
+  );
+  if (!auth.ok) {
+    return c.json({ error: auth.error }, auth.status);
+  }
   const scopeKey = resolveSandboxD1ScopeKey(projectId, scope);
   await c.env.DB.prepare(
     'DELETE FROM app_kv_store WHERE project_id = ? AND collection = ? AND item_key = ?'
@@ -2767,6 +3346,88 @@ app.delete('/api/internal/sandbox-data/:projectId/:scope/:collection/:key', asyn
     .bind(scopeKey, collection, key)
     .run();
   return c.json({ ok: true });
+});
+
+// Internal Token Renewal Endpoint (called ONLY by trusted Sandbox Daemon with X-Sandbox-Token)
+app.post('/api/internal/sandbox-runs/:runId/renew', async (c) => {
+  const origin = new URL(c.req.url).origin;
+  const cfg = resolveSandboxDaemonConfig(c.env, origin);
+  const suppliedDaemonToken = c.req.header('x-sandbox-token');
+  if (!cfg || !cfg.token || suppliedDaemonToken !== cfg.token) {
+    return c.json({ ok: false, error: 'Unauthorized daemon renewal request' }, 401);
+  }
+
+  const runId = c.req.param('runId');
+  const body = await c.req
+    .json<{ instanceId?: string; tokenId?: string; customTtlMs?: number }>()
+    .catch(() => ({ instanceId: undefined, tokenId: undefined, customTtlMs: undefined }));
+  if (!body.instanceId || !body.tokenId) {
+    return c.json({ ok: false, error: 'instanceId and tokenId are required' }, 400);
+  }
+
+  await ensureSandboxTokenTable(c.env.DB);
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+
+  const existing = await c.env.DB.prepare(
+    'SELECT project_id, scope, instance_id, run_id, expires_at, revoked, created_at FROM sandbox_data_tokens WHERE token_id = ? AND instance_id = ? AND run_id = ?'
+  )
+    .bind(body.tokenId, body.instanceId, runId)
+    .first<{
+      project_id: string;
+      scope: string;
+      instance_id: string;
+      run_id: string;
+      expires_at: string;
+      revoked: number;
+      created_at: string;
+    }>();
+
+  if (!existing || existing.revoked !== 0 || Date.parse(existing.expires_at) <= now) {
+    return c.json({ ok: false, error: 'Token revoked, unknown, or already expired' }, 401);
+  }
+
+  // Verify this run is still authorized (not superseded by another live run in project_active_runs)
+  if (existing.scope === 'default' || existing.scope === 'published') {
+    const envName = existing.scope === 'published' ? 'published' : 'preview';
+    const activeRun = await getActiveRunRecord(c.env.DB, existing.project_id, envName);
+    if (activeRun && activeRun.instance_id !== existing.instance_id && !existing.instance_id.includes('__ver_')) {
+      return c.json({ ok: false, error: 'Run has been superseded and cannot renew' }, 403);
+    }
+  }
+
+  // Compute fresh TTL from current server time (never accumulates duration on repeated renewals!)
+  const origSpan = Math.max(
+    1_000,
+    Date.parse(existing.expires_at) - Date.parse(existing.created_at)
+  );
+  const ttlMs =
+    origSpan < 120_000
+      ? origSpan
+      : existing.scope.startsWith('test')
+        ? 15 * 60 * 1000
+        : 2 * 60 * 60 * 1000;
+  const newExpiresAt = new Date(now + ttlMs).toISOString();
+
+  const upd = await c.env.DB.prepare(
+    `UPDATE sandbox_data_tokens
+     SET expires_at = ?
+     WHERE token_id = ? AND instance_id = ? AND run_id = ? AND revoked = 0 AND expires_at > ?`
+  )
+    .bind(newExpiresAt, body.tokenId, body.instanceId, runId, nowIso)
+    .run();
+
+  if (!upd.meta || upd.meta.changes === 0) {
+    return c.json({ ok: false, error: 'Token could not be renewed (revoked or expired concurrently)' }, 401);
+  }
+
+  return c.json({
+    ok: true,
+    runId,
+    expiresAt: newExpiresAt,
+    serverTime: nowIso,
+    ttlMs,
+  });
 });
 
 // Isolated Local Backend Sandbox Control & Proxy Routes (T8)
@@ -2791,10 +3452,11 @@ app.get('/api/projects/:id/sandbox/status', async (c) => {
         .first<VersionRow>()
     : null;
   const version = verRow ? mapVersion(verRow) : null;
+  const liveInstanceId = await resolveLiveInstanceId(c.env.DB, projectId, 'preview');
   const status = await getProjectSandboxStatus(
     c.env,
     new URL(c.req.url).origin,
-    projectId,
+    liveInstanceId,
     version?.files || null
   );
   return c.json(status);
@@ -2827,21 +3489,58 @@ app.post('/api/projects/:id/sandbox/sync', async (c) => {
 
   const version = mapVersion(verRow);
   const entryFile = detectBackendEntryFile(version.files);
-  if (!entryFile) {
-    return c.json({ ok: false, error: '当前版本不包含独立后端入口文件（如 src/server.mjs）' }, 400);
+  if (!needsSandboxExecution(version.files)) {
+    return c.json({ ok: false, error: '当前版本不包含独立后端入口文件或沙箱前端配置' }, 400);
   }
 
   const origin = new URL(c.req.url).origin;
-  const dataEnv = buildSandboxDataApiEnv(c.env, origin, projectId, 'default');
-  const syncRes = await syncAndVerifySandbox(c.env, origin, {
+  const prevRun = await getActiveRunRecord(c.env.DB, projectId, 'preview');
+  const nextRunId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  const nextInstanceId = `${projectId}__run_${nextRunId}`;
+  const customTtlMs = parseOptionalTestTokenTtlMs(
+    origin,
+    c.req.header('x-atoms-test-token-ttl-ms')
+  );
+  const dataEnv = await buildSandboxDataApiEnv(
+    c.env.DB,
+    c.env,
+    origin,
     projectId,
+    'default',
+    nextInstanceId,
+    nextRunId,
+    { customTtlMs }
+  );
+  const syncRes = await syncAndVerifySandbox(c.env, origin, {
+    projectId: nextInstanceId,
+    logicalProjectId: projectId,
     files: version.files,
-    entryFile,
+    entryFile: entryFile || undefined,
     versionId: version.id,
+    runId: nextRunId,
+    studioOrigin: origin,
     ...dataEnv,
-    rollbackOnFailure: true,
+    rollbackOnFailure: false,
   });
-  const status = await getProjectSandboxStatus(c.env, origin, projectId, version.files);
+  if (syncRes.ok) {
+    await switchActiveRunAtomically(c.env.DB, {
+      projectId,
+      environment: 'preview',
+      expectedRevision: prevRun ? prevRun.revision : null,
+      versionId: version.id,
+      runId: nextRunId,
+      instanceId: nextInstanceId,
+    });
+    if (prevRun?.instance_id && prevRun.instance_id !== nextInstanceId) {
+      await revokeSandboxDataTokens(c.env.DB, prevRun.instance_id);
+      await destroyProjectSandbox(c.env, origin, prevRun.instance_id);
+    }
+  } else {
+    await revokeSandboxDataTokens(c.env.DB, nextInstanceId);
+    await destroyProjectSandbox(c.env, origin, nextInstanceId);
+  }
+  const activeInstance = await resolveLiveInstanceId(c.env.DB, projectId, 'preview');
+  const status = await getProjectSandboxStatus(c.env, origin, activeInstance, version.files);
   return c.json(
     {
       ...syncRes,
@@ -2865,7 +3564,8 @@ app.post('/api/projects/:id/sandbox/restart', async (c) => {
   if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
     return c.json({ error: '无权操作其他工作区的沙箱' }, 403);
   }
-  const res = await restartProjectSandbox(c.env, new URL(c.req.url).origin, projectId);
+  const liveInstanceId = await resolveLiveInstanceId(c.env.DB, projectId, 'preview');
+  const res = await restartProjectSandbox(c.env, new URL(c.req.url).origin, liveInstanceId);
   return c.json(res, res.ok ? 200 : 502);
 });
 
@@ -2883,8 +3583,165 @@ app.post('/api/projects/:id/sandbox/stop', async (c) => {
   if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
     return c.json({ error: '无权操作其他工作区的沙箱' }, 403);
   }
-  const res = await stopProjectSandbox(c.env, new URL(c.req.url).origin, projectId);
+  const liveInstanceId = await resolveLiveInstanceId(c.env.DB, projectId, 'preview');
+  await revokeSandboxDataTokens(c.env.DB, liveInstanceId);
+  const res = await stopProjectSandbox(c.env, new URL(c.req.url).origin, liveInstanceId);
   return c.json(res, res.ok ? 200 : 502);
+});
+
+// Preview Session Resolver: returns independent preview origin URL for sandbox-hosted projects (Vite/Vue/React/Python/Go)
+// and per-version isolated instances when viewing non-active versions simultaneously.
+app.get('/api/projects/:id/preview-session', async (c) => {
+  const projectId = c.req.param('id');
+  const versionId = c.req.query('versionId');
+  const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE id = ?')
+    .bind(projectId)
+    .first<ProjectRow>();
+  if (!projectRow) return c.json({ error: '项目不存在' }, 404);
+  const reqWs = getRequestWorkspaceId(
+    c.req.header('x-atoms-workspace'),
+    undefined,
+    c.req.query('workspaceId')
+  );
+  if (!hasWorkspaceWriteAccess(projectRow, reqWs)) {
+    return c.json({ error: '无权预览其他工作区的项目' }, 403);
+  }
+
+  const targetVerId = versionId || projectRow.active_version_id;
+  const origin = new URL(c.req.url).origin;
+  const studioOrigin = c.req.header('origin') || origin;
+  const fallbackUrl = `/api/projects/${encodeURIComponent(projectId)}/preview?versionId=${encodeURIComponent(targetVerId || '')}&workspaceId=${encodeURIComponent(reqWs || projectRow.workspace_id)}`;
+
+  if (!targetVerId) {
+    return c.json({ ok: true, mode: 'worker_preview', previewUrl: fallbackUrl, versionId: null });
+  }
+
+  const verRow = await c.env.DB.prepare('SELECT * FROM versions WHERE id = ? AND project_id = ?')
+    .bind(targetVerId, projectId)
+    .first<VersionRow>();
+  if (!verRow) return c.json({ error: '版本不存在' }, 404);
+
+  const version = mapVersion(verRow);
+  const isSandboxFe = hasSandboxFrontendProject(version.files);
+  const backendEntry = detectBackendEntryFile(version.files);
+  const isUnified = Boolean(backendEntry && !hasCompiledFrontendFiles(version.files));
+
+  if (!isSandboxFe && !isUnified) {
+    return c.json({
+      ok: true,
+      mode: 'worker_preview',
+      previewUrl: fallbackUrl,
+      versionId: version.id,
+    });
+  }
+
+  // Bind active version to authoritative project_active_runs instance; historical versions get isolated per-version instances!
+  const isActiveVersion = !versionId || versionId === projectRow.active_version_id;
+  const activePreviewRun = isActiveVersion
+    ? await getActiveRunRecord(c.env.DB, projectId, 'preview')
+    : null;
+  const instanceId = isActiveVersion
+    ? activePreviewRun?.instance_id || projectId
+    : `${projectId}__ver_${version.id.slice(-10)}`;
+
+  const status = await getProjectSandboxStatus(c.env, origin, instanceId, version.files);
+  if (!status.daemonAvailable) {
+    return c.json(
+      {
+        ok: false,
+        mode: 'sandbox_error',
+        error: '本地沙箱守护进程未启动（请运行 pnpm run dev:all），新沙箱工程不退回旧编译器',
+        previewUrl: fallbackUrl,
+      },
+      503
+    );
+  }
+
+  const alreadyServingTargetVersion =
+    status.state === 'running' &&
+    (status.versionId === version.id ||
+      Boolean(
+        isActiveVersion &&
+          activePreviewRun &&
+          activePreviewRun.version_id === version.id &&
+          activePreviewRun.instance_id === instanceId
+      ));
+
+  if (!alreadyServingTargetVersion) {
+    const syncRunId = activePreviewRun?.run_id || `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+    const dataEnv = await buildSandboxDataApiEnv(
+      c.env.DB,
+      c.env,
+      origin,
+      projectId,
+      'default',
+      instanceId,
+      syncRunId
+    );
+    const syncRes = await syncAndVerifySandbox(c.env, origin, {
+      projectId: instanceId,
+      logicalProjectId: projectId,
+      files: version.files,
+      entryFile: backendEntry || undefined,
+      versionId: version.id,
+      runId: syncRunId,
+      studioOrigin,
+      ...dataEnv,
+      rollbackOnFailure: false,
+    });
+    if (!syncRes.ok) {
+      return c.json(
+        {
+          ok: false,
+          mode: 'sandbox_error',
+          error: syncRes.error || '沙箱构建或启动失败',
+          stage: syncRes.stage,
+          previewUrl: fallbackUrl,
+        },
+        422
+      );
+    }
+    if (syncRes.previewUrl && syncRes.previewOrigin) {
+      return c.json({
+        ok: true,
+        mode: 'sandbox_origin',
+        previewUrl: syncRes.previewUrl,
+        previewOrigin: syncRes.previewOrigin,
+        expiresAt: syncRes.previewExpiresAt || null,
+        instanceId,
+        versionId: version.id,
+        runId: syncRes.runId || syncRunId,
+        framework: syncRes.framework || null,
+        runtimeMode: syncRes.mode || null,
+      });
+    }
+  }
+
+  const ticket = await issueSandboxPreviewTicket(c.env, origin, instanceId, studioOrigin);
+  if (!ticket.ok || !ticket.url) {
+    return c.json(
+      {
+        ok: false,
+        mode: 'sandbox_error',
+        error: ticket.error || '无法签发沙箱预览票据',
+        previewUrl: fallbackUrl,
+      },
+      502
+    );
+  }
+
+  return c.json({
+    ok: true,
+    mode: 'sandbox_origin',
+    previewUrl: ticket.url,
+    previewOrigin: ticket.origin || null,
+    expiresAt: ticket.expiresAt || null,
+    instanceId,
+    versionId: version.id,
+    runId: ticket.runId || activePreviewRun?.run_id || null,
+    framework: ticket.framework || status.framework || null,
+    runtimeMode: ticket.mode || status.mode || null,
+  });
 });
 
 app.all('/api/projects/:id/sandbox/proxy', async (c) => {
@@ -2905,7 +3762,10 @@ app.all('/api/projects/:id/sandbox/proxy', async (c) => {
     c.req.query('scope') === 'test' || c.req.header('x-atoms-data-scope') === 'test'
       ? 'test'
       : 'default';
-  const targetInstanceId = scopeMode === 'test' ? `${projectId}__test` : projectId;
+  const targetInstanceId =
+    scopeMode === 'test'
+      ? `${projectId}__test`
+      : await resolveLiveInstanceId(c.env.DB, projectId, 'preview');
   return await proxyRequestToSandbox(
     c.env,
     new URL(c.req.url).origin,
@@ -2941,7 +3801,10 @@ app.all('/api/projects/:id/sandbox/proxy/*', async (c) => {
     c.req.query('scope') === 'test' || c.req.header('x-atoms-data-scope') === 'test'
       ? 'test'
       : 'default';
-  const targetInstanceId = scopeMode === 'test' ? `${projectId}__test` : projectId;
+  const targetInstanceId =
+    scopeMode === 'test'
+      ? `${projectId}__test`
+      : await resolveLiveInstanceId(c.env.DB, projectId, 'preview');
   return await proxyRequestToSandbox(
     c.env,
     new URL(c.req.url).origin,
@@ -3005,16 +3868,20 @@ app.get('/api/projects/:id/preview', async (c) => {
   const workspaceId = reqWs || projectRow.workspace_id;
   const origin = new URL(c.req.url).origin;
   const backendEntry = detectBackendEntryFile(previewFiles);
+  const sandboxFrontend = hasSandboxFrontendProject(previewFiles);
 
-  if (backendEntry) {
-    const sandboxInstanceId = sandboxScope === 'test' ? `${projectId}__test` : projectId;
+  if (sandboxFrontend || backendEntry) {
+    const sandboxInstanceId =
+      sandboxScope === 'test'
+        ? `${projectId}__test`
+        : await resolveLiveInstanceId(c.env.DB, projectId, 'preview');
     const status = await getProjectSandboxStatus(c.env, origin, sandboxInstanceId, previewFiles);
     if (!status.daemonAvailable) {
       return new Response(
         renderSandboxUnavailableHtml({
           projectTitle: projectRow.title,
-          entryFile: backendEntry,
-          reason: '本地沙箱守护进程未启动（默认端口 8788）',
+          entryFile: backendEntry || 'vite.config.js / atoms.runtime.json',
+          reason: '本地沙箱守护进程未启动（默认端口 8788），独立沙箱工程不静默退回旧编译器',
         }),
         {
           headers: {
@@ -3029,13 +3896,37 @@ app.get('/api/projects/:id/preview', async (c) => {
 
     let sandboxPid = status.pid;
     let sandboxPort = status.port;
-    if (status.state !== 'running' || (!candidateToken && status.versionId !== previewVersionId)) {
-      const dataEnv = buildSandboxDataApiEnv(c.env, origin, projectId, sandboxScope);
+    let previewUrlFromSync: string | null = null;
+    const activePreviewRunForPreview =
+      sandboxScope === 'default'
+        ? await getActiveRunRecord(c.env.DB, projectId, 'preview')
+        : null;
+    const previewAlreadyRunningTarget =
+      status.state === 'running' &&
+      (Boolean(candidateToken) ||
+        status.versionId === previewVersionId ||
+        Boolean(
+          activePreviewRunForPreview &&
+            activePreviewRunForPreview.version_id === previewVersionId &&
+            activePreviewRunForPreview.instance_id === sandboxInstanceId
+        ));
+
+    if (!previewAlreadyRunningTarget) {
+      const dataEnv = await buildSandboxDataApiEnv(
+        c.env.DB,
+        c.env,
+        origin,
+        projectId,
+        sandboxScope,
+        sandboxInstanceId
+      );
       const syncRes = await syncAndVerifySandbox(c.env, origin, {
         projectId: sandboxInstanceId,
+        logicalProjectId: projectId,
         files: previewFiles,
-        entryFile: backendEntry,
+        entryFile: backendEntry || undefined,
         versionId: previewVersionId,
+        studioOrigin: origin,
         ...dataEnv,
         rollbackOnFailure: sandboxScope !== 'test',
       });
@@ -3043,8 +3934,8 @@ app.get('/api/projects/:id/preview', async (c) => {
         return new Response(
           renderSandboxUnavailableHtml({
             projectTitle: projectRow.title,
-            entryFile: backendEntry,
-            reason: syncRes.error || '沙箱后端启动失败',
+            entryFile: backendEntry || 'sandbox runtime',
+            reason: syncRes.error || '沙箱构建或启动失败',
           }),
           {
             headers: {
@@ -3058,6 +3949,25 @@ app.get('/api/projects/:id/preview', async (c) => {
       }
       sandboxPid = syncRes.pid ?? null;
       sandboxPort = syncRes.port ?? null;
+      previewUrlFromSync = syncRes.previewUrl || null;
+    }
+
+    // For sandbox-hosted frontends (Vite/Vue/Svelte/React), redirect to isolated preview origin with signed ticket
+    if (sandboxFrontend) {
+      let targetPreviewUrl = previewUrlFromSync;
+      if (!targetPreviewUrl) {
+        const ticket = await issueSandboxPreviewTicket(c.env, origin, sandboxInstanceId, origin);
+        if (ticket.ok && ticket.url) targetPreviewUrl = ticket.url;
+      }
+      if (targetPreviewUrl) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: targetPreviewUrl,
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
     }
 
     // Split compile path: React/TSX or root index.html compiled cleanly on frontend, proxying /api/* to isolated backend!
@@ -3308,6 +4218,110 @@ app.delete('/api/cloud/:projectId/:collection/:key', async (c) => {
   return c.json({ ok: true });
 });
 
+// Published Standalone Live App Backend Proxy (/app/:slug/sandbox-proxy/* & /app/:slug/api/*)
+// Routes strictly to the published version's isolated production sandbox instance (${projectId}__published)
+async function ensurePublishedSandboxRunning(
+  db: D1Database,
+  env: Env,
+  origin: string,
+  projectRow: ProjectRow,
+  version: ProjectVersion
+): Promise<{ ok: boolean; instanceId: string; pid?: number | null; port?: number | null; error?: string }> {
+  const pubRun = await getActiveRunRecord(db, projectRow.id, 'published');
+  const instanceId = pubRun?.instance_id || `${projectRow.id}__published`;
+  const status = await getProjectSandboxStatus(env, origin, instanceId, version.files);
+  if (!status.daemonAvailable) {
+    return { ok: false, instanceId, error: '线上/本地沙箱执行服务未配置或未运行' };
+  }
+  if (status.state === 'running' && status.versionId === version.id) {
+    return { ok: true, instanceId, pid: status.pid, port: status.port };
+  }
+  const runId = pubRun?.run_id || `pub_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+  const pubDataEnv = await buildSandboxDataApiEnv(
+    db,
+    env,
+    origin,
+    projectRow.id,
+    'published',
+    instanceId,
+    runId
+  );
+  const syncRes = await syncAndVerifySandbox(env, origin, {
+    projectId: instanceId,
+    logicalProjectId: projectRow.id,
+    files: version.files,
+    entryFile: detectBackendEntryFile(version.files) || undefined,
+    versionId: version.id,
+    runId,
+    studioOrigin: origin,
+    productionBuild: true,
+    ...pubDataEnv,
+    rollbackOnFailure: false,
+  });
+  return {
+    ok: syncRes.ok,
+    instanceId,
+    pid: syncRes.pid,
+    port: syncRes.port,
+    error: syncRes.error,
+  };
+}
+
+app.all('/app/:slug/sandbox-proxy/*', async (c) => {
+  await ensureSeeded(c.env.DB);
+  const slug = c.req.param('slug');
+  const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE published_slug = ?')
+    .bind(slug)
+    .first<ProjectRow>();
+  if (!projectRow) return c.json({ error: '应用未发布' }, 404);
+  const verId = projectRow.published_version_id || projectRow.active_version_id;
+  const verRow = verId
+    ? await c.env.DB.prepare('SELECT * FROM versions WHERE id = ?').bind(verId).first<VersionRow>()
+    : null;
+  if (!verRow) return c.json({ error: '发布版本不存在' }, 404);
+
+  const origin = new URL(c.req.url).origin;
+  const version = mapVersion(verRow);
+  const ensured = await ensurePublishedSandboxRunning(c.env.DB, c.env, origin, projectRow, version);
+  if (!ensured.ok) {
+    return c.json({ ok: false, error: ensured.error || '发布版后端服务不可用' }, 503);
+  }
+  const pathname = new URL(c.req.url).pathname;
+  const marker = `/app/${encodeURIComponent(slug)}/sandbox-proxy`;
+  const rawMarker = `/app/${slug}/sandbox-proxy`;
+  const subPath = pathname.startsWith(marker)
+    ? pathname.slice(marker.length) || '/'
+    : pathname.startsWith(rawMarker)
+      ? pathname.slice(rawMarker.length) || '/'
+      : '/';
+  return await proxyRequestToSandbox(c.env, origin, ensured.instanceId, subPath, c.req.raw);
+});
+
+app.all('/app/:slug/api/*', async (c) => {
+  await ensureSeeded(c.env.DB);
+  const slug = c.req.param('slug');
+  const projectRow = await c.env.DB.prepare('SELECT * FROM projects WHERE published_slug = ?')
+    .bind(slug)
+    .first<ProjectRow>();
+  if (!projectRow) return c.json({ error: '应用未发布' }, 404);
+  const verId = projectRow.published_version_id || projectRow.active_version_id;
+  const verRow = verId
+    ? await c.env.DB.prepare('SELECT * FROM versions WHERE id = ?').bind(verId).first<VersionRow>()
+    : null;
+  if (!verRow) return c.json({ error: '发布版本不存在' }, 404);
+
+  const origin = new URL(c.req.url).origin;
+  const version = mapVersion(verRow);
+  const ensured = await ensurePublishedSandboxRunning(c.env.DB, c.env, origin, projectRow, version);
+  if (!ensured.ok) {
+    return c.json({ ok: false, error: ensured.error || '发布版后端服务不可用' }, 503);
+  }
+  const pathname = new URL(c.req.url).pathname;
+  const prefix = `/app/${slug}`;
+  const subPath = pathname.startsWith(prefix) ? pathname.slice(prefix.length) || '/api' : '/api';
+  return await proxyRequestToSandbox(c.env, origin, ensured.instanceId, subPath, c.req.raw);
+});
+
 // Public Standalone Live App Route (/app/:slug)
 app.get('/app/:slug', async (c) => {
   await ensureSeeded(c.env.DB);
@@ -3331,9 +4345,85 @@ app.get('/app/:slug', async (c) => {
 
   const origin = new URL(c.req.url).origin;
   const targetWorkspaceId = (c.req.query('workspaceId') || projectRow.workspace_id || 'public').slice(0, 64);
+  const version = mapVersion(verRow);
+  const backendEntry = detectBackendEntryFile(version.files);
+  const sandboxFrontend = hasSandboxFrontendProject(version.files);
+
+  if (sandboxFrontend || backendEntry) {
+    const ensured = await ensurePublishedSandboxRunning(c.env.DB, c.env, origin, projectRow, version);
+    if (!ensured.ok) {
+      return new Response(
+        renderSandboxUnavailableHtml({
+          projectTitle: projectRow.title,
+          entryFile: backendEntry || 'production build',
+          reason: ensured.error || '发布版独立执行服务未启动',
+        }),
+        {
+          status: 503,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Content-Security-Policy': "object-src 'none'; base-uri 'none'",
+            'X-Content-Type-Options': 'nosniff',
+          },
+        }
+      );
+    }
+
+    const publishedProxyBase = `${origin}/app/${encodeURIComponent(slug)}/sandbox-proxy`;
+    if (hasCompiledFrontendFiles(version.files)) {
+      const html = assembleRunnableHtml(stripBackendFiles(version.files), {
+        projectId: projectRow.id,
+        cloudScopeId: resolveSandboxD1ScopeKey(projectRow.id, 'published'),
+        projectTitle: projectRow.title,
+        versionNum: version.versionNum,
+        mode: 'published',
+        apiOrigin: origin,
+        workspaceId: '',
+        connectors: [],
+        sandboxProxyBase: publishedProxyBase,
+        sandboxPid: ensured.pid,
+        sandboxPort: ensured.port,
+        sandboxScope: 'published',
+      });
+      return new Response(html, {
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy': "object-src 'none'; base-uri 'none'",
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
+
+    // Production static dist or unified server proxied cleanly via /app/:slug/sandbox-proxy/*
+    const upstreamRes = await proxyRequestToSandbox(
+      c.env,
+      origin,
+      ensured.instanceId,
+      '/',
+      new Request(`${publishedProxyBase}/`, { method: 'GET' })
+    );
+    const rawHtml = await upstreamRes.text();
+    const rewrittenHtml = wrapSandboxPreviewHtml(rawHtml, {
+      projectId: projectRow.id,
+      projectTitle: projectRow.title,
+      apiOrigin: origin,
+      workspaceId: '',
+      sandboxPid: ensured.pid,
+      sandboxPort: ensured.port,
+      proxyBaseOverride: publishedProxyBase,
+    });
+    return new Response(rewrittenHtml, {
+      status: upstreamRes.status >= 400 ? upstreamRes.status : 200,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': "object-src 'none'; base-uri 'none'",
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
   await ensureDefaultConnectors(c.env.DB, targetWorkspaceId, origin);
   const connectors = await listWorkspaceConnectors(c.env.DB, targetWorkspaceId);
-  const version = mapVersion(verRow);
   const cloudScopeId = resolveCloudScopeId(projectRow.id, version.dataScope, 'published');
   const html = assembleRunnableHtml(version.files, {
     projectId: projectRow.id,

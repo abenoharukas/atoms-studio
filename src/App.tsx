@@ -60,6 +60,7 @@ import {
   fetchCloudRecords,
   fetchConnectorLogs,
   fetchConnectors,
+  fetchPreviewSession,
   fetchProjectDetail,
   fetchProjectRuns,
   fetchProjects,
@@ -83,6 +84,7 @@ import type {
   CustomLlmConfig,
   ProjectDetail,
   ProjectSummary,
+  SandboxPreviewSession,
   SandboxStatusSnapshot,
   SelectedElementContext,
   ToolCard,
@@ -364,6 +366,9 @@ export function App() {
   const [raceMode, setRaceMode] = useState<boolean>(false);
   const [sandboxMode, setSandboxMode] = useState<boolean>(false);
   const [sandboxStatus, setSandboxStatus] = useState<SandboxStatusSnapshot | null>(null);
+  const [previewSession, setPreviewSession] = useState<SandboxPreviewSession | null>(null);
+  const [previewSessionReadyForVersion, setPreviewSessionReadyForVersion] = useState<string | null>(null);
+  const expiredRefreshGuardRef = useRef<string | null>(null);
   const [sandboxBusy, setSandboxBusy] = useState<boolean>(false);
   const [isBuilding, setIsBuilding] = useState<boolean>(false);
   const [liveStage, setLiveStage] = useState<LiveStage | null>(null);
@@ -617,14 +622,52 @@ export function App() {
       if (iframeRef.current?.contentWindow && ev.source !== iframeRef.current.contentWindow) {
         return;
       }
+      if (
+        previewSession?.mode === 'sandbox_origin' &&
+        previewSession.previewOrigin &&
+        ev.origin !== previewSession.previewOrigin
+      ) {
+        return;
+      }
       const data = ev.data;
       if (!data || typeof data !== 'object') return;
+      if (
+        typeof data.projectId === 'string' &&
+        data.projectId &&
+        activeProjectId &&
+        data.projectId !== activeProjectId
+      ) {
+        return;
+      }
+      if (
+        previewSession?.mode === 'sandbox_origin' &&
+        previewSession.runId &&
+        typeof data.runId === 'string' &&
+        data.runId &&
+        data.runId !== previewSession.runId
+      ) {
+        return;
+      }
+      if (data.type === 'ATOMS_PREVIEW_EXPIRED' && activeProjectId) {
+        const key = `${activeProjectId}:${previewSession?.instanceId || ''}:${previewSession?.runId || ''}`;
+        if (expiredRefreshGuardRef.current !== key) {
+          expiredRefreshGuardRef.current = key;
+          setPreviewNonce((n) => n + 1);
+        } else {
+          setToastError('预览会话已过期，请点击右上角刷新预览重新签发票据');
+        }
+        return;
+      }
+      const targetPostOrigin =
+        previewSession?.mode === 'sandbox_origin' && previewSession.previewOrigin
+          ? previewSession.previewOrigin
+          : '*';
       if (data.type === 'ATOMS_ELEMENT_SELECTED' && data.element) {
         setSelectedElement(data.element as SelectedElementContext);
         setInspectMode(false);
         iframeRef.current?.contentWindow?.postMessage(
           { type: 'ATOMS_INSPECT_TOGGLE', enabled: false },
-          '*'
+          targetPostOrigin
         );
         composerInputRef.current?.focus();
       } else if (data.type === 'ATOMS_RUNTIME_ERROR' && data.message) {
@@ -664,7 +707,7 @@ export function App() {
     }
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [activeProjectId, refreshConnectorLogs, refreshSandboxStatus]);
+  }, [activeProjectId, previewSession, refreshConnectorLogs, refreshSandboxStatus]);
 
   useEffect(() => {
     let cancelled = false;
@@ -695,6 +738,7 @@ export function App() {
   useEffect(() => {
     if (!activeProjectId || !detail?.project.activeVersionId) return;
     let cancelled = false;
+    const reqVersionId = detail.project.activeVersionId;
     fetchSandboxStatus(activeProjectId)
       .then((snap) => {
         if (!cancelled) setSandboxStatus(snap);
@@ -702,10 +746,24 @@ export function App() {
       .catch(() => {
         if (!cancelled) setSandboxStatus(null);
       });
+    fetchPreviewSession(activeProjectId, reqVersionId)
+      .then((sess) => {
+        if (!cancelled) {
+          setPreviewSession(sess);
+          setPreviewSessionReadyForVersion(reqVersionId);
+          expiredRefreshGuardRef.current = null;
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPreviewSession(null);
+          setPreviewSessionReadyForVersion(reqVersionId);
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [activeProjectId, detail?.project.activeVersionId]);
+  }, [activeProjectId, detail?.project.activeVersionId, previewNonce]);
 
   useEffect(() => {
     if (!feishuCardPreview) return;
@@ -721,9 +779,13 @@ export function App() {
     const next = !inspectMode;
     setInspectMode(next);
     if (workbenchTab !== 'preview') setWorkbenchTab('preview');
+    const targetPostOrigin =
+      previewSession?.mode === 'sandbox_origin' && previewSession.previewOrigin
+        ? previewSession.previewOrigin
+        : '*';
     iframeRef.current?.contentWindow?.postMessage(
       { type: 'ATOMS_INSPECT_TOGGLE', enabled: next },
-      '*'
+      targetPostOrigin
     );
   };
 
@@ -2520,21 +2582,59 @@ export function App() {
                           srcDoc={streamingSrcDoc}
                         />
                       ) : (
-                        <iframe
-                          ref={iframeRef}
-                          title="Atoms App Viewer"
-                          className="preview-iframe"
-                          sandbox="allow-scripts allow-forms allow-modals allow-popups"
-                          src={`/api/projects/${encodeURIComponent(detail.project.id)}/preview?versionId=${encodeURIComponent(activeVersion?.id || '')}&workspaceId=${encodeURIComponent(getWorkspaceId())}&n=${previewNonce}`}
-                          onLoad={() => {
-                            if (inspectMode) {
-                              iframeRef.current?.contentWindow?.postMessage(
-                                { type: 'ATOMS_INSPECT_TOGGLE', enabled: true },
-                                '*'
-                              );
-                            }
-                          }}
-                        />
+                        (() => {
+                          const waitingForSession =
+                            Boolean(activeVersion?.id) &&
+                            previewSessionReadyForVersion !== activeVersion?.id;
+                          if (waitingForSession) {
+                            return (
+                              <div
+                                style={{
+                                  flex: 1,
+                                  display: 'grid',
+                                  placeItems: 'center',
+                                  color: 'var(--text-secondary)',
+                                  fontSize: 13,
+                                }}
+                              >
+                                正在连接沙箱独立预览源...
+                              </div>
+                            );
+                          }
+                          const isVerifiedSandboxOrigin = Boolean(
+                            previewSession?.mode === 'sandbox_origin' &&
+                              previewSession.previewOrigin &&
+                              previewSession.versionId === activeVersion?.id
+                          );
+                          return (
+                            <iframe
+                              ref={iframeRef}
+                              title="Atoms App Viewer"
+                              className="preview-iframe"
+                              sandbox={
+                                isVerifiedSandboxOrigin
+                                  ? 'allow-scripts allow-forms allow-modals allow-popups allow-same-origin'
+                                  : 'allow-scripts allow-forms allow-modals allow-popups'
+                              }
+                              src={
+                                isVerifiedSandboxOrigin
+                                  ? previewSession!.previewUrl
+                                  : `/api/projects/${encodeURIComponent(detail.project.id)}/preview?versionId=${encodeURIComponent(activeVersion?.id || '')}&workspaceId=${encodeURIComponent(getWorkspaceId())}&n=${previewNonce}`
+                              }
+                              onLoad={() => {
+                                if (inspectMode) {
+                                  const targetPostOrigin = isVerifiedSandboxOrigin
+                                    ? previewSession!.previewOrigin!
+                                    : '*';
+                                  iframeRef.current?.contentWindow?.postMessage(
+                                    { type: 'ATOMS_INSPECT_TOGGLE', enabled: true },
+                                    targetPostOrigin
+                                  );
+                                }
+                              }}
+                            />
+                          );
+                        })()
                       )}
                     </div>
 
@@ -2875,7 +2975,7 @@ export function App() {
                               </span>
                             </div>
                             <p style={{ margin: '6px 0 0', fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                              隔离 Node 子进程（128MB 堆上限、白名单环境变量剥离宿主机密钥、独立 data 目录跨版本持久化）。本地一键启动命令：<code>pnpm run dev:all</code>
+                              macOS Seatbelt 内核隔离沙箱（支持 React/Vue/Vite 多框架与 Node/Python/Go 后端，独立预览源 + 短期作用域数据凭证）。本地一键启动命令：<code>pnpm run dev:all</code>
                             </p>
                           </div>
 
@@ -2883,7 +2983,7 @@ export function App() {
                             <button
                               type="button"
                               className="tab-btn active"
-                              disabled={sandboxBusy || !sandboxStatus?.hasBackendFiles}
+                              disabled={sandboxBusy || (!sandboxStatus?.hasBackendFiles && !sandboxStatus?.hasSandboxProject)}
                               onClick={() => void handleSandboxSync()}
                             >
                               <RefreshCw size={13} />
@@ -2926,9 +3026,20 @@ export function App() {
                           }}
                         >
                           <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--bg-subtle)' }}>
-                            <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>后端入口文件</div>
+                            <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>运行架构 / 框架</div>
                             <div style={{ fontSize: 13, fontWeight: 600, marginTop: 3 }}>
-                              {sandboxStatus?.entryFile || '未检测到（纯前端项目）'}
+                              {sandboxStatus?.framework || sandboxStatus?.entryFile || '未检测到（静态前端）'}
+                              {sandboxStatus?.mode ? ` · ${sandboxStatus.mode}` : ''}
+                            </div>
+                          </div>
+                          <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--bg-subtle)' }}>
+                            <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>独立预览源 / 端口</div>
+                            <div style={{ fontSize: 13, fontWeight: 600, marginTop: 3 }}>
+                              {sandboxStatus?.previewOrigin
+                                ? `${sandboxStatus.previewOrigin}${sandboxStatus.frontendPort ? ` (FE:${sandboxStatus.frontendPort})` : ''}${sandboxStatus.port ? ` (BE:${sandboxStatus.port})` : ''}`
+                                : sandboxStatus?.port
+                                  ? `127.0.0.1:${sandboxStatus.port}`
+                                  : '—'}
                             </div>
                           </div>
                           <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--bg-subtle)' }}>

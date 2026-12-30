@@ -16,7 +16,12 @@ import {
   type ParsedModelOutput,
   type SelectedContextFile,
 } from './file-diff.ts';
-import { detectBackendEntryFile, isSandboxBackendPrompt } from './sandbox-client.ts';
+import {
+  detectBackendEntryFile,
+  hasSandboxFrontendProject,
+  isSandboxBackendPrompt,
+  needsSandboxExecution,
+} from './sandbox-client.ts';
 import { verifyGeneratedApp } from './verifier.ts';
 
 export {
@@ -32,7 +37,16 @@ interface ChatTurn {
   content: string;
 }
 
+export type FrontendFramework = 'react' | 'vue' | 'svelte' | 'vanilla' | 'none';
+export type BackendRuntime = 'node' | 'python' | 'go' | 'none';
 export type TargetStack = 'react' | 'vanilla' | 'fullstack';
+
+export interface ProjectStackProfile {
+  frontendFramework: FrontendFramework;
+  backendRuntime: BackendRuntime;
+  usesViteSandbox: boolean;
+  targetStack: TargetStack;
+}
 
 const FALLBACK_MODELS = [
   '@cf/qwen/qwen2.5-coder-32b-instruct',
@@ -70,36 +84,99 @@ function createTimedSignal(parentSignal: AbortSignal | undefined, timeoutMs: num
   };
 }
 
+export function detectProjectStackProfile(opts: {
+  prompt: string;
+  isIteration: boolean;
+  existingFiles?: VirtualFiles;
+  sandboxMode?: boolean;
+}): ProjectStackProfile {
+  const p = opts.prompt || '';
+  const files = opts.existingFiles || {};
+  const fileKeys = Object.keys(files);
+  const existingBackend = detectBackendEntryFile(files);
+
+  // Detect existing project's framework & backend first (preserve on iteration unless user explicitly migrates)
+  let existingFrontend: FrontendFramework = 'react';
+  if (fileKeys.some((k) => /\.vue$/i.test(k))) existingFrontend = 'vue';
+  else if (fileKeys.some((k) => /\.svelte$/i.test(k))) existingFrontend = 'svelte';
+  else if (fileKeys.length > 0 && !isReactOrModuleFiles(files)) existingFrontend = 'vanilla';
+
+  let existingBackendRuntime: BackendRuntime = 'none';
+  if (existingBackend) {
+    if (/\.py$/i.test(existingBackend)) existingBackendRuntime = 'python';
+    else if (/\.go$/i.test(existingBackend)) existingBackendRuntime = 'go';
+    else existingBackendRuntime = 'node';
+  }
+
+  // Detect explicit user framework/language requests, prioritizing migration target phrasing ("改为/改用/迁移到/重构为 X")
+  const migrationTargetPart = Array.from(
+    p.matchAll(
+      /(?:改用|改为|换成|切换(?:到|为)|迁移(?:到|为)|重构(?:成|为)|改成|升级(?:为|到))([^，。；\n]{1,40})/gi
+    )
+  )
+    .map((m) => m[1])
+    .join(' ');
+  const signalText = migrationTargetPart || p;
+
+  const wantsVue = /\b(?:vue\s*3?|vue\.js|vuejs)\b|用\s*vue/i.test(signalText);
+  const wantsSvelte = /\bsvelte\b/i.test(signalText);
+  const wantsVanilla =
+    /(?:不要\s*React|不使用\s*React|不用\s*React|不用框架|不使用框架|纯原生|原生\s*(?:HTML|JS|JavaScript)|vanilla\s*js)/i.test(
+      signalText
+    );
+  const wantsReact = /\b(?:react|jsx|tsx)\b/i.test(signalText) && !wantsVanilla;
+  const wantsVite = /\bvite\b/i.test(p);
+  const wantsPythonBackend = /\b(?:python|fastapi|flask)\b|用\s*python/i.test(signalText);
+  const wantsGoBackend = /\b(?:golang|go\s*(?:语言|后端|服务|\+|$))\b|(?:\+|用)\s*go\b/i.test(signalText);
+  const wantsNodeBackend = isSandboxBackendPrompt(signalText) || Boolean(opts.sandboxMode);
+
+  let frontendFramework: FrontendFramework =
+    opts.isIteration && fileKeys.length > 0 ? existingFrontend : 'react';
+  if (wantsReact && (!wantsVue || existingFrontend === 'vue')) frontendFramework = 'react';
+  else if (wantsVue) frontendFramework = 'vue';
+  else if (wantsSvelte) frontendFramework = 'svelte';
+  else if (wantsVanilla) frontendFramework = 'vanilla';
+  else if (wantsReact) frontendFramework = 'react';
+
+  let backendRuntime: BackendRuntime = opts.isIteration ? existingBackendRuntime : 'none';
+  if (wantsGoBackend && (!wantsPythonBackend || existingBackendRuntime === 'python')) {
+    backendRuntime = 'go';
+  } else if (wantsPythonBackend) {
+    backendRuntime = 'python';
+  } else if (wantsGoBackend) {
+    backendRuntime = 'go';
+  } else if (wantsNodeBackend && backendRuntime === 'none') {
+    backendRuntime = 'node';
+  }
+
+  const usesViteSandbox =
+    frontendFramework === 'vue' ||
+    frontendFramework === 'svelte' ||
+    wantsVite ||
+    Boolean(opts.isIteration && hasSandboxFrontendProject(files));
+
+  const targetStack: TargetStack =
+    backendRuntime !== 'none' || usesViteSandbox
+      ? 'fullstack'
+      : frontendFramework === 'vanilla'
+        ? 'vanilla'
+        : 'react';
+
+  return {
+    frontendFramework,
+    backendRuntime,
+    usesViteSandbox,
+    targetStack,
+  };
+}
+
 export function detectTargetStack(opts: {
   prompt: string;
   isIteration: boolean;
   existingFiles?: VirtualFiles;
   sandboxMode?: boolean;
 }): TargetStack {
-  const p = opts.prompt || '';
-  if (opts.sandboxMode) {
-    return 'fullstack';
-  }
-  if (opts.isIteration && opts.existingFiles && detectBackendEntryFile(opts.existingFiles)) {
-    return 'fullstack';
-  }
-  if (isSandboxBackendPrompt(p)) {
-    return 'fullstack';
-  }
-  if (
-    /(?:不要\s*React|不使用\s*React|不用\s*React|不用框架|不使用框架|纯原生|原生\s*(?:HTML|JS|JavaScript)|vanilla\s*js)/i.test(
-      p
-    )
-  ) {
-    return 'vanilla';
-  }
-  if (/\b(?:react|jsx|tsx|hooks?|useState|useEffect)\b|组件化/i.test(p)) {
-    return 'react';
-  }
-  if (opts.isIteration && opts.existingFiles && Object.keys(opts.existingFiles).length > 0) {
-    return isReactOrModuleFiles(opts.existingFiles) ? 'react' : 'vanilla';
-  }
-  return 'react';
+  return detectProjectStackProfile(opts).targetStack;
 }
 
 export function isExplicitNoExternalServices(prompt: string): boolean {
@@ -1013,7 +1090,104 @@ export interface EngineerOutput {
   isTruncatedOutput: boolean;
 }
 
-function buildAlexSystemPrompt(targetStack: TargetStack, isIteration: boolean): string {
+function buildAlexSystemPrompt(
+  targetStack: TargetStack,
+  isIteration: boolean,
+  stackProfile?: ProjectStackProfile
+): string {
+  const fw = stackProfile?.frontendFramework || (targetStack === 'vanilla' ? 'vanilla' : 'react');
+  const br = stackProfile?.backendRuntime || (targetStack === 'fullstack' ? 'node' : 'none');
+  const usesViteSandbox = Boolean(stackProfile?.usesViteSandbox);
+
+  // Polyglot / Vite Sandbox prompt (Vue 3 + Vite, React + Vite, Python/Go backends, etc.)
+  if (usesViteSandbox || br === 'python' || br === 'go') {
+    const iterHint = isIteration
+      ? '**增量修改与局部补丁准则**：未修改的文件和已有数据会自动保留！你可以对小改动使用 `<edit_file path="文件路径">`（`<<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE`），或直接输出修改后的完整 `<file path="文件路径">...</file>`。严禁写 `// ... 其余代码省略`！'
+      : '首版必须完整输出所有运行所需工程文件（包括 `atoms.runtime.json`、`package.json`、配置与入口文件）。';
+
+    const frontendBlock =
+      fw === 'vue'
+        ? `### 前端工程规范（Vue 3 + Vite 独立沙箱，严禁退回 React！）：
+- 必须输出真实 Vue 3 单文件组件（SFC）工程：
+  - \`package.json\`：包含 \`"type": "module"\`、\`"scripts": { "dev": "vite", "build": "vite build" }\`、\`"dependencies": { "vue": "^3.5.0" }\`、\`"devDependencies": { "vite": "^6.0.0", "@vitejs/plugin-vue": "^5.2.0" }\`。
+  - \`vite.config.js\`：使用 \`defineConfig({ plugins: [vue()] })\`。
+  - \`index.html\`：挂载 \`<div id="app"></div>\` 与 \`<script type="module" src="/src/main.js"></script>\`。
+  - \`src/main.js\`：\`import { createApp } from 'vue'; import App from './App.vue'; import './style.css'; createApp(App).mount('#app');\`
+  - \`src/App.vue\`：使用 Vue 3 \`<script setup>\` + \`<template>\` + \`<style scoped>\`！
+- 前端请求后端接口统一使用相对路径 \`fetch('/api/...')\`，严禁硬编码端口或 localhost。`
+        : `### 前端工程规范（${fw === 'react' ? 'React + Vite' : fw} 独立沙箱）：
+- 必须输出完整 ${fw === 'react' ? 'React 19 + Vite' : fw} 工程：
+  - \`package.json\`：\`"type": "module"\`、\`"scripts": { "dev": "vite", "build": "vite build" }\`、\`"dependencies": { "react": "^19.0.0", "react-dom": "^19.0.0" }\`、\`"devDependencies": { "vite": "^6.0.0", "@vitejs/plugin-react": "^4.3.4" }\`。
+  - \`vite.config.js\`：\`import { defineConfig } from 'vite'; import react from '@vitejs/plugin-react'; export default defineConfig({ plugins: [react()] });\`
+  - \`index.html\`：挂载 \`<div id="root"></div>\` 与 \`<script type="module" src="/src/main.tsx"></script>\`。
+  - \`src/main.tsx\`、\`src/App.tsx\`、\`src/styles.css\`（仅用 react / react-dom 与内联 SVG，严禁 import 未在 package.json 声明的包！）。
+  - **React 样式完整性铁律（严禁裸 HTML！）**：React \`.tsx\` **没有** Vue 的 \`<style scoped>\`！\`src/main.tsx\` 必须导入 \`./styles.css\`，且 \`src/App.tsx\` 中用到的**每一个** \`className\` 都必须在 \`src/styles.css\` 中完整编写对应的布局（max-width 容器、Grid/Flex 排版）、卡片、表单控件（输入框、按钮、间距）、徽章、新主题配色与响应式规则，**严禁只写 \`:root\` / \`body\` 而遗漏组件样式**！跨栈改版切换主题时（如黑金暗夜风），商品卡片与 SVG 配图也必须使用新主题配色，严禁残留旧主题色值。
+- 前端请求后端接口统一使用相对路径 \`fetch('/api/...')\`，严禁硬编码端口或 localhost。`;
+
+    const backendBlock =
+      br === 'python'
+        ? `### Python 独立后端规范（\`server/main.py\`）：
+- 仅使用 Python 标准库（\`http.server\`、\`json\`、\`os\`、\`urllib.request\`、\`urllib.parse\`、\`uuid\`、\`pathlib\`），零第三方 pip 依赖秒启动！
+- 读取 \`int(os.environ.get("PORT", "3000"))\`，使用 \`ThreadingHTTPServer(("127.0.0.1", PORT), Handler)\` 启动监听。
+- **必须提供 \`GET /health\`** 返回 HTTP 200 JSON \`{"ok": True, "runtime": "python", "pid": os.getpid()}\`。
+- **精确使用工作台 D1 数据接口**（\`DATA_API = os.environ.get("ATOMS_DATA_API_URL", "")\`，Header \`"x-sandbox-data-token": os.environ.get("ATOMS_DATA_API_TOKEN", "")\`）：
+  - 列表：\`GET {DATA_API}/{col}\` -> 返回 \`{"items": [{"key": "...", "value": {...}}]}\`（空集合直接返回 \`{"items": []}\`，切勿加 \`/list\` 后缀！）
+  - 保存/更新：\`PUT {DATA_API}/{col}/{key}\`，JSON body \`{"value": record_dict}\`
+  - 删除：\`DELETE {DATA_API}/{col}/{key}\`
+  - 同时保留 \`SANDBOX_DATA_DIR\` 文件兜底。
+- 对非法输入返回 HTTP 400 \`{"error": "具体原因"}\`；合法创建返回 HTTP 201。`
+        : br === 'go'
+          ? `### Go 独立后端规范（\`go.mod\` + \`server/main.go\`）：
+- 仅使用 Go 标准库（\`net/http\`、\`encoding/json\`、\`bytes\`、\`io\`、\`os\`、\`strings\`、\`fmt\`、\`time\`、\`math\`、\`net/url\`），确保离线零依赖快速编译启动！
+- 根目录必须输出 \`go.mod\`（\`module atomsapp\\n\\ngo 1.22\\n\`）与 \`server/main.go\`（\`package main\`）。
+- 读取 \`os.Getenv("PORT")\`，绑定 \`"127.0.0.1:" + port\`；**必须提供 \`GET /health\`** 返回 HTTP 200 JSON \`{"ok":true,"runtime":"go","pid":os.Getpid()}\`。
+- **精确使用工作台 D1 数据接口**（\`dataAPI := os.Getenv("ATOMS_DATA_API_URL")\`，Header \`"x-sandbox-data-token": os.Getenv("ATOMS_DATA_API_TOKEN")\`）：
+  - 列表：\`GET dataAPI + "/" + col\` -> JSON \`{"items":[{"key":"...","value":{...}}]}\`（严禁加 \`/list\` 后缀！）
+  - 保存/更新：\`PUT dataAPI + "/" + col + "/" + url.PathEscape(id)\`，JSON body \`{"value": record}\`
+  - 删除：\`DELETE dataAPI + "/" + col + "/" + url.PathEscape(id)\`
+  - 对非法输入返回 HTTP 400 \`{"error":"具体原因"}\`；合法创建返回 HTTP 201。
+- **严禁 Go \`sync.Mutex\` 重入死锁**：Go 的 \`sync.Mutex\` 不可重入！所有 D1 HTTP 读写辅助函数（如 \`storeList\` / \`storePut\`）**必须无锁**；仅在最外层写操作（如 \`createOrder\`）加一把业务 \`sync.Mutex\`，绝不可嵌套对同一把锁调用 \`Lock()\`。`
+          : br === 'node'
+            ? `### Node 独立后端规范（\`server/index.mjs\`）：
+- 仅使用 Node 内置模块（\`node:http\`、\`node:crypto\`、\`node:fs/promises\`、\`node:path\`），监听 \`Number(process.env.PORT || 3000)\` 绑定 \`127.0.0.1\`。
+- **必须提供 \`GET /health\`** 返回 HTTP 200 JSON \`{ ok: true, pid: process.pid }\`。
+- **精确使用工作台 D1 数据接口**（\`DATA_API = process.env.ATOMS_DATA_API_URL\`，请求头 \`'x-sandbox-data-token': process.env.ATOMS_DATA_API_TOKEN\`）：
+  - 列表：\`GET \${DATA_API}/\${col}\` -> 返回 \`{ items: [{ key, value, updatedAt }] }\`（空集合直接返回 \`{ items: [] }\`，切勿加 \`/list\` 后缀！）
+  - 保存/更新：\`PUT \${DATA_API}/\${col}/\${encodeURIComponent(id)}\`，JSON body \`{ value: recordObj }\`
+  - 删除：\`DELETE \${DATA_API}/\${col}/\${encodeURIComponent(id)}\`
+  - 同时保留 \`SANDBOX_DATA_DIR\` 文件兜底。`
+            : '### 纯前端独立沙箱模式：\n- 无需后端时，直接在前端使用 `localStorage` 持久化状态即可。';
+
+    const runtimeMode = br !== 'none' ? (usesViteSandbox ? 'fullstack' : 'legacy_backend') : 'frontend';
+    const backendEntryExample =
+      br === 'python' ? 'server/main.py' : br === 'go' ? 'server/main.go' : br === 'node' ? 'server/index.mjs' : null;
+
+    return `你是 Atoms 团队的全栈工程师 Alex。请编写一个【在独立隔离沙箱中真实安装依赖、编译构建并运行】的现代应用。
+
+### 严格工程规范：
+1. **输出格式**：必须使用标准 \`<file path="...">...</file>\`（局部修改可用 \`<edit_file path="...">\`），最后附 \`<summary>...</summary>\`：
+- ${iterHint}
+- **必须包含 \`atoms.runtime.json\`** 声明运行配置（平台按此配置在隔离沙箱内安装、构建、启动与代理）：
+\`\`\`json
+{
+  "version": 1,
+  "mode": "${runtimeMode}",
+  "framework": "${fw}"${
+      backendEntryExample
+        ? `,
+  "backend": { "entry": "${backendEntryExample}", "healthPath": "/health", "apiPrefix": "/api" }`
+        : ''
+    }
+}
+\`\`\`
+
+${frontendBlock}
+
+${backendBlock}
+
+- 视觉精致现代、响应式布局、零外部裂图；严格遵守用户指定的技术栈，严禁擅自替换为其他框架。`;
+  }
+
   if (targetStack === 'fullstack') {
     const iterHint = isIteration
       ? '**增量修改与局部补丁准则**：未修改的文件和 D1 数据库中的已有数据会自动保留！你可以：\n- 对小改动使用局部补丁 `<edit_file path="文件路径">`（内含 `<<<<<<< SEARCH\\n原代码\\n=======\\n新代码\\n>>>>>>> REPLACE`），或\n- 直接输出修改后的完整 `<file path="文件路径">...</file>`。\n如需删除废弃文件，请输出 `<delete_file path="..." />`。严禁写 `// ... 其余代码省略`！'
@@ -1306,7 +1480,7 @@ export async function runAlexEngineer(opts: {
   onRepairNotice?: (errors: string[]) => void | Promise<void>;
   onSandboxVerify?: (
     files: VirtualFiles,
-    entryFile: string
+    entryFile: string | null
   ) => Promise<SandboxVerifyFeedback>;
   onBrowserVerify?: (
     files: VirtualFiles,
@@ -1315,15 +1489,29 @@ export async function runAlexEngineer(opts: {
   signal?: AbortSignal;
   excludeModel?: string;
 }): Promise<EngineerOutput> {
-  const targetStack = detectTargetStack({
+  const stackProfile = detectProjectStackProfile({
     prompt: opts.prompt,
     isIteration: opts.isIteration,
     existingFiles: opts.existingFiles,
     sandboxMode: opts.sandboxMode,
   });
+  const prevStackProfile =
+    opts.isIteration && opts.existingFiles && Object.keys(opts.existingFiles).length > 0
+      ? detectProjectStackProfile({
+          prompt: '',
+          isIteration: true,
+          existingFiles: opts.existingFiles,
+        })
+      : null;
+  const switchedCrossStack = Boolean(
+    prevStackProfile &&
+      (prevStackProfile.frontendFramework !== stackProfile.frontendFramework ||
+        prevStackProfile.backendRuntime !== stackProfile.backendRuntime)
+  );
+  const targetStack = stackProfile.targetStack;
   const wasReactBefore = Boolean(opts.existingFiles && isReactOrModuleFiles(opts.existingFiles));
   const wasFullstackBefore = Boolean(
-    opts.existingFiles && detectBackendEntryFile(opts.existingFiles)
+    opts.existingFiles && needsSandboxExecution(opts.existingFiles)
   );
   const switchedToReact =
     targetStack === 'react' && opts.isIteration && !wasReactBefore && !wasFullstackBefore;
@@ -1332,7 +1520,8 @@ export async function runAlexEngineer(opts: {
 
   const systemPrompt = buildAlexSystemPrompt(
     targetStack,
-    opts.isIteration && !switchedToReact && !switchedToFullstack
+    opts.isIteration && !switchedToReact && !switchedToFullstack && !switchedCrossStack,
+    stackProfile
   );
 
   let existingContext = '';
@@ -1357,7 +1546,9 @@ export async function runAlexEngineer(opts: {
             .join('\n')}`
         : '';
 
-    existingContext = `\n\n### 当前已存在的工程源码文件（请在此基础上精准增量修改，完整保留未改动功能、文件末尾逻辑与已有集合名；如需删除废弃文件请使用 <delete_file path="..." />）：\n${blocks}${untouchedHint}`;
+    existingContext = switchedCrossStack
+      ? `\n\n### 跨技术栈重构迁移说明（从 ${prevStackProfile?.frontendFramework}+${prevStackProfile?.backendRuntime} 迁移到 ${stackProfile.frontendFramework}+${stackProfile.backendRuntime}）：\n请完整输出新技术栈所需的全部工程文件（旧技术栈文件会自动替换移除，无需输出 <delete_file>），并**严格沿用以下现有源码中的 D1 集合名与数据结构**，确保用户已有商品库存与历史订单数据在新版本中完整可读、零丢失！\n${blocks}`
+      : `\n\n### 当前已存在的工程源码文件（请在此基础上精准增量修改，完整保留未改动功能、文件末尾逻辑与已有集合名；如需删除废弃文件请使用 <delete_file path="..." />）：\n${blocks}${untouchedHint}`;
   }
 
   let targetedInstruction = '';
@@ -1418,11 +1609,13 @@ export async function runAlexEngineer(opts: {
 
   const userPrompt = `用户需求：${opts.prompt}
 目标技术栈：${
-    targetStack === 'fullstack'
-      ? '独立 Node ESM 后端沙箱 (src/server.mjs) + 前端页面 (public/index.html)'
-      : targetStack === 'react'
-        ? 'React 19 + TypeScript/JSX + ES6 Modules'
-        : '原生 HTML5 + CSS3 + ES6+ JavaScript'
+    stackProfile.usesViteSandbox || stackProfile.backendRuntime === 'python' || stackProfile.backendRuntime === 'go'
+      ? `前端 ${stackProfile.frontendFramework}${stackProfile.usesViteSandbox ? ' + Vite 独立沙箱' : ''} / 后端 ${stackProfile.backendRuntime === 'none' ? '无' : stackProfile.backendRuntime}`
+      : targetStack === 'fullstack'
+        ? 'React 19 + TypeScript/JSX 前端 + 独立 Node ESM 后端沙箱 (server/index.mjs)'
+        : targetStack === 'react'
+          ? 'React 19 + TypeScript/JSX + ES6 Modules'
+          : '原生 HTML5 + CSS3 + ES6+ JavaScript'
   }
 产品目标：${opts.plan.blueprint.productGoal}
 核心特性清单：${opts.plan.blueprint.coreFeatures.join('；')}
@@ -1430,7 +1623,8 @@ export async function runAlexEngineer(opts: {
 视觉设计方向：${opts.plan.blueprint.designDirection}
 云端持久化集合规划：${JSON.stringify(opts.plan.blueprint.cloudCollections)}${filePlanHint}${domContractHint}${targetedInstruction}${existingContext}`;
 
-  const baseFilesForRun = switchedToReact || switchedToFullstack ? undefined : opts.existingFiles;
+  const baseFilesForRun =
+    switchedToReact || switchedToFullstack || switchedCrossStack ? undefined : opts.existingFiles;
 
   let lastEmitTs = 0;
   const emitSnapshot = async (accText: string, baseFiles?: VirtualFiles, force = false) => {
@@ -1453,7 +1647,7 @@ export async function runAlexEngineer(opts: {
       { role: 'user', content: userPrompt },
     ],
     opts.preferredModel,
-    8192,
+    16384,
     0.25,
     opts.customLlm,
     {
@@ -1480,9 +1674,10 @@ export async function runAlexEngineer(opts: {
       }
     }
 
-    const scaffoldedFiles = hasReturnedOrDeleted
-      ? ensureReactScaffolding(parsed.files, opts.plan.projectTitle, switchedToReact)
-      : parsed.files;
+    const scaffoldedFiles =
+      hasReturnedOrDeleted && !hasSandboxFrontendProject(parsed.files)
+        ? ensureReactScaffolding(parsed.files, opts.plan.projectTitle, switchedToReact)
+        : parsed.files;
 
     const report = verifyGeneratedApp(scaffoldedFiles, {
       requirePersistence: opts.plan.blueprint.cloudCollections.length > 0,
@@ -1532,7 +1727,7 @@ ${repairedFromErrors.map((e, i) => `${i + 1}. ${e}`).join('\n')}
 ### 当前基准工程文件：
 ${currentFilesDump || '（当前尚无可用代码文件，请按需求完整输出所有核心工程文件）'}
 
-请逐项修复上述问题，务必使用完整闭合的 \`<file path="...">完整修复后源码</file>\` 输出被修改或新增的文件（严禁省略代码片段或只返回纯文本总结；如需删除废弃文件请使用 \`<delete_file path="..." />\`），并在最后附上 \`<summary>...</summary>\`。`;
+请逐项修复上述问题：如果是因为代码块截断未闭合，请优先仅完整输出被截断/缺失的文件（已完整存在于基准工程中的文件无需重复输出），并保持 CSS 精炼；务必使用完整闭合的 \`<file path="...">完整修复后源码</file>\` 输出被修改或新增的文件（严禁省略代码片段或只返回纯文本总结；如需删除废弃文件请使用 \`<delete_file path="..." />\`），并在最后附上 \`<summary>...</summary>\`。`;
 
     const repairRes = await invokeLlmStream(
       opts.env,
@@ -1541,7 +1736,7 @@ ${currentFilesDump || '（当前尚无可用代码文件，请按需求完整输
         { role: 'user', content: repairPrompt },
       ],
       opts.preferredModel,
-      8192,
+      16384,
       0.15,
       opts.customLlm,
       {
@@ -1574,15 +1769,16 @@ ${currentFilesDump || '（当前尚无可用代码文件，请按需求完整输
 
   while (passedVerification && !opts.signal?.aborted) {
     const currentBackendEntry = detectBackendEntryFile(finalFiles);
+    const currentNeedsSandbox = needsSandboxExecution(finalFiles);
     const runtimeIssues: string[] = [];
 
-    if (currentBackendEntry && opts.onSandboxVerify) {
+    if (currentNeedsSandbox && opts.onSandboxVerify) {
       sandboxFeedback = await opts.onSandboxVerify(finalFiles, currentBackendEntry);
       if (sandboxFeedback.daemonAvailable && !sandboxFeedback.ok) {
         const sbErr =
-          sandboxFeedback.error || `独立后端沙箱校验失败 (${sandboxFeedback.stage})`;
+          sandboxFeedback.error || `独立沙箱校验失败 (${sandboxFeedback.stage})`;
         const stderrSnippet = sandboxFeedback.stderr
-          ? `\n后端 stderr:\n${sandboxFeedback.stderr.slice(-1200)}`
+          ? `\n沙箱 stderr:\n${sandboxFeedback.stderr.slice(-1200)}`
           : '';
         runtimeIssues.push(`[sandbox:${sandboxFeedback.stage}] ${sbErr}${stderrSnippet}`);
       }
@@ -1591,7 +1787,7 @@ ${currentFilesDump || '（当前尚无可用代码文件，请按需求完整输
     if (
       runtimeIssues.length === 0 &&
       opts.onBrowserVerify &&
-      (!currentBackendEntry || !sandboxFeedback?.daemonAvailable || sandboxFeedback.ok)
+      (!currentNeedsSandbox || !sandboxFeedback?.daemonAvailable || sandboxFeedback.ok)
     ) {
       browserFeedback = await opts.onBrowserVerify(finalFiles, currentBackendEntry);
       if (browserFeedback.executed && !browserFeedback.ok) {
@@ -1735,7 +1931,7 @@ ${sbFilesDump}
       label: sandboxFeedback.ok
         ? 'Build & Boot Isolated Backend Sandbox'
         : 'Sandbox Build / Boot Check Failed',
-      target: backendEntryAfterStatic || 'src/server.mjs',
+      target: backendEntryAfterStatic || 'atoms.runtime.json',
       detail: sandboxFeedback.ok
         ? `PID ${sandboxFeedback.pid} · :${sandboxFeedback.port} · build ${sandboxFeedback.buildDurationMs ?? 0}ms · boot ${sandboxFeedback.bootDurationMs ?? 0}ms`
         : (sandboxFeedback.error || 'Sandbox check failed').slice(0, 96),

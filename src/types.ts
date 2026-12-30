@@ -170,24 +170,47 @@ export interface SandboxMetrics {
   projectId: string;
   state: string;
   pid: number | null;
-  lastPid: number | null;
+  lastPid?: number | null;
   port: number | null;
   url: string | null;
-  entryFile: string | null;
+  frontendPid?: number | null;
+  frontendPort?: number | null;
+  frontendUrl?: string | null;
+  entryFile?: string | null;
   memoryLimitMb: number;
+  rssLimitMb?: number;
+  diskLimitMb?: number;
+  isolationMode?: string;
   createdAt: number;
   createdAtIso: string;
+  installDurationMs?: number | null;
   buildDurationMs: number | null;
   bootDurationMs: number | null;
+  frontendBootDurationMs?: number | null;
   restartDurationMs: number | null;
   cleanupMs: number | null;
   buildRuns: number;
   restartCount: number;
+  lastRssMb?: number | null;
+  lastDiskMb?: number | null;
+}
+
+export interface SandboxPreviewSession {
+  mode: 'sandbox_origin' | 'worker_preview';
+  previewUrl: string;
+  previewOrigin?: string | null;
+  expiresAt?: number | null;
+  instanceId?: string | null;
+  versionId?: string | null;
+  runId?: string | null;
+  framework?: string | null;
+  runtimeMode?: string | null;
 }
 
 export interface SandboxStatusSnapshot {
   daemonAvailable: boolean;
   hasBackendFiles: boolean;
+  hasSandboxProject?: boolean;
   entryFile: string | null;
   exists: boolean;
   projectId: string;
@@ -196,11 +219,23 @@ export interface SandboxStatusSnapshot {
   pid: number | null;
   port: number | null;
   url: string | null;
+  frontendPid?: number | null;
+  frontendPort?: number | null;
+  frontendUrl?: string | null;
+  previewOrigin?: string | null;
+  previewPort?: number | null;
+  mode?: string | null;
+  framework?: string | null;
+  backendRuntime?: string | null;
   versionId: string | null;
   lastSyncedAt: string | null;
   lastBuild: {
     ok: boolean;
     stage: string;
+    mode?: string;
+    framework?: string;
+    installDurationMs?: number | null;
+    installCacheHit?: boolean;
     buildDurationMs: number | null;
     bootDurationMs: number | null;
     healthStatus?: number;

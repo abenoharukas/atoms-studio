@@ -14,6 +14,7 @@
     "test:browser": "node tests/browser/run-browser-tests.mjs",
     "test:sandbox": "node sandbox/verify-t8.mjs",
     "test:sandbox-e2e": "node tests/sandbox-e2e.test.mjs",
+    "test:polyglot": "node tests/sandbox-polyglot-e2e.test.mjs",
     "test:acceptance": "node tests/agent-sandbox-acceptance.mjs",
     "lint": "oxlint",
     "preview": "pnpm run build && wrangler dev --port 8787",
