@@ -1,12 +1,75 @@
 # Atoms Studio — 多智能体 Web 应用生成工作台
 
-输入一句话需求，由 Mike、Emma、Bob、Alex 分工生成（也可以切到 Alex 直出模式或双模型盲测竞赛模式），按需输出 **React 19 + TypeScript/JSX + ES6 多文件工程**或原生 ES6+ 网页，边写代码边在右侧实时渲染预览，生成的网页自带 Cloudflare D1 云数据库读写与 7 个外部连接器。
+在工作台里说出需求，AI 会生成代码。你可以在右侧预览应用，也可以继续提要求或直接编辑源码。工作台会保留历史版本，方便对比和回退。
+
+## 本地架构
+
+**生成的前端在浏览器的 iframe 里执行。** 如果应用需要自己的后端，本地沙箱会启动独立进程来处理请求。下图对应 Mac 上的 `pnpm run dev:all`，只描述本地运行方式。
+
+```mermaid
+flowchart TB
+  subgraph browser["浏览器"]
+    studio["工作台 · 对话与代码编辑"]
+    frame["iframe · 运行生成的前端"]
+    studio -->|加载预览地址| frame
+  end
+  subgraph platform["本地工作台服务"]
+    worker["Worker · 调度 Agent、编译与管理版本"]
+    db[("本地 D1 · 项目、版本和应用数据")]
+    worker -->|读写数据| db
+  end
+  subgraph mac["Mac 本地沙箱"]
+    daemon["沙箱管理进程"]
+    gateway["独立预览网关"]
+    frontend["前端构建产物或开发服务器"]
+    backend["应用后端 · Node.js、Python 或 Go"]
+    daemon -->|创建| gateway
+    daemon -->|按需构建或启动| frontend
+    daemon -->|按需启动| backend
+    gateway -->|页面和资源| frontend
+    gateway -->|默认 /api| backend
+  end
+  studio -->|提交需求或保存修改| worker
+  worker -.->|SSE 推送生成进度| studio
+  frame -->|内置预览或 AtomsCloud 请求| worker
+  worker -->|下发项目文件和运行配置| daemon
+  frame -->|独立预览请求| gateway
+  backend -.->|按需调用数据接口| worker
+```
+
+- **内置预览**适合使用内置依赖的 React、TSX 和原生网页。Worker 负责处理源码，iframe 加载页面。应用可以通过 `AtomsCloud` 读写数据，无需单独启动后端。
+- **独立预览**适合需要 Vite 构建或自定义后端的项目。比如用户新增待办时，页面可以向 `/api/todos` 发请求。网关把请求转给应用后端，后端校验内容后可调用 Worker 的数据接口写入 D1。
+
+代码入口包括 [工作台与 iframe](src/App.tsx)、[Worker](worker/index.ts)、[沙箱管理](sandbox/daemon.mjs)、[进程启动与隔离](sandbox/local-runner.mjs) 和 [预览网关](sandbox/preview-gateway.mjs)。
 
 ---
 
 ## 演示视频与界面截图
 
-### 1. React 19 多文件工程端到端实测录屏（2048 + 待办 V1→V2 筛选改版）
+### 1. 多语言沙箱全栈生成、跨栈重构与手动改码端到端录屏（Vue 3 + Python → React 19 + Go → V3 手动改码）
+
+> **[▶ 点击查看 / 下载完整实测录屏（MP4 · 1440×900 · 3 分 34 秒 · 6.67 MB）](docs/demos/vue-python-to-react-go-e2e.mp4)**
+>
+> 录屏在本地 `pnpm run dev:all`（Worker + macOS Seatbelt 本地沙箱守护进程 + 本地 D1）与真实 LLM 下从零实测完成，包含三幕完整闭环：
+> 1. **V1 · Vue 3 + Vite + Python 3 后端**：输入自然语言需求生成浅色薄荷风球鞋限定店（`src/App.vue` + `server/main.py` 等 8 个文件），在 `Code` 与 `沙箱后端` 查看源码与 Python 进程，切回 `App Viewer` 触发服务端 400 校验并真实下单「林澈」（`¥2,598`，库存 `5 → 3` 写入 D1）。
+> 2. **V2 · 对话跨栈重构为 React 19 + Vite + Go 后端**：在聊天框提出跨栈改版需求，生成黑金暗夜主题 `NOIR GOLD`（`src/App.tsx` + `src/styles.css` + `go.mod` + `server/main.go`，零残留 `.vue`/`.py`）。Go 后端无缝读出 V1 Python 写入的历史订单「林澈」与剩余库存，拦截无效优惠码 `WRONG99`，并用 `SAVE20` 下出 8 折订单「苏婉」（`¥1,039`，库存 `3 → 2`）。
+> 3. **V3 · 内置 Code 编辑器手动改码热切换**：直接在工作台修改 `src/App.tsx` 主标题为 `NOIR GOLD · [V3 手动改码生效]` 并点击「保存为新版本并刷新预览」，零中断切换到新实例，界面即时更新且 D1 内两笔订单完整保留。
+
+| V1 · Vue 3 + Python 3（浅薄荷风 + 真实下单「林澈」） | V2 · React 19 + Go（黑金风 + 继承旧单 + `SAVE20` 下单「苏婉」） | V3 · 编辑器手动改码实时生效（`2 已成交订单` 保留） |
+| --- | --- | --- |
+| [![V1 Vue+Python 实测画面](docs/screenshots/12-v1-vue-python-preview.png)](docs/demos/vue-python-to-react-go-e2e.mp4) | [![V2 React+Go 实测画面](docs/screenshots/13-v2-react-go-preview.png)](docs/demos/vue-python-to-react-go-e2e.mp4) | [![V3 手动改码实测画面](docs/screenshots/14-v3-manual-edit-preview.png)](docs/demos/vue-python-to-react-go-e2e.mp4) |
+
+### 2. 多预览 Cookie 隔离与受控网关实测录屏
+
+> **[▶ 点击查看 / 下载多应用同屏 Cookie 隔离录屏（MP4 · 28 秒 · 0.8 MB）](docs/demos/polyglot-multi-preview-cookie-isolation.mp4)**
+>
+> 同一浏览器上下文同时打开两个独立本地预览实例（独立随机端口 + 独立随机 Cookie 名 `__atoms_preview_<hex>` + 一次性 ticket 兑换重定向 + 剥离透传 Cookie），来回切换与并发请求互不串味，重放旧 ticket 严格返回 403。
+
+| 双预览实例同屏 Cookie 隔离实测 |
+| --- |
+| [![多预览 Cookie 隔离实测画面](docs/screenshots/09-polyglot-multi-preview-isolation.png)](docs/demos/polyglot-multi-preview-cookie-isolation.mp4) |
+
+### 3. React 19 多文件工程端到端实测录屏（2048 + 待办 V1→V2 筛选改版）
 
 > **[▶ 点击查看 / 下载完整实测录屏（MP4 · 1440×900 · 约 2 分钟 · 4.9 MB）](docs/demos/react-2048-and-todo-e2e.mp4)**
 >
@@ -18,7 +81,7 @@
 | --- | --- |
 | [![React 2048 实测画面（点击看完整 MP4）](docs/screenshots/05-react-2048-multifile.png)](docs/demos/react-2048-and-todo-e2e.mp4) | [![React 待办 V2 实测画面（点击看完整 MP4）](docs/screenshots/06-react-todo-v2-filter.png)](docs/demos/react-2048-and-todo-e2e.mp4) |
 
-### 2. 跨境服装独立站在线演练录屏（VALEN STUDIO）
+### 4. 跨境服装独立站在线演练录屏（VALEN STUDIO）
 
 https://github.com/user-attachments/assets/a0054c8a-e9e7-4c8f-91af-b26b8ec3bddb
 
@@ -47,10 +110,10 @@ https://github.com/user-attachments/assets/a0054c8a-e9e7-4c8f-91af-b26b8ec3bddb
 - **React 19 / TSX / ES6 模块服务端编译 + 自动重修 + 隔离沙盒**：
   - 按需求自动支持 **React 19 + TypeScript/JSX + ES6 多文件工程**（`package.json`、`index.html`、`src/main.tsx`、`src/App.tsx`、`src/components/*`、`src/hooks/*`、`src/styles.css`）以及原生 ES6+ 网页应用。
   - 保存前在服务端用 `sucrase` + `acorn` 编译 JSX/TSX 与 ES6 `import/export` 依赖图，核对相对模块路径、CSS 花括号闭合、DOM 契约与未绑定按钮；一旦发现编译错误、空输出或代码截断，会自动触发 Alex 回炉重修；修复仍未通过时仅存草稿并提示失败，绝不静默伪造新版本。
-  - 交互预览运行在不带 `allow-same-origin` 的 `iframe sandbox` 里（独立 `null` 源 + CSP 头 + 同源预置 React 19 / Lucide 运行时），防止生成的脚本读取工作台页面或本地存储。
+  - 内置预览的 iframe 省略 `allow-same-origin`。工作台拿到独立预览源并确认会话版本与当前版本一致后，才为 iframe 开启 `allow-same-origin`。此时应用和工作台仍然跨源。
 - **两层真实数据库存储（Cloudflare D1）与作用域隔离**：
   - 工作台自身的项目、聊天记录、构建任务（`build_runs`）、历史版本和连接器日志都存在 D1；支持按 `idempotencyKey` 幂等去重、页面刷新或 SSE 断流后自动轮询恢复结果。
-  - 生成的子应用自动注入 `window.AtomsCloud`（`list` / `get` / `set` / `remove`）直连 D1，严格区分 `default` / `race_b` / `test` / `published` 数据作用域并校验工作区归属；接口异常时直接抛错并同步错误态，不再伪装“已保存”。
+  - 生成的子应用自动注入 `window.AtomsCloud`（`list` / `get` / `set` / `remove`）通过 Worker 接口读写 D1，严格区分 `default` / `race_b` / `test` / `published` 数据作用域并校验工作区归属；接口异常时直接抛错并同步错误态，不再伪装“已保存”。
 
 ---
 
@@ -69,7 +132,9 @@ https://github.com/user-attachments/assets/a0054c8a-e9e7-4c8f-91af-b26b8ec3bddb
 
 - **为什么用 Cloudflare Workers + D1**：免费容器部署常有几十秒冷启动休眠，很影响评审打开体验。跑在 Workers V8 Isolate 上没有休眠等待，静态页面、后端接口和 D1 数据库都在同一套服务里。
 - **为什么用服务端 Sucrase 编译替代浏览器端 WebContainer**：WebContainer 第一次打开要在浏览器里拉几十 MB 依赖，不仅慢，还经常因为包版本冲突跑不起来。我们在 Cloudflare Worker 服务端直接集成 `sucrase` + `acorn` 多文件编译器与自托管 React 19 / Lucide 运行时，既能完整支持现代 React 19 函数组件、Hooks、TypeScript/JSX 和 ES6 `import/export` 多模块工程，又能做到毫秒级编译和零冷启动秒开。
-- **隔离后端沙盒（本地已验证）**：在 `sandbox/local-runner.mjs` 实现了最小化隔离后端运行器（路径穿越防护、环境变量白名单剥离宿主机密钥、超时强杀、内存上限、独立健康检查与重启持久化），详细架构与实测耗时见 [`sandbox/ARCHITECTURE.md`](sandbox/ARCHITECTURE.md)。
+- **多语言隔离沙箱与受控预览网关（本地已验证）**：
+  - 统一运行配置单一数据源 [shared/runtime-config.ts](shared/runtime-config.ts)（Worker 与本地守护进程共用），支持 `atoms.runtime.json`、`workdir`、Vue / React / 原生前端、Node / Python / Go（含多文件包）后端与自定义命令。
+  - macOS Seatbelt 进程隔离（[sandbox/local-runner.mjs](sandbox/local-runner.mjs)）+ 安装期本地受控依赖代理（[sandbox/registry-proxy.mjs](sandbox/registry-proxy.mjs)，移除宽泛外网放行）+ 独立预览网关（[sandbox/preview-gateway.mjs](sandbox/preview-gateway.mjs)，按实例隔离 Cookie、一次性 ticket、WS 同源校验）+ 零中断原子切版与后台自动续期短时 D1 Token（[migrations/0003_sandbox_runs_and_tokens.sql](migrations/0003_sandbox_runs_and_tokens.sql)）。详细架构见 [`sandbox/ARCHITECTURE.md`](sandbox/ARCHITECTURE.md)。
 
 | 模块 | 状态 | 说明 |
 | --- | --- | --- |
@@ -79,8 +144,8 @@ https://github.com/user-attachments/assets/a0054c8a-e9e7-4c8f-91af-b26b8ec3bddb
 | 工作台 + 子应用 `AtomsCloud` 双层 D1 存储与严格错误感知 | ✅ 已完成 | 刷新页面或跨设备打开 `/app/:slug` 数据持续保留 |
 | 7 个工作区连接器 + 飞书机器人签名卡片 + 需求边界克制 | ✅ 已完成 | 已在真实飞书群实测收到下单通知卡片 |
 | 点选元素局部修改 / 运行报错一键修复 / 队列保护 | ✅ 已完成 | 均可在工作台直接操作 |
-| React 19 TSX/ESM 多模块编译 + `acorn` 校验 + 自动重修 + 隔离沙盒 | ✅ 已完成 | 支持多文件 `import/export`、不含 `allow-same-origin`、带加载自检 |
-| 单元测试 + 真实无头 Chrome 回归 + 本地隔离后端沙盒验证 | ✅ 已完成 | 27 项单测 + 5 项浏览器 E2E 回归 + 10 项沙盒断言全部本地实测通过 |
+| React 19 TSX/ESM 多模块编译 + `acorn` 校验 + 自动重修 + 隔离沙盒 | ✅ 已完成 | 支持多文件 `import/export`、按预览模式设置 iframe 权限、带加载自检 |
+| 单元测试 + 真实无头 Chrome 回归 + 多语言隔离沙箱 E2E 验证 | ✅ 已完成 | 31 项单测 + 5 项浏览器 E2E + 10 项沙箱断言 + 9 项沙箱全栈 E2E + 11 项多语言/Cookie 隔离/续期/代理 E2E 全部实测通过 |
 | 云端自动无头浏览器修复闭环 / 泛域名云端后端容器 | ⏳ 待上线 | 云端浏览器校验与 Cloudflare Containers 泛域名预览留待接入自定义域名后启用 |
 
 ---
@@ -99,18 +164,20 @@ https://github.com/user-attachments/assets/a0054c8a-e9e7-4c8f-91af-b26b8ec3bddb
 # 1. 安装依赖
 pnpm install
 
-# 2. 跑单元测试（27 项）、代码检查与构建
+# 2. 跑单元测试（31 项）、代码检查与构建
 pnpm run test
 pnpm run lint
 pnpm run build
 
-# 3. 跑真实无头 Chrome 浏览器回归（5 项）与本地隔离后端沙盒验证（10 项）
+# 3. 跑浏览器回归（5 项）、本地沙箱校验（10 项）、沙箱全栈 E2E（9 项）与多语言/隔离/续期 E2E（11 项）
 pnpm run test:browser
 pnpm run test:sandbox
+pnpm run test:sandbox-e2e
+pnpm run test:polyglot
 
 # 4. 初始化本地 D1 表结构并启动本地服务 (http://127.0.0.1:8787)
 pnpm run db:migrate:local
-pnpm run dev
+pnpm run dev:all  # 同时启动工作台和本地沙箱。只启动工作台可用 pnpm run dev
 
 # 5. 同步远程 D1 表结构并部署到 Cloudflare Workers（需确认上线时执行）
 pnpm run db:migrate:remote
