@@ -2545,9 +2545,9 @@ export function App() {
                     </button>
                   </div>
 
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
                     {workbenchTab === 'preview' && (
-                      <div className="tab-group">
+                      <div className="tab-group" style={{ flexShrink: 0 }}>
                         <button
                           type="button"
                           className={`tab-btn ${viewport === 'desktop' ? 'active' : ''}`}
@@ -2579,8 +2579,8 @@ export function App() {
                     )}
 
                     {detail.versions.length > 0 && (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                        <History size={13} color="var(--ink-55)" />
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                        <History size={13} color="var(--ink-55)" style={{ flexShrink: 0 }} />
                         <select
                           aria-label="切换版本"
                           disabled={isSwitchingVersion}
@@ -2594,7 +2594,8 @@ export function App() {
                             border: '1px solid var(--line-strong)',
                             padding: '0 10px',
                             fontSize: 12,
-                            maxWidth: 200,
+                            maxWidth: 168,
+                            textOverflow: 'ellipsis',
                             outline: 'none',
                             opacity: isSwitchingVersion ? 0.65 : 1,
                           }}
